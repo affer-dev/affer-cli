@@ -1,0 +1,136 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestAuthFileModeEnforced(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.json")
+	write(t, path, `{"anthropic": "sk-1"}`)
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := LoadAuth(path)
+	if err != nil {
+		t.Fatalf("LoadAuth: %v", err)
+	}
+	if store["anthropic"] != "sk-1" {
+		t.Errorf("store = %v", store)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode after load = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestAuthSaveMode(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "auth.json")
+	if err := SaveAuth(path, AuthStore{"groq": "gk-1", "openrouter": "or-1"}); err != nil {
+		t.Fatalf("SaveAuth: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %o, want 600", info.Mode().Perm())
+	}
+	store, err := LoadAuth(path)
+	if err != nil {
+		t.Fatalf("LoadAuth: %v", err)
+	}
+	if store["groq"] != "gk-1" || store["openrouter"] != "or-1" {
+		t.Errorf("store = %v", store)
+	}
+}
+
+func testConfig() *Config {
+	cfg := NewDefault()
+	cfg.Providers = map[string]*ProviderConfig{
+		"anthropic":  {Type: ProviderAnthropic, APIKey: "literal-anthropic"},
+		"corp-relay": {Type: ProviderOpenAICompatible, APIKey: "literal-relay"},
+		"gemini":     {Type: ProviderGemini},
+		"groq":       {Type: ProviderOpenAICompatible},
+	}
+	return cfg
+}
+
+func TestResolveKeyPriority(t *testing.T) {
+	cfg := testConfig()
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "auth.json")
+
+	// 1. AFFER_<PROVIDER>_API_KEY wins over everything.
+	t.Setenv("AFFER_ANTHROPIC_API_KEY", "affer-env")
+	t.Setenv("ANTHROPIC_API_KEY", "preset-env")
+	if err := SaveAuth(authPath, AuthStore{"anthropic": "auth-key"}); err != nil {
+		t.Fatal(err)
+	}
+	auth, _ := LoadAuth(authPath)
+	r := ResolveKey("anthropic", cfg, auth, authPath)
+	if r.Key != "affer-env" || r.Literal {
+		t.Errorf("got %+v, want affer-env", r)
+	}
+
+	// 2. preset env beats auth.json and literal.
+	t.Setenv("AFFER_ANTHROPIC_API_KEY", "")
+	r = ResolveKey("anthropic", cfg, auth, authPath)
+	if r.Key != "preset-env" || r.Literal {
+		t.Errorf("got %+v, want preset-env", r)
+	}
+
+	// 3. auth.json beats literal config apiKey.
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	r = ResolveKey("anthropic", cfg, auth, authPath)
+	if r.Key != "auth-key" || r.Literal {
+		t.Errorf("got %+v, want auth-key", r)
+	}
+
+	// 4. literal config apiKey last, flagged.
+	r = ResolveKey("corp-relay", cfg, auth, authPath)
+	if r.Key != "literal-relay" || !r.Literal {
+		t.Errorf("got %+v, want literal-relay with Literal=true", r)
+	}
+
+	// 5. gemini checks GEMINI_API_KEY then GOOGLE_API_KEY.
+	t.Setenv("GEMINI_API_KEY", "g1")
+	if r := ResolveKey("gemini", cfg, nil, authPath); r.Key != "g1" {
+		t.Errorf("got %+v", r)
+	}
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "g2")
+	if r := ResolveKey("gemini", cfg, nil, authPath); r.Key != "g2" {
+		t.Errorf("got %+v", r)
+	}
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	// 6. provider type fallback: a provider named "relay" typed
+	// openai-compatible resolves via OPENAI_API_KEY.
+	cfg.Providers["relay-typed"] = &ProviderConfig{Type: ProviderOpenAICompatible}
+	t.Setenv("OPENAI_API_KEY", "openai-env")
+	if r := ResolveKey("relay-typed", cfg, nil, authPath); r.Key != "openai-env" {
+		t.Errorf("got %+v", r)
+	}
+	t.Setenv("OPENAI_API_KEY", "")
+
+	// 7. nothing available: empty result.
+	if r := ResolveKey("groq", cfg, nil, authPath); r.Key != "" || r.Literal {
+		t.Errorf("got %+v", r)
+	}
+}
+
+func TestResolveKeyEnvNameNormalization(t *testing.T) {
+	cfg := testConfig()
+	t.Setenv("AFFER_CORP_RELAY_API_KEY", "normalized")
+	r := ResolveKey("corp-relay", cfg, nil, "")
+	if r.Key != "normalized" {
+		t.Errorf("got %+v, want AFFER_CORP_RELAY_API_KEY", r)
+	}
+}

@@ -1,0 +1,94 @@
+package schema
+
+import (
+	"math"
+	"strings"
+	"testing"
+)
+
+func TestParseJSONCBasic(t *testing.T) {
+	src := "\uFEFF{\n  // comment\n  \"a\": 1,\n  /* block */\n  \"b\": [1,2,,],\n}"
+	src = strings.Replace(src, "[1,2,,]", "[1,2,]", 1)
+	n, err := ParseJSONC(src)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	v := n.ToValue().(map[string]any)
+	if v["a"].(float64) != 1 {
+		t.Errorf("a = %v", v["a"])
+	}
+	arr := v["b"].([]any)
+	if len(arr) != 2 || arr[1].(float64) != 2 {
+		t.Errorf("b = %v", arr)
+	}
+}
+
+func TestParseJSONCErrorsHavePositions(t *testing.T) {
+	src := "{\n  \"model\": \"x\",\n  \"bad\": @\n}"
+	_, err := ParseJSONC(src)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	pe, ok := err.(*ParseError)
+	if !ok {
+		t.Fatalf("want ParseError, got %T", err)
+	}
+	if pe.Line != 3 {
+		t.Errorf("line = %d, want 3 (%v)", pe.Line, pe)
+	}
+}
+
+func TestParseJSONCTrailingCommaObject(t *testing.T) {
+	if _, err := ParseJSONC(`{"a":1,}`); err != nil {
+		t.Fatalf("trailing comma rejected: %v", err)
+	}
+	if _, err := ParseJSONC(`{"a":1 "b":2}`); err == nil {
+		t.Fatal("missing comma accepted")
+	}
+}
+
+func TestNumberParsing(t *testing.T) {
+	cases := map[string]float64{
+		`{"n": 0}`:        0,
+		`{"n": -1.5}`:     -1.5,
+		`{"n": 1.25e3}`:   1250,
+		`{"n": -2e-2}`:    -0.02,
+		`{"n": 42}`:       42,
+	}
+	for src, want := range cases {
+		n, err := ParseJSONC(src)
+		if err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		got := n.Props["n"].Num
+		if math.Abs(got-want) > 1e-9 {
+			t.Errorf("%s: got %v want %v", src, got, want)
+		}
+	}
+}
+
+func TestCostMath(t *testing.T) {
+	p := ModelPrice{Input: 3, Output: 15}
+	u := Usage{Input: 1_000_000, Output: 1_000_000}
+	want := 18.0
+	if got := u.ComputeCost(p); math.Abs(got-want) > 1e-9 {
+		t.Errorf("cost = %v want %v", got, want)
+	}
+	// cache fallbacks: CacheIn missing → Input*1.25, CacheOut missing → Input*0.10
+	u2 := Usage{Input: 0, Output: 0, CacheCreation: 1_000_000, CacheRead: 1_000_000}
+	want2 := 3*1.25 + 3*0.10
+	if got := u2.ComputeCost(p); math.Abs(got-want2) > 1e-9 {
+		t.Errorf("cache cost = %v want %v", got, want2)
+	}
+}
+
+func TestForbiddenKeys(t *testing.T) {
+	for _, k := range []string{"__proto__", "prototype", "constructor"} {
+		if !IsForbiddenKey(k) {
+			t.Errorf("%s not rejected", k)
+		}
+	}
+	if IsForbiddenKey("model") {
+		t.Error("model wrongly rejected")
+	}
+}

@@ -1,0 +1,254 @@
+package checkpoint
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/store"
+)
+
+func setup(t *testing.T) (*store.Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if _, err := st.CreateSession(&schema.Session{
+		ID: "s1", Title: "t", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "ws")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return st, root
+}
+
+func appendMsg(t *testing.T, st *store.Store, id string) {
+	t.Helper()
+	m := &schema.Message{ID: id, SessionID: "s1", Role: schema.RoleUser, TimeCreated: 1}
+	m.Parts = append(m.Parts, schema.NewTextPart(id+"p", "x"))
+	if err := st.AppendMessage(m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, p string) (string, bool) {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false
+		}
+		t.Fatal(err)
+	}
+	return string(b), true
+}
+
+func TestSnapshotAbsentVsEmpty(t *testing.T) {
+	st, root := setup(t)
+	absent := filepath.Join(root, "missing.txt")
+	empty := filepath.Join(root, "empty.txt")
+	if err := os.WriteFile(empty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sn1, err := SnapshotBefore(st, "s1", "m1", absent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sn1.Version != VersionInitialAbsent {
+		t.Fatalf("absent file version = %q", sn1.Version)
+	}
+	sn2, err := SnapshotBefore(st, "s1", "m1", empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sn2.Version != VersionInitial {
+		t.Fatalf("empty file version = %q", sn2.Version)
+	}
+	if sn2.Content != "" || sn1.Content != "" {
+		t.Fatalf("contents should be empty: %q %q", sn1.Content, sn2.Content)
+	}
+	// dedupe: identical state is not re-inserted
+	again, err := SnapshotBefore(st, "s1", "m2", empty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != nil {
+		t.Fatalf("expected dedupe, got %+v", again)
+	}
+	snaps, _ := st.SnapshotsForSession("s1", empty)
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 snapshot for empty file, got %d", len(snaps))
+	}
+}
+
+func TestSnapshotVersionProgression(t *testing.T) {
+	st, root := setup(t)
+	p := filepath.Join(root, "a.txt")
+	if err := os.WriteFile(p, []byte("v0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s0, _ := SnapshotBefore(st, "s1", "m1", p)
+	if s0.Version != VersionInitial {
+		t.Fatalf("first = %q", s0.Version)
+	}
+	if err := os.WriteFile(p, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s1, _ := SnapshotAfter(st, "s1", "m1", p)
+	if s1.Version != "v1" {
+		t.Fatalf("second = %q", s1.Version)
+	}
+	if err := os.WriteFile(p, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := SnapshotBefore(st, "s1", "m2", p)
+	if s2.Version != "v2" {
+		t.Fatalf("third = %q", s2.Version)
+	}
+}
+
+func TestSnapshotCRLFRoundtrip(t *testing.T) {
+	st, root := setup(t)
+	p := filepath.Join(root, "crlf.txt")
+	original := "line1\r\nline2\r\n"
+	if err := os.WriteFile(p, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SnapshotBefore(st, "s1", "m1", p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("rewritten\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rewind(st, root, RewindCode, "", "s1", "m1"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readFile(t, p)
+	if !ok || got != original {
+		t.Fatalf("CRLF not restored: %q (exists=%v)", got, ok)
+	}
+}
+
+func TestRewindDeletesCreatedAndRestoresModified(t *testing.T) {
+	st, root := setup(t)
+	modified := filepath.Join(root, "modified.txt")
+	created := filepath.Join(root, "created.txt")
+	preEmpty := filepath.Join(root, "preempty.txt")
+
+	if err := os.WriteFile(modified, []byte("orig"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(preEmpty, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// checkpoint 1: pre-state of modified + preempty
+	if _, err := SnapshotBefore(st, "s1", "m1", modified); err != nil {
+		t.Fatal(err)
+	}
+	appendMsg(t, st, "m1")
+	if _, err := SnapshotBefore(st, "s1", "m1", preEmpty); err != nil {
+		t.Fatal(err)
+	}
+	// checkpoint 2 (cutoff message m2): next turn starts
+	appendMsg(t, st, "m2")
+
+	// edits after the cutoff
+	if err := os.WriteFile(modified, []byte("changed"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// a file created after the cutoff
+	if _, err := SnapshotBefore(st, "s1", "m3", created); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(created, []byte("new file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// mutate the pre-existing empty file
+	if err := os.WriteFile(preEmpty, []byte("now has content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appendMsg(t, st, "m3")
+
+	if err := Rewind(st, root, RewindBoth, "", "s1", "m2"); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := readFile(t, modified); !ok || got != "orig" {
+		t.Fatalf("modified not restored: %q exists=%v", got, ok)
+	}
+	if _, ok := readFile(t, created); ok {
+		t.Fatalf("created file should have been deleted")
+	}
+	if got, ok := readFile(t, preEmpty); !ok || got != "" {
+		t.Fatalf("pre-existing empty file should exist empty: %q exists=%v", got, ok)
+	}
+	// conversation truncated to m2
+	hist, err := st.History("s1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hist) != 2 || hist[1].ID != "m2" {
+		t.Fatalf("conversation not truncated: %+v", hist)
+	}
+}
+
+func TestRewindByCheckpointID(t *testing.T) {
+	st, root := setup(t)
+	p := filepath.Join(root, "c.txt")
+	if err := os.WriteFile(p, []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := SnapshotBefore(st, "s1", "m1", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SnapshotAfter(st, "s1", "m1", p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("three"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rewind(st, root, RewindCode, cp.ID, "s1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := readFile(t, p); got != "one" {
+		t.Fatalf("checkpoint restore got %q", got)
+	}
+}
+
+func TestSnapshotConcurrent(t *testing.T) {
+	st, root := setup(t)
+	done := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func(i int) {
+			p := filepath.Join(root, "conc.txt")
+			if err := os.WriteFile(p, []byte{byte('a' + i)}, 0o644); err != nil {
+				done <- err
+				return
+			}
+			_, err := SnapshotBefore(st, "s1", "m1", p)
+			done <- err
+		}(i)
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	snaps, err := st.SnapshotsForSession("s1", filepath.Join(root, "conc.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) == 0 {
+		t.Fatal("no snapshots recorded")
+	}
+}

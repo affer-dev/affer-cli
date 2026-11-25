@@ -1,0 +1,574 @@
+// Package lsp implements affer's Language Server Protocol client.
+//
+// It speaks Content-Length framed JSON-RPC 2.0 over stdio, tracks open
+// documents per connection, stores diagnostics keyed by (server, relPath)
+// so multiple servers never overwrite each other, and manages a set of
+// named server connections.
+package lsp
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// ServerConfig describes one LSP server.
+type ServerConfig struct {
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
+
+// Diagnostic is one published diagnostic.
+type Diagnostic struct {
+	Severity int    `json:"severity"`
+	Message  string `json:"message"`
+}
+
+// Conn is one live LSP server connection.
+type Conn struct {
+	cfg ServerConfig
+
+	pending map[int64]chan rpcResult
+	pendMu  sync.Mutex
+	seq     int64
+	seqMu   sync.Mutex
+	writeMu sync.Mutex
+
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+	cmd    *exec.Cmd
+
+	docMu       sync.Mutex
+	openedUris  map[string]bool
+	docVersions map[string]int
+
+	diagMu   sync.Mutex
+	diagByID map[string]map[string][]Diagnostic // serverName -> relPath -> diags
+
+	root   string
+	rootMu sync.Mutex
+
+	closed   bool
+	closedCh chan struct{}
+}
+
+type rpcResult struct {
+	result  json.RawMessage
+	err     *RPCError
+	connErr error
+}
+
+// RPCError is a JSON-RPC error response.
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *RPCError) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message) }
+
+var _ error = (*RPCError)(nil)
+
+// Start spawns the server process and performs the initialize handshake.
+func Start(ctx context.Context, cfg ServerConfig) (*Conn, error) {
+	return StartWithRoot(ctx, cfg, "")
+}
+
+// StartWithRoot is Start with an explicit project root for URI normalization.
+func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, error) {
+	if cfg.Command == "" {
+		return nil, fmt.Errorf("lsp server %q: empty command", cfg.Name)
+	}
+	c := &Conn{
+		cfg:         cfg,
+		pending:     map[int64]chan rpcResult{},
+		openedUris:  map[string]bool{},
+		docVersions: map[string]int{},
+		diagByID:    map[string]map[string][]Diagnostic{},
+		root:        root,
+		closedCh:    make(chan struct{}),
+	}
+	cmd := exec.Command(cfg.Command, cfg.Args...)
+	cmd.Env = os.Environ()
+	for k, v := range cfg.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	stderr, _ := cmd.StderrPipe()
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("lsp server %q: %w", cfg.Name, err)
+	}
+	c.cmd = cmd
+	c.stdin = stdin
+	c.stdout = bufio.NewReaderSize(stdout, 1024*1024)
+	// Background stderr drainer: keep the pipe from filling and blocking the server.
+	if stderr != nil {
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				if _, err := stderr.Read(buf); err != nil {
+					return
+				}
+			}
+		}()
+	}
+	go c.readLoop()
+	if _, err := c.rpc(ctx, "initialize", map[string]any{
+		"processId": os.Getpid(),
+		"rootUri":   PathToURI(root),
+		"capabilities": map[string]any{
+			"textDocument": map[string]any{
+				"publishDiagnostics": map[string]any{"relatedInformation": false},
+			},
+		},
+	}); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("lsp initialize %q: %w", cfg.Name, err)
+	}
+	// initialized notification (per LSP spec, after receiving initialize result)
+	_ = c.notify("initialized", map[string]any{})
+	return c, nil
+}
+
+// readLoop reads Content-Length framed messages until EOF.
+func (c *Conn) readLoop() {
+	for {
+		body, err := readFrame(c.stdout)
+		if err != nil {
+			c.failPending(err)
+			return
+		}
+		c.dispatch(body)
+	}
+}
+
+// readFrame reads one Content-Length framed message, byte-exact.
+func readFrame(r *bufio.Reader) ([]byte, error) {
+	contentLength := -1
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break // end of headers
+		}
+		if i := strings.Index(line, ":"); i >= 0 {
+			name := strings.ToLower(strings.TrimSpace(line[:i]))
+			val := strings.TrimSpace(line[i+1:])
+			if name == "content-length" {
+				fmt.Sscanf(val, "%d", &contentLength)
+			}
+		}
+	}
+	if contentLength < 0 {
+		return nil, fmt.Errorf("lsp: missing Content-Length header")
+	}
+	body := make([]byte, contentLength)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func (c *Conn) dispatch(body []byte) {
+	var msg struct {
+		ID     *int64          `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		Result json.RawMessage `json:"result"`
+		Error  *RPCError       `json:"error"`
+	}
+	if json.Unmarshal(body, &msg) != nil {
+		return
+	}
+	if msg.Method == "textDocument/publishDiagnostics" {
+		c.storeDiagnostics(msg.Params)
+		return
+	}
+	if msg.ID == nil {
+		return // notification we don't handle
+	}
+	c.pendMu.Lock()
+	ch, ok := c.pending[*msg.ID]
+	delete(c.pending, *msg.ID)
+	c.pendMu.Unlock()
+	if ok {
+		ch <- rpcResult{result: msg.Result, err: msg.Error}
+	}
+}
+
+func (c *Conn) storeDiagnostics(params json.RawMessage) {
+	var pd struct {
+		URI         string `json:"uri"`
+		Diagnostics []struct {
+			Severity int    `json:"severity"`
+			Message  string `json:"message"`
+		} `json:"diagnostics"`
+	}
+	if json.Unmarshal(params, &pd) != nil {
+		return
+	}
+	path := URIToPath(pd.URI)
+	rel := c.relPath(path)
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+	byID := c.diagByID[c.cfg.Name]
+	if byID == nil {
+		byID = map[string][]Diagnostic{}
+		c.diagByID[c.cfg.Name] = byID
+	}
+	diags := make([]Diagnostic, 0, len(pd.Diagnostics))
+	for _, d := range pd.Diagnostics {
+		diags = append(diags, Diagnostic{Severity: d.Severity, Message: d.Message})
+	}
+	byID[rel] = diags
+}
+
+func (c *Conn) relPath(path string) string {
+	c.rootMu.Lock()
+	root := c.root
+	c.rootMu.Unlock()
+	if root != "" {
+		if rel, err := filepath.Rel(root, path); err == nil && !strings.HasPrefix(rel, "..") {
+			return rel
+		}
+	}
+	return path
+}
+
+// SetRoot updates the project root used for relative path normalization.
+func (c *Conn) SetRoot(root string) {
+	c.rootMu.Lock()
+	c.root = root
+	c.rootMu.Unlock()
+}
+
+func (c *Conn) failPending(err error) {
+	c.pendMu.Lock()
+	for id, ch := range c.pending {
+		ch <- rpcResult{connErr: err}
+		delete(c.pending, id)
+	}
+	c.pendMu.Unlock()
+}
+
+func (c *Conn) nextID() int64 {
+	c.seqMu.Lock()
+	defer c.seqMu.Unlock()
+	c.seq++
+	return c.seq
+}
+
+func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	id := c.nextID()
+	req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
+	if params != nil {
+		req["params"] = params
+	}
+	body, _ := json.Marshal(req)
+	ch := make(chan rpcResult, 1)
+	c.pendMu.Lock()
+	if c.closed {
+		c.pendMu.Unlock()
+		return nil, fmt.Errorf("connection closed")
+	}
+	c.pending[id] = ch
+	c.pendMu.Unlock()
+	if err := c.writeFrame(body); err != nil {
+		c.pendMu.Lock()
+		delete(c.pending, id)
+		c.pendMu.Unlock()
+		return nil, err
+	}
+	select {
+	case r := <-ch:
+		if r.connErr != nil {
+			return nil, r.connErr
+		}
+		if r.err != nil {
+			return nil, r.err
+		}
+		return r.result, nil
+	case <-ctx.Done():
+		c.pendMu.Lock()
+		delete(c.pending, id)
+		c.pendMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+// writeFrame writes one Content-Length framed message, binary-safe.
+func (c *Conn) writeFrame(body []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))
+	if _, err := c.stdin.Write([]byte(header)); err != nil {
+		return err
+	}
+	_, err := c.stdin.Write(body)
+	return err
+}
+
+func (c *Conn) notify(method string, params any) error {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+	return c.writeFrame(body)
+}
+
+// languageIDs maps file extension -> LSP languageId.
+var languageIDs = map[string]string{
+	".ts":   "typescript",
+	".tsx":  "typescriptreact",
+	".js":   "javascript",
+	".jsx":  "javascriptreact",
+	".go":   "go",
+	".py":   "python",
+	".rs":   "rust",
+	".json": "json",
+	".md":   "markdown",
+	".sh":   "shellscript",
+	".c":    "c",
+	".cpp":  "cpp",
+	".java": "java",
+	".yaml": "yaml",
+	".yml":  "yaml",
+}
+
+// LanguageID returns the LSP languageId for a file path/URI; unknown
+// extensions map to "plaintext".
+func LanguageID(path string) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	if id, ok := languageIDs[ext]; ok {
+		return id
+	}
+	return "plaintext"
+}
+
+// DidOpen sends textDocument/didOpen with version 1, only on first touch.
+// If languageID is empty it is inferred from the URI's extension.
+func (c *Conn) DidOpen(uri, languageID, text string) error {
+	c.docMu.Lock()
+	if c.openedUris[uri] {
+		c.docMu.Unlock()
+		return nil // already open; didOpen must be sent only once
+	}
+	c.openedUris[uri] = true
+	c.docVersions[uri] = 1
+	c.docMu.Unlock()
+	if languageID == "" {
+		languageID = LanguageID(URIToPath(uri))
+	}
+	return c.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{
+			"uri":        uri,
+			"languageId": languageID,
+			"version":    1,
+			"text":       text,
+		},
+	})
+}
+
+// DidChange sends textDocument/didChange with the full text and the next
+// version, only if the document was previously opened.
+func (c *Conn) DidChange(uri, newText string) error {
+	c.docMu.Lock()
+	if !c.openedUris[uri] {
+		c.docMu.Unlock()
+		return nil // never opened; didChange is invalid
+	}
+	c.docVersions[uri]++
+	version := c.docVersions[uri]
+	c.docMu.Unlock()
+	return c.notify("textDocument/didChange", map[string]any{
+		"textDocument": map[string]any{"uri": uri, "version": version},
+		"contentChanges": []map[string]any{
+			{"text": newText},
+		},
+	})
+}
+
+// DidSave sends textDocument/didSave for an opened document.
+func (c *Conn) DidSave(uri string) error {
+	c.docMu.Lock()
+	open := c.openedUris[uri]
+	c.docMu.Unlock()
+	if !open {
+		return nil
+	}
+	return c.notify("textDocument/didSave", map[string]any{
+		"textDocument": map[string]any{"uri": uri},
+	})
+}
+
+// GetDiagnostics returns diagnostics for path (absolute or relative to the
+// connection root) merged across all servers.
+func (c *Conn) GetDiagnostics(path string) []Diagnostic {
+	rel := c.relPath(path)
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+	merged := []Diagnostic{}
+	for _, byID := range c.diagByID {
+		merged = append(merged, byID[rel]...)
+	}
+	return merged
+}
+
+// AllDiagnostics returns diagnostics grouped by relative path, merged across
+// servers for this connection.
+func (c *Conn) AllDiagnostics() map[string][]Diagnostic {
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+	out := map[string][]Diagnostic{}
+	for _, byID := range c.diagByID {
+		for rel, diags := range byID {
+			out[rel] = append(out[rel], diags...)
+		}
+	}
+	return out
+}
+
+// Close performs the LSP shutdown/exit handshake, rejects all pending
+// requests, clears open-document state, and kills the process.
+func (c *Conn) Close() error {
+	c.pendMu.Lock()
+	closedAlready := c.closed
+	c.closed = true
+	c.pendMu.Unlock()
+	if closedAlready {
+		return nil
+	}
+	// Reject all pending requests BEFORE killing the process.
+	c.pendMu.Lock()
+	for id, ch := range c.pending {
+		ch <- rpcResult{connErr: fmt.Errorf("connection closed")}
+		delete(c.pending, id)
+	}
+	c.pendMu.Unlock()
+	close(c.closedCh)
+	// Clear open-document state.
+	c.docMu.Lock()
+	c.openedUris = map[string]bool{}
+	c.docVersions = map[string]int{}
+	c.docMu.Unlock()
+	// Best-effort shutdown/exit handshake.
+	if c.stdin != nil {
+		id := c.nextID()
+		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": nil})
+		_ = c.writeFrame(body)
+		_ = c.notify("exit", nil)
+		_ = c.stdin.Close()
+	}
+	var err error
+	if c.cmd != nil {
+		if c.cmd.Process != nil {
+			err = c.cmd.Process.Kill()
+		}
+		_ = c.cmd.Wait()
+	}
+	return err
+}
+
+// NormalizeToRel converts a file:// URI to a path relative to root.
+// Non-file URIs and paths outside root are returned as-is.
+func NormalizeToRel(root, uri string) string {
+	path := uri
+	if strings.HasPrefix(uri, "file://") {
+		path = URIToPath(uri)
+	}
+	if root != "" {
+		if rel, err := filepath.Rel(root, path); err == nil && !strings.HasPrefix(rel, "..") {
+			return rel
+		}
+	}
+	return uri // outside root: keep the original URI
+}
+
+// URIToPath converts a file:// URI to a filesystem path, decoding percent
+// escapes. Non-file URIs are returned unchanged.
+func URIToPath(uri string) string {
+	if !strings.HasPrefix(uri, "file://") {
+		return uri
+	}
+	rest := uri[len("file://"):]
+	// strip authority (usually empty or "localhost")
+	if i := strings.Index(rest, "/"); i > 0 {
+		rest = rest[i:]
+	} else if !strings.HasPrefix(rest, "/") {
+		return uri
+	}
+	s, err := urlPathUnescape(rest)
+	if err != nil {
+		return rest
+	}
+	return s
+}
+
+// urlPathUnescape decodes %XX escapes (stdlib unescape without query rules).
+func urlPathUnescape(s string) (string, error) {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := unhex(s[i+1])
+			lo, ok2 := unhex(s[i+2])
+			if ok1 && ok2 {
+				b.WriteByte(hi<<4 | lo)
+				i += 2
+				continue
+			}
+			return "", fmt.Errorf("invalid escape at %d", i)
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String(), nil
+}
+
+func unhex(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// PathToURI converts a filesystem path to a file:// URI, escaping special
+// characters.
+func PathToURI(path string) string {
+	if path == "" {
+		return ""
+	}
+	if strings.HasPrefix(path, "file://") {
+		return path
+	}
+	var b strings.Builder
+	b.WriteString("file://")
+	for i := 0; i < len(path); i++ {
+		ch := path[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '/' || ch == '.' || ch == '-' || ch == '_' || ch == '~' {
+			b.WriteByte(ch)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", ch)
+		}
+	}
+	return b.String()
+}

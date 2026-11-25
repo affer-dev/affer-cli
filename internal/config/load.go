@@ -1,0 +1,138 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/schema"
+)
+
+// Options controls Load behavior.
+type Options struct {
+	// Dir is the starting directory for project config discovery
+	// (defaults to the process working directory).
+	Dir string
+	// ExtraPath is the explicit --config path; it wins over every
+	// other file layer. When empty, $AFFER_CONFIG is consulted.
+	ExtraPath string
+}
+
+// Load builds the effective configuration by merging, left to right
+// (later wins per key):
+//
+//	builtin defaults -> global affer.json -> project affer.json ->
+//	extra (--config / $AFFER_CONFIG) file -> environment overrides.
+//
+// All files are parsed with schema.ParseJSONC and validated strictly;
+// if any file has problems the returned error lists every issue as
+// "file:line:col: jsonpath: message".
+func Load(opts Options) (*Config, error) {
+	var issues []string
+	var layers []map[string]any
+
+	addLayer := func(path string) {
+		if path == "" {
+			return
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				issues = append(issues, fmt.Sprintf("%s:1:1: $: %v", path, err))
+			}
+			return
+		}
+		root, perr := schema.ParseJSONC(string(data))
+		if perr != nil {
+			pe, ok := perr.(*schema.ParseError)
+			if ok {
+				issues = append(issues, fmt.Sprintf("%s:%d:%d: $: parse error: %s", path, pe.Line, pe.Col, pe.Msg))
+			} else {
+				issues = append(issues, fmt.Sprintf("%s:1:1: $: parse error: %v", path, perr))
+			}
+			return
+		}
+		issues = append(issues, validateNode(path, root)...)
+		layers = append(layers, nodeToMap(root))
+	}
+
+	// Defaults as the base layer.
+	base := map[string]any{
+		"model":       DefaultModel,
+		"smallModel":  DefaultSmallModel,
+		"autoCompact": true,
+		"tui":         map[string]any{"theme": DefaultTheme},
+		"bash": map[string]any{
+			"banned":           toAnyList(DefaultBannedCommands),
+			"defaultTimeoutMs": float64(DefaultBashTimeoutMs),
+			"maxTimeoutMs":     float64(DefaultBashMaxMs),
+		},
+	}
+
+	addLayer(paths.GlobalConfigPath())
+	addLayer(projectConfigPath(opts.Dir))
+	if opts.ExtraPath != "" {
+		addLayer(opts.ExtraPath)
+	} else if v := os.Getenv("AFFER_CONFIG"); v != "" {
+		addLayer(v)
+	}
+
+	if len(issues) > 0 {
+		return nil, &ValidationError{Issues: issues}
+	}
+
+	merged := base
+	for _, l := range layers {
+		merged = nodeToMapOf(mergeValue(merged, l))
+	}
+
+	cfg := decodeConfig(valueToNode(merged))
+	applyEnvOverrides(cfg)
+	expandHeaders(cfg)
+	return cfg, nil
+}
+
+func nodeToMapOf(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return map[string]any{}
+}
+
+func toAnyList(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}
+
+func projectConfigPath(dir string) string {
+	if dir == "" {
+		dir = "."
+	}
+	return paths.FindProjectConfig(dir)
+}
+
+// applyEnvOverrides applies AFFER_* environment overrides on top of the
+// merged file configuration.
+func applyEnvOverrides(cfg *Config) {
+	if v := os.Getenv("AFFER_MODEL"); v != "" {
+		cfg.Model = ParseModelRef(v)
+	}
+	if v := os.Getenv("AFFER_SMALL_MODEL"); v != "" {
+		cfg.SmallModel = ParseModelRef(v)
+	}
+	if ep := os.Getenv("AFFER_LOCAL_ENDPOINT"); ep != "" {
+		if cfg.Providers == nil {
+			cfg.Providers = map[string]*ProviderConfig{}
+		}
+		if _, exists := cfg.Providers["local"]; !exists {
+			cfg.Providers["local"] = &ProviderConfig{Type: ProviderOpenAICompatible, BaseURL: ep}
+		}
+	}
+	if v := os.Getenv("AFFER_DATA_DIR"); v != "" {
+		cfg.Data.Directory = v
+	}
+}

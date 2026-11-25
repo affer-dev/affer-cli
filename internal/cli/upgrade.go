@@ -1,0 +1,194 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+// cmdUpgrade implements `affer upgrade` with prerelease-aware semver.
+func (c *CLI) cmdUpgrade(args []string) int {
+	checkOnly := false
+	for _, a := range args {
+		switch a {
+		case "--check":
+			checkOnly = true
+		default:
+			fmt.Fprintf(c.err(), "affer upgrade: unknown flag %q\n", a)
+			return ExitUsage
+		}
+	}
+	latest := fetchLatestRelease()
+	if latest == "" {
+		fmt.Fprintln(c.err(), "affer upgrade: unable to determine the latest release (offline?)")
+		return ExitError
+	}
+	if semverCompare(latest, Version) <= 0 {
+		fmt.Fprintf(c.out(), "affer %s is up to date (latest %s)\n", Version, latest)
+		return ExitOK
+	}
+	if checkOnly {
+		fmt.Fprintf(c.out(), "update available: %s -> %s\n", Version, latest)
+		return ExitOK
+	}
+	fmt.Fprintf(c.out(), "update available: affer %s -> %s\n", Version, latest)
+	fmt.Fprintln(c.out(), "download the new release from https://github.com/affer-dev/affer/releases/latest")
+	return ExitError
+}
+
+// fetchLatestRelease queries the GitHub releases API for the latest tag.
+func fetchLatestRelease() string {
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/affer-dev/affer/releases/latest", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var body struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(strings.TrimSpace(body.TagName), "v")
+}
+
+// semverCompare compares two semver strings with prerelease ordering:
+// a prerelease sorts BELOW its release (1.0.0-rc.1 < 1.0.0).
+// Returns -1 if a < b, 0 if equal, 1 if a > b. Unparseable strings
+// compare by string equality only.
+func semverCompare(a, b string) int {
+	pa, ok1 := parseSemver(a)
+	pb, ok2 := parseSemver(b)
+	if !ok1 || !ok2 {
+		if a == b {
+			return 0
+		}
+		return -2 // indeterminate; callers treat nonzero as "different"
+	}
+	for i := 0; i < 3; i++ {
+		if pa.nums[i] != pb.nums[i] {
+			if pa.nums[i] < pb.nums[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	// Same core: prerelease < release; both empty -> equal.
+	switch {
+	case pa.pre == pb.pre:
+		return 0
+	case pa.pre == "":
+		return 1 // release > prerelease
+	case pb.pre == "":
+		return -1
+	}
+	return comparePrerelease(pa.pre, pb.pre)
+}
+
+type semverParts struct {
+	nums [3]int
+	pre  string
+}
+
+func parseSemver(s string) (semverParts, bool) {
+	var p semverParts
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	if i := strings.IndexByte(s, '+'); i >= 0 {
+		s = s[:i] // build metadata ignored for ordering
+	}
+	core, pre, hasPre := strings.Cut(s, "-")
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return p, false
+	}
+	for i, part := range parts {
+		if part == "" || !allDigits(part) {
+			return p, false
+		}
+		n := 0
+		for _, ch := range part {
+			n = n*10 + int(ch-'0')
+		}
+		p.nums[i] = n
+	}
+	if hasPre {
+		if pre == "" {
+			return p, false
+		}
+		p.pre = pre
+	}
+	return p, true
+}
+
+func allDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// comparePrerelease orders dot-separated identifiers: numeric < alpha,
+// numeric compared numerically, alpha lexically, fewer fields < more
+// when all prior fields equal.
+func comparePrerelease(a, b string) int {
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		aNum := allDigits(as[i])
+		bNum := allDigits(bs[i])
+		switch {
+		case aNum && bNum:
+			x := atoi(as[i])
+			y := atoi(bs[i])
+			if x != y {
+				if x < y {
+					return -1
+				}
+				return 1
+			}
+		case aNum && !bNum:
+			return -1 // numeric identifiers sort below alphanumeric
+		case !aNum && bNum:
+			return 1
+		default:
+			if as[i] != bs[i] {
+				if as[i] < bs[i] {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	switch {
+	case len(as) == len(bs):
+		return 0
+	case len(as) < len(bs):
+		return -1
+	default:
+		return 1
+	}
+}
+
+func atoi(s string) int {
+	n := 0
+	for _, ch := range s {
+		n = n*10 + int(ch-'0')
+	}
+	return n
+}
+
+var _ = os.Getenv

@@ -1,0 +1,234 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/store"
+)
+
+// fakeAgent emits a scripted event stream per run.
+type fakeAgent struct {
+	events []schema.AgentEvent
+	calls  int
+}
+
+func (f *fakeAgent) RunSession(ctx context.Context, sessionID, prompt string) (<-chan schema.AgentEvent, error) {
+	f.calls++
+	ch := make(chan schema.AgentEvent, len(f.events)+1)
+	for _, ev := range f.events {
+		ev.SessionID = sessionID
+		ch <- ev
+	}
+	close(ch)
+	return ch, nil
+}
+
+func newTestServer(t *testing.T, ag *fakeAgent, st *store.Store, project string) (*Server, string) {
+	t.Helper()
+	tokenPath := filepath.Join(t.TempDir(), "server-token")
+	s := New(ServerDeps{Runner: ag, Store: st, ProjectDir: project, TokenPath: tokenPath})
+	tok, err := s.loadToken()
+	if err != nil {
+		t.Fatalf("loadToken: %v", err)
+	}
+	return s, tok
+}
+
+func TestHealthUnauthenticated(t *testing.T) {
+	s, _ := newTestServer(t, &fakeAgent{}, nil, "/proj")
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["status"] != "ok" && body["ok"] != true {
+		t.Fatalf("unexpected health body: %v", body)
+	}
+}
+
+func TestAuthMissingAndInvalid(t *testing.T) {
+	s, tok := newTestServer(t, &fakeAgent{}, nil, "/proj")
+	cases := []struct {
+		name  string
+		token string
+	}{
+		{"no token", ""},
+		{"wrong token", "nope"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/sessions", nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			s.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["error"] != "unauthorized" {
+				t.Fatalf("body = %v", body)
+			}
+		})
+	}
+	_ = tok
+}
+
+func TestTokenFileIsGenerated0600(t *testing.T) {
+	s, tok := newTestServer(t, &fakeAgent{}, nil, "/proj")
+	if len(tok) < 32 {
+		t.Fatalf("token too short: %q", tok)
+	}
+	fi, err := os.Stat(s.TokenPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("token file mode = %o, want 600", perm)
+	}
+	// Reloading returns the same token (no regeneration).
+	tok2, err := s.loadToken()
+	if err != nil || tok2 != tok {
+		t.Fatalf("reload mismatch: %q vs %q (err=%v)", tok2, tok, err)
+	}
+}
+
+func TestRunNDJSONStream(t *testing.T) {
+	ag := &fakeAgent{events: []schema.AgentEvent{
+		{Type: "session", SessionID: "s1"},
+		{Type: "text_delta", Text: "hello"},
+		{Type: "text_delta", Text: " world"},
+		{Type: "complete", Reason: schema.CompleteDone},
+	}}
+	s, tok := newTestServer(t, ag, nil, "/proj")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/run",
+		strings.NewReader(`{"session_id":"s1","prompt":"hi"}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	sc := bufio.NewScanner(strings.NewReader(rec.Body.String()))
+	n := 0
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatalf("line %d not a JSON object: %q (%v)", n+1, line, err)
+		}
+		n++
+	}
+	if n != 4 {
+		t.Fatalf("emitted %d envelopes, want 4", n)
+	}
+	if ag.calls != 1 {
+		t.Fatalf("runner calls = %d", ag.calls)
+	}
+}
+
+func TestRunWithStore403AndSessionsList(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sess, err := st.CreateSession(&schema.Session{ID: "mine", ProjectDir: "/proj", TimeCreated: nowMs(), TimeUpdated: nowMs()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sess
+	if _, err := st.CreateSession(&schema.Session{ID: "theirs", ProjectDir: "/other", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := &fakeAgent{events: []schema.AgentEvent{{Type: "complete", Reason: schema.CompleteDone}}}
+	s, tok := newTestServer(t, ag, st, "/proj")
+
+	// /sessions lists project sessions.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sessions status = %d", rec.Code)
+	}
+	var list []*schema.Session
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ID != "mine" {
+		t.Fatalf("sessions = %+v", list)
+	}
+
+	// /run against a foreign session -> 403 forbidden.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/run", strings.NewReader(`{"session_id":"theirs","prompt":"hi"}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("run foreign status = %d, want 403", rec.Code)
+	}
+	var body map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["error"] != "forbidden" {
+		t.Fatalf("body = %v", body)
+	}
+
+	// /sessions/{id}/messages for foreign session -> 403.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/sessions/theirs/messages", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("messages foreign status = %d, want 403", rec.Code)
+	}
+
+	// Own session messages -> 200.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/sessions/mine/messages", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("messages own status = %d", rec.Code)
+	}
+}
+
+func TestConstantTimeBearerCompare(t *testing.T) {
+	s, tok := newTestServer(t, &fakeAgent{}, nil, "/proj")
+	// prefix of the token must be rejected
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+tok[:8])
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("prefix token status = %d, want 401", rec.Code)
+	}
+}
+
+func nowMs() int64 { return time.Now().UnixMilli() }

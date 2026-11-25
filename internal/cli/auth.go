@@ -1,0 +1,176 @@
+package cli
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/paths"
+)
+
+// cmdAuth implements `affer auth` (login/logout/status).
+func (c *CLI) cmdAuth(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(c.err(), "usage: affer auth <login|logout|status|list> [provider] [key]")
+		return ExitUsage
+	}
+	switch args[0] {
+	case "login":
+		return c.authLogin(args[1:])
+	case "logout":
+		return c.authLogout(args[1:])
+	case "status":
+		return c.authStatus(args[1:])
+	case "list":
+		return c.authStatus(args[1:])
+	default:
+		fmt.Fprintf(c.err(), "affer auth: unknown subcommand %q\n", args[0])
+		return ExitUsage
+	}
+}
+
+func (c *CLI) authLogin(args []string) int {
+	provider := ""
+	key := ""
+	var positional []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			fmt.Fprintf(c.err(), "affer auth login: unknown flag %q\n", a)
+			return ExitUsage
+		}
+		positional = append(positional, a)
+	}
+	if len(positional) > 0 {
+		provider = positional[0]
+	}
+	if len(positional) > 1 {
+		key = positional[1]
+	}
+	if provider == "" {
+		fmt.Fprintln(c.err(), "affer auth login: provider required (e.g. anthropic, openai, gemini)")
+		return ExitUsage
+	}
+	// CI: key may be piped on stdin.
+	if key == "" && !isTTY(os.Stdin) {
+		sc := bufio.NewScanner(c.in())
+		if sc.Scan() {
+			key = strings.TrimSpace(sc.Text())
+		}
+	}
+	if key == "" {
+		fmt.Fprintln(c.err(), "affer auth login: API key required (argument or piped stdin)")
+		return ExitUsage
+	}
+	path := paths.AuthPath()
+	if dir := filepath.Dir(path); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+	}
+	store_, err := config.LoadAuth(path)
+	if err != nil {
+		store_ = config.AuthStore{}
+	}
+	store_[provider] = key
+	if err := config.SaveAuth(path, store_); err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	fmt.Fprintf(c.out(), "saved API key for %q in %s\n", provider, path)
+	return ExitOK
+}
+
+func (c *CLI) authLogout(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(c.err(), "affer auth logout: provider required")
+		return ExitUsage
+	}
+	path := paths.AuthPath()
+	store_, err := config.LoadAuth(path)
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: no saved keys\n")
+		return ExitError
+	}
+	if _, ok := store_[args[0]]; !ok {
+		fmt.Fprintf(c.err(), "affer auth logout: no saved key for %q\n", args[0])
+		return ExitError
+	}
+	delete(store_, args[0])
+	if err := config.SaveAuth(path, store_); err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	fmt.Fprintf(c.out(), "removed API key for %q\n", args[0])
+	return ExitOK
+}
+
+func (c *CLI) authStatus(args []string) int {
+	cfg, err := c.loadConfig()
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	auth, _ := config.LoadAuth(paths.AuthPath())
+	providers := sortedKeys(aiPresetsNames())
+	if cfg != nil {
+		for name := range cfg.Providers {
+			if !contains(providers, name) {
+				providers = append(providers, name)
+			}
+		}
+	}
+	status := 0
+	for _, name := range providers {
+		if cfg != nil && cfg.Providers[name] != nil && cfg.Providers[name].Disabled {
+			fmt.Fprintf(c.out(), "%-12s disabled\n", name)
+			continue
+		}
+		rr := config.ResolveKey(name, cfg, auth, paths.AuthPath())
+		switch {
+		case rr.Key == "":
+			fmt.Fprintf(c.out(), "%-12s MISSING (set %s or `affer auth login %s`)\n", name, envHint(cfg, name), name)
+		case rr.Literal:
+			fmt.Fprintf(c.out(), "%-12s config-literal (warning: prefer env or auth.json)\n", name)
+		default:
+			fmt.Fprintf(c.out(), "%-12s ok\n", name)
+		}
+	}
+	return status
+}
+
+func envHint(cfg *config.Config, provider string) string {
+	var provCfg *config.ProviderConfig
+	if cfg != nil {
+		provCfg = cfg.Providers[provider]
+	}
+	aiCfg := aiProviderConfig(provider, provCfg)
+	if aiCfg.EnvVar != "" {
+		return aiCfg.EnvVar
+	}
+	return "AFFER_" + upper(provider) + "_API_KEY"
+}
+
+func aiPresetsNames() map[string]bool {
+	out := map[string]bool{}
+	for _, name := range presetNames {
+		out[name] = true
+	}
+	return out
+}
+
+// presetNames lists builtin provider names (duplicated from ai.Presets keys
+// to avoid importing ai here).
+var presetNames = []string{"anthropic", "openai", "gemini", "groq", "deepseek", "openrouter", "ollama"}
+
+func contains(ss []string, s string) bool {
+	for _, v := range ss {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}

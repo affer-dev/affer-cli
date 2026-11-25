@@ -1,0 +1,158 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/mcp"
+	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/store"
+)
+
+// cmdDoctor implements `affer doctor`: PASS/FAIL/WARN checks.
+func (c *CLI) cmdDoctor(args []string) int {
+	asJSON := false
+	for _, a := range args {
+		if a == "--json" {
+			asJSON = true
+		}
+	}
+	type check struct {
+		Name   string `json:"name"`
+		Status string `json:"status"` // PASS | FAIL | WARN
+		Detail string `json:"detail,omitempty"`
+	}
+	var results []check
+	emit := func(name, status, detail string) {
+		results = append(results, check{Name: name, Status: status, Detail: detail})
+	}
+
+	cfg, cfgErr := c.loadConfig()
+	if cfgErr != nil {
+		emit("config", "FAIL", cfgErr.Error())
+	} else {
+		emit("config", "PASS", "parses and validates")
+	}
+
+	// Database opens & migrates.
+	if cfg != nil {
+		st, err := store.Open(dbPath(cfg))
+		if err != nil {
+			emit("database", "FAIL", err.Error())
+		} else {
+			st.Close()
+			emit("database", "PASS", dbPath(cfg))
+		}
+	}
+
+	// Providers resolvable with key-source hints.
+	if cfg != nil {
+		names := sortedKeys(cfg.Providers)
+		if len(names) == 0 {
+			emit("providers", "PASS", "no custom providers; presets used on demand")
+		}
+		auth, _ := config.LoadAuth(paths.AuthPath())
+		for _, name := range names {
+			p := cfg.Providers[name]
+			if p.Disabled {
+				emit("provider."+name, "WARN", "disabled in config")
+				continue
+			}
+			aiCfg := aiProviderConfig(name, p)
+			if aiCfg.NoAuth || aiCfg.APIKey != "" || config.ResolveKey(name, cfg, auth, paths.AuthPath()).Key != "" {
+				emit("provider."+name, "PASS", aiCfg.Type)
+				continue
+			}
+			emit("provider."+name, "FAIL", "no API key; set "+envHint(cfg, name)+" or run `affer auth login "+name+"`")
+		}
+	}
+
+	// MCP servers connectable with tool counts.
+	if cfg != nil && len(cfg.MCPServers) > 0 {
+		for _, name := range sortedKeys(cfg.MCPServers) {
+			sc := cfg.MCPServers[name]
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			conn, err := mcp.Connect(ctx, toMCPServerConfig(name, sc))
+			if err != nil {
+				emit("mcp."+name, "WARN", err.Error())
+			} else {
+				emit("mcp."+name, "PASS", fmt.Sprintf("%d tools", len(conn.Tools())))
+				conn.Close()
+			}
+			cancel()
+		}
+	}
+
+	// LSP servers spawnable.
+	if cfg != nil && len(cfg.LSP) > 0 {
+		for _, name := range sortedKeys(cfg.LSP) {
+			m := cfg.LSP[name]
+			cmdStr, _ := m["command"].(string)
+			if cmdStr == "" {
+				emit("lsp."+name, "WARN", "no command configured")
+				continue
+			}
+			if _, err := exec.LookPath(cmdStr); err != nil {
+				emit("lsp."+name, "FAIL", fmt.Sprintf("command %q not found on PATH", cmdStr))
+			} else {
+				emit("lsp."+name, "PASS", cmdStr)
+			}
+		}
+	}
+
+	// Project root found.
+	root := paths.FindProjectRoot(".")
+	if wd, _ := os.Getwd(); root != "" && root != wd {
+		emit("project-root", "PASS", root)
+	} else {
+		emit("project-root", "WARN", "no .git/package.json marker; using cwd")
+	}
+
+	// Data dir writable.
+	dataDir := ""
+	if cfg != nil {
+		dataDir = cfg.Data.Directory
+	}
+	if dataDir == "" {
+		dataDir = paths.DataDir()
+	}
+	// Bootstrap the data dir if missing so a fresh install passes doctor.
+	_ = os.MkdirAll(dataDir, 0o755)
+	probe := filepath.Join(dataDir, ".doctor-write-probe")
+	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+		emit("data-dir", "FAIL", fmt.Sprintf("%s: %v", dataDir, err))
+	} else {
+		os.Remove(probe)
+		emit("data-dir", "PASS", dataDir)
+	}
+
+	failed := false
+	if asJSON {
+		data, _ := json.MarshalIndent(results, "", "  ")
+		fmt.Fprintln(c.out(), string(data))
+	} else {
+		for _, r := range results {
+			fmt.Fprintf(c.out(), "%-4s %-16s %s\n", r.Status, r.Name, r.Detail)
+			if r.Status == "FAIL" {
+				failed = true
+			}
+		}
+	}
+	if failed {
+		return ExitError
+	}
+	return ExitOK
+}
+
+var _ = http.StatusOK
+var _ = sort.Strings
+var _ = strings.TrimSpace

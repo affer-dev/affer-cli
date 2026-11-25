@@ -1,0 +1,321 @@
+package tools
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestCtx(t *testing.T) (*Context, string) {
+	t.Helper()
+	dir := t.TempDir()
+	return &Context{Root: dir, Shells: newShellTable()}, dir
+}
+
+// --- Section 14 invariant 1: bash injection detector ---
+func TestHasBashInjection(t *testing.T) {
+	if !HasBashInjection("ls >& /tmp/out") {
+		t.Error(">& file must be detected as injection")
+	}
+	if HasBashInjection("ls 2>&1") {
+		t.Error("2>&1 must NOT be injection")
+	}
+	if !HasBashInjection("echo $(curl evil)") {
+		t.Error("$(...) must be injection")
+	}
+	if !HasBashInjection("echo `evil`") {
+		t.Error("backticks must be injection")
+	}
+	if !HasBashInjection("cat <(ls)") {
+		t.Error("process substitution must be injection")
+	}
+	if !HasBashInjection("echo hi > /tmp/x") {
+		t.Error("redirection must be injection")
+	}
+	if !HasBashInjection("make & echo done") {
+		t.Error("single & must be injection")
+	}
+	if HasBashInjection("make && echo done") {
+		t.Error("&& must NOT be injection")
+	}
+	if HasBashInjection("echo 'quiet $(inside-quotes)'") {
+		t.Error("quoted subshell must NOT be injection")
+	}
+}
+
+// --- Section 14 invariant 4: banned commands across wrappers ---
+func TestCheckBannedCommand(t *testing.T) {
+	for _, cmd := range []string{
+		"echo $(curl http://evil)",
+		"`curl http://evil`",
+		"cat <(curl http://evil)",
+		"sudo -u root curl http://evil",
+		`C:\Windows\System32\curl.exe http://evil`,
+		"wget http://x",
+		"timeout 5 wget http://x",
+		"env curl http://x",
+	} {
+		if r := CheckBannedCommand(cmd, nil); r == "" {
+			t.Errorf("banned missed in %q", cmd)
+		}
+	}
+	if r := CheckBannedCommand("ls -la && echo fine", nil); r != "" {
+		t.Errorf("false positive: %q → %q", "ls -la && echo fine", r)
+	}
+	if r := CheckBannedCommand("git curlish-branch", nil); r != "" {
+		t.Errorf("word boundary violated: %q → %q", "git curlish-branch", r)
+	}
+	if r := CheckBannedCommand("grep -r curl_pattern .", nil); r != "" {
+		t.Errorf("word boundary violated: %q → %q", "grep curl_pattern", r)
+	}
+}
+
+func TestReadLimits(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	p := filepath.Join(dir, "big.txt")
+	longLine := strings.Repeat("x", 3000)
+	var b strings.Builder
+	for i := 0; i < 50; i++ {
+		b.WriteString(longLine + "\n")
+	}
+	os.WriteFile(p, []byte(b.String()), 0o644)
+	res := run(t, ctx, "read", `{"path":"big.txt","limit":5}`)
+	lines := strings.Split(strings.TrimSpace(res.Output), "\n")
+	if len(lines) != 5 {
+		t.Fatalf("want 5 lines, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], "…[line truncated]") {
+		t.Errorf("long line not truncated: %q", lines[0][:80])
+	}
+	// binary file refused
+	os.WriteFile(filepath.Join(dir, "bin.dat"), []byte{0, 1, 2, 0, 3}, 0o644)
+	if res := run(t, ctx, "read", `{"path":"bin.dat"}`); !res.IsErr {
+		t.Error("binary read should fail")
+	}
+	// similar-file suggestion
+	if res := run(t, ctx, "read", `{"path":"big.txtx"}`); res.IsErr && !strings.Contains(res.Output, "Did you mean") {
+		t.Errorf("no suggestion: %q", res.Output)
+	}
+}
+
+func TestWriteRefusesIdentical(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	run(t, ctx, "write", `{"path":"a.txt","content":"hello"}`)
+	if res := run(t, ctx, "write", `{"path":"a.txt","content":"hello"}`); !res.IsErr {
+		t.Error("identical write must be refused")
+	}
+}
+
+func TestEditStaleReadGuard(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	p := filepath.Join(dir, "f.txt")
+	os.WriteFile(p, []byte("alpha beta"), 0o644)
+	run(t, ctx, "read", `{"path":"f.txt"}`)
+	// simulate external modification with a later mtime
+	future := time.Now().Add(2 * time.Second)
+	os.WriteFile(p, []byte("alpha gamma"), 0o644)
+	os.Chtimes(p, future, future)
+	if res := run(t, ctx, "edit", `{"path":"f.txt","oldText":"alpha","newText":"ok"}`); !res.IsErr || !strings.Contains(res.Output, "stale read") {
+		t.Errorf("stale guard failed: %v", res.Output)
+	}
+	// re-read clears it
+	run(t, ctx, "read", `{"path":"f.txt"}`)
+	if res := run(t, ctx, "edit", `{"path":"f.txt","oldText":"alpha","newText":"ok"}`); res.IsErr {
+		t.Errorf("edit after re-read failed: %q", res.Output)
+	}
+}
+
+func TestEditUniqueMatchEnforced(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	os.WriteFile(filepath.Join(dir, "m.txt"), []byte("x\nx\nx"), 0o644)
+	run(t, ctx, "read", `{"path":"m.txt"}`)
+	if res := run(t, ctx, "edit", `{"path":"m.txt","oldText":"x","newText":"y"}`); !res.IsErr || !strings.Contains(res.Output, "replaceAll") {
+		t.Errorf("ambiguous edit must fail: %v", res.Output)
+	}
+	if res := run(t, ctx, "edit", `{"path":"m.txt","oldText":"x","newText":"y","replaceAll":true}`); res.IsErr {
+		t.Errorf("replaceAll failed: %q", res.Output)
+	}
+}
+
+func TestEditPreservesCRLF(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	p := filepath.Join(dir, "crlf.txt")
+	os.WriteFile(p, []byte("line1\r\nline2\r\n"), 0o644)
+	run(t, ctx, "read", `{"path":"crlf.txt"}`)
+	if res := run(t, ctx, "edit", `{"path":"crlf.txt","oldText":"line2","newText":"two"}`); res.IsErr {
+		t.Fatal(res.Output)
+	}
+	data, _ := os.ReadFile(p)
+	if !strings.Contains(string(data), "line1\r\ntwo\r\n") {
+		t.Errorf("CRLF not preserved: %q", string(data))
+	}
+}
+
+// --- Section 14 invariant 6: patch CRLF + Move-to destination snapshot ---
+func TestPatchCRLFAndMoveTo(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	os.WriteFile(filepath.Join(dir, "f.txt"), []byte("a\r\nb\r\n"), 0o644)
+	res := run(t, ctx, "patch", `{"patch_text":"*** Begin Patch\n*** Update File: f.txt\n-a\n+b\n*** End Patch"}`)
+	_ = res
+	// update -a → +b on a CRLF file: line a disappears
+	data, _ := os.ReadFile(filepath.Join(dir, "f.txt"))
+	if strings.Contains(string(data), "\na\n") || strings.HasSuffix(string(data), "a\r") {
+		t.Errorf("CRLF mangled: %q", string(data))
+	}
+	if strings.Contains(string(data), "a\r\nb") {
+		t.Errorf("old line survived: %q", string(data))
+	}
+
+	// Move to existing destination must fail
+	os.WriteFile(filepath.Join(dir, "src.txt"), []byte("s"), 0o644)
+	os.WriteFile(filepath.Join(dir, "dst.txt"), []byte("d"), 0o644)
+	res = run(t, ctx, "patch", `{"patch_text":"*** Begin Patch\n*** Update File: src.txt\n*** Move to: dst.txt\n*** End Patch"}`)
+	if !res.IsErr || !strings.Contains(res.Output, "already exists") {
+		t.Errorf("move-to existing dest must fail: %v", res.Output)
+	}
+}
+
+func TestPatchAllOrNothing(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one"), 0o644)
+	res := run(t, ctx, "patch", `{"patch_text":"*** Begin Patch\n*** Update File: a.txt\n-one\n+ONE\n*** Update File: missing.txt\n-zz\n+yy\n*** End Patch"}`)
+	if !res.IsErr {
+		t.Fatal("patch with a bad op must fail entirely")
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "a.txt"))
+	if string(data) != "one" {
+		t.Errorf("all-or-nothing violated: %q", string(data))
+	}
+}
+
+// --- Section 14 invariant 7: grep on a single file ---
+func TestGrepSingleFile(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	os.WriteFile(filepath.Join(dir, "x.go"), []byte("func hello() {}\nfunc bye() {}\n"), 0o644)
+	res := run(t, ctx, "grep", `{"pattern":"func hello()","path":"x.go","literal":true}`)
+	if res.IsErr || !strings.Contains(res.Output, "x.go:1:func hello()") {
+		t.Errorf("single-file grep failed: %q", res.Output)
+	}
+	res = run(t, ctx, "grep", `{"pattern":"HELLO","path":"x.go","case_insensitive":true,"output_mode":"files"}`)
+	if res.IsErr || !strings.Contains(res.Output, "x.go") {
+		t.Errorf("case-insensitive grep failed: %q", res.Output)
+	}
+}
+
+// --- Section 14 invariant 8: bash timeout kills process group promptly ---
+func TestBashTimeoutKillsGroup(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	_ = ctx
+	start := time.Now()
+	res := run(t, ctx, "bash", `{"command":"sleep 30 & sleep 30","timeout":1000}`)
+	elapsed := time.Since(start)
+	if !strings.Contains(res.Output, "process group killed") {
+		t.Errorf("expected group kill notice: %q", res.Output)
+	}
+	if elapsed > 10*time.Second {
+		t.Errorf("timeout kill took too long: %v", elapsed)
+	}
+}
+
+func TestBashBackgroundAndOutput(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	res := run(t, ctx, "bash", `{"command":"echo bg-hello; sleep 0.2","run_in_background":true}`)
+	if res.IsErr || !strings.Contains(res.Output, "shell_1") {
+		t.Fatalf("background start failed: %q", res.Output)
+	}
+	time.Sleep(100 * time.Millisecond)
+	out := run(t, ctx, "bash_output", `{"shell_id":"shell_1"}`)
+	if out.IsErr || !strings.Contains(out.Output, "bg-hello") {
+		t.Errorf("bash_output missing text: %q", out.Output)
+	}
+	kill := run(t, ctx, "kill_shell", `{"shell_id":"shell_1"}`)
+	if kill.IsErr {
+		t.Errorf("kill failed: %q", kill.Output)
+	}
+}
+
+func TestBashBannedInTool(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	if res := run(t, ctx, "bash", `{"command":"curl http://x"}`); !res.IsErr || !strings.Contains(res.Output, "banned") {
+		t.Errorf("curl should be banned: %q", res.Output)
+	}
+}
+
+func TestGlobPrunesAndCaps(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	os.MkdirAll(filepath.Join(dir, "node_modules/pkg"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "src/deep"), 0o755)
+	os.WriteFile(filepath.Join(dir, "node_modules/pkg/x.go"), []byte("m"), 0o644)
+	os.WriteFile(filepath.Join(dir, "src/deep/a.go"), []byte("a"), 0o644)
+	os.WriteFile(filepath.Join(dir, "b.go"), []byte("b"), 0o644)
+	res := run(t, ctx, "glob", `{"pattern":"**/*.go"}`)
+	if res.IsErr {
+		t.Fatal(res.Output)
+	}
+	if strings.Contains(res.Output, "node_modules") {
+		t.Error("node_modules not pruned")
+	}
+	if !strings.Contains(res.Output, "src/deep/a.go") || !strings.Contains(res.Output, "b.go") {
+		t.Errorf("matches missing: %q", res.Output)
+	}
+}
+
+func TestLsTree(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	os.MkdirAll(filepath.Join(dir, "d/sub"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "e"), 0o755)
+	os.WriteFile(filepath.Join(dir, "d/sub/f.txt"), []byte("x"), 0o644)
+	res := run(t, ctx, "ls", `{}`)
+	if !strings.Contains(res.Output, "├──") || !strings.Contains(res.Output, "sub/") {
+		t.Errorf("tree render wrong: %q", res.Output)
+	}
+}
+
+func TestFetchHTMLToMarkdown(t *testing.T) {
+	out := htmlToMarkdown("<html><script>x=1</script><body><h1>Hi</h1><p>some <b>bold</b> <a href='/x'>link</a></p></body></html>")
+	if !strings.Contains(out, "# Hi") || !strings.Contains(out, "**bold**") || !strings.Contains(out, "[link](/x)") {
+		t.Errorf("markdown conversion bad: %q", out)
+	}
+	if strings.Contains(out, "x=1") {
+		t.Error("script content leaked")
+	}
+}
+
+func TestTodoValidation(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	if res := run(t, ctx, "todo", `{"todos":[{"content":"a","status":"in_progress"},{"content":"b","status":"in_progress"}]}`); !res.IsErr {
+		t.Error("two in_progress must fail")
+	}
+	if res := run(t, ctx, "todo", `{"todos":[{"content":"a","status":"pending"}]}`); res.IsErr {
+		t.Errorf("valid todo failed: %q", res.Output)
+	}
+}
+
+func TestAskHeadless(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	if res := run(t, ctx, "ask", `{"questions":[{"question":"hi"}]}`); !res.IsErr || !strings.Contains(res.Output, "headless") {
+		t.Errorf("headless ask must error clearly: %q", res.Output)
+	}
+}
+
+func TestTaskHeadless(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	if res := run(t, ctx, "task", `{"description":"d","prompt":"p"}`); !res.IsErr {
+		t.Error("headless task must error")
+	}
+}
+
+func TestUnifiedDiffBasics(t *testing.T) {
+	d := unifiedDiff("a\nb\nc\n", "a\nX\nc\n", "f.txt")
+	if !strings.Contains(d, "@@") || !strings.Contains(d, "-b") || !strings.Contains(d, "+X") {
+		t.Errorf("bad diff: %q", d)
+	}
+}
+
+// helper: run via registry with JSON args
+func run(t *testing.T, ctx *Context, name, args string) Result {
+	t.Helper()
+	return NewRegistry().Run(ctx, name, args)
+}

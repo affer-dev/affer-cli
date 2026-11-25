@@ -1,0 +1,357 @@
+package lsp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func execLookPath(name string) (string, error) {
+	return exec.LookPath(name)
+}
+
+func fakeServerCmd(t *testing.T, logFile string) ServerConfig {
+	t.Helper()
+	py, err := execLookPath("python3")
+	if err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+	abs, err := filepath.Abs("testdata/fake_lsp.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ServerConfig{
+		Name:    "fake",
+		Command: py,
+		Args:    []string{abs},
+		Env:     map[string]string{"AFFER_LSP_LOG": logFile},
+	}
+}
+
+func startFake(t *testing.T, logFile string) *Conn {
+	t.Helper()
+	cfg := fakeServerCmd(t, logFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Start(ctx, cfg)
+	if err != nil {
+		t.Fatalf("start fake lsp: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// readLog polls the fake server's log file until pred is true or timeout.
+func readLog(t *testing.T, logFile string, pred func([]map[string]any) bool) []map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(logFile)
+		if err == nil && len(data) > 0 {
+			var entries []map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				var m map[string]any
+				if json.Unmarshal([]byte(line), &m) == nil {
+					entries = append(entries, m)
+				}
+			}
+			if pred(entries) {
+				return entries
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	data, _ := os.ReadFile(logFile)
+	t.Fatalf("log condition not met within timeout; log so far: %s", data)
+	return nil
+}
+
+func TestFramingRoundTripLargeBody(t *testing.T) {
+	c := startFake(t, "")
+	// Body well over 4096 bytes proves byte-exact Content-Length reads.
+	big := strings.Repeat("affer-lsp-framing-", 500) // 9000 bytes
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := c.rpc(ctx, "test/echo", map[string]any{"text": big})
+	if err != nil {
+		t.Fatalf("echo rpc: %v", err)
+	}
+	var out struct {
+		Echo struct {
+			Text string `json:"text"`
+		} `json:"echo"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Echo.Text != big {
+		t.Fatalf("echoed body mismatch: got %d bytes want %d bytes", len(out.Echo.Text), len(big))
+	}
+}
+
+func TestDidOpenOnceAndDidChangeVersions(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "log.jsonl")
+	c := startFake(t, logFile)
+	root := t.TempDir()
+	c.SetRoot(root)
+	uri := PathToURI(filepath.Join(root, "main.go"))
+
+	if err := c.DidOpen(uri, "", "package main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DidOpen(uri, "", "package main again"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DidChange(uri, "package main v2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DidChange(uri, "package main v3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DidSave(uri); err != nil {
+		t.Fatal(err)
+	}
+
+	entries := readLog(t, logFile, func(es []map[string]any) bool {
+		opens := 0
+		for _, e := range es {
+			if e["method"] == "textDocument/didOpen" {
+				opens++
+			}
+		}
+		return opens == 1 && hasEvent(es, "textDocument/didSave")
+	})
+
+	var opens, changes, saves int
+	for _, e := range entries {
+		switch e["method"] {
+		case "textDocument/didOpen":
+			opens++
+			if e["languageId"] != "go" {
+				t.Errorf("languageId = %v, want go", e["languageId"])
+			}
+			if v, _ := e["version"].(float64); v != 1 {
+				t.Errorf("didOpen version = %v, want 1", e["version"])
+			}
+		case "textDocument/didChange":
+			changes++
+			v, _ := e["version"].(float64)
+			if changes == 1 && v != 2 {
+				t.Errorf("first didChange version = %v, want 2", v)
+			}
+			if changes == 2 && v != 3 {
+				t.Errorf("second didChange version = %v, want 3", v)
+			}
+		case "textDocument/didSave":
+			saves++
+		}
+	}
+	if opens != 1 {
+		t.Errorf("didOpen sent %d times, want 1 (second DidOpen must be ignored)", opens)
+	}
+	if changes != 2 {
+		t.Errorf("didChange count = %d, want 2", changes)
+	}
+	if saves != 1 {
+		t.Errorf("didSave count = %d, want 1", saves)
+	}
+
+	// didChange before any open must not be sent.
+	logFile2 := filepath.Join(t.TempDir(), "log2.jsonl")
+	c2 := startFake(t, logFile2)
+	if err := c2.DidChange(uri, "never opened"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.DidSave(uri); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if data, err := os.ReadFile(logFile2); err == nil && len(strings.TrimSpace(string(data))) > 0 {
+		t.Errorf("expected empty log for unopened doc, got: %s", data)
+	}
+}
+
+func hasEvent(entries []map[string]any, method string) bool {
+	for _, e := range entries {
+		if e["method"] == method {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMultiServerDiagnosticsMerge(t *testing.T) {
+	root := t.TempDir()
+	logA := filepath.Join(t.TempDir(), "a.jsonl")
+	logB := filepath.Join(t.TempDir(), "b.jsonl")
+	cfgA := fakeServerCmd(t, logA)
+	cfgA.Name = "server-a"
+	cfgB := fakeServerCmd(t, logB)
+	cfgB.Name = "server-b"
+
+	m := NewManager(root)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if errs := m.StartAll(ctx, []ServerConfig{cfgA, cfgB}); len(errs) > 0 {
+		t.Fatalf("StartAll errors: %v", errs)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	target := filepath.Join(root, "trigger.go")
+	uri := PathToURI(target)
+	// Both servers open the SAME file; each publishes its own diagnostics.
+	m.DidOpenAll(uri, "", "package main")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(m.Conn("server-a").GetDiagnostics(target)) >= 2 &&
+			len(m.Conn("server-b").GetDiagnostics(target)) >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Merged across servers: 2 from A + 2 from B = 4, not overwritten to 2.
+	merged := m.GetDiagnostics(target)
+	if got := strings.Count(merged, "<file_diagnostics>"); got != 4 {
+		t.Errorf("merged file_diagnostics count = %d, want 4 (merge, not overwrite)\nblob:\n%s", got, merged)
+	}
+	if !strings.Contains(merged, "<diagnostic_summary>4 diagnostic(s)</diagnostic_summary>") {
+		t.Errorf("missing/incorrect diagnostic_summary:\n%s", merged)
+	}
+	if !strings.Contains(merged, "<project_diagnostics>") {
+		t.Errorf("missing project_diagnostics section:\n%s", merged)
+	}
+	if !strings.Contains(merged, `path="`+"trigger.go"+`"`) {
+		t.Errorf("project_diagnostics should list trigger.go:\n%s", merged)
+	}
+}
+
+func TestCloseRejectsPendingRequest(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "log.jsonl")
+	cfg := fakeServerCmd(t, logFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := Start(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer rcancel()
+		_, err := c.rpc(rctx, "test/never", map[string]any{})
+		errCh <- err
+	}()
+	// Give the request time to be sent and become pending.
+	time.Sleep(200 * time.Millisecond)
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("pending request must be rejected with an error on Close")
+		}
+		if !strings.Contains(err.Error(), "closed") {
+			t.Errorf("reject error = %v, want something mentioning closed", err)
+		}
+	default:
+		t.Fatal("no error delivered to pending request")
+	}
+	// Open-document state must be cleared.
+	c.docMu.Lock()
+	if len(c.openedUris) != 0 || len(c.docVersions) != 0 {
+		t.Errorf("open-document state not cleared on Close")
+	}
+	c.docMu.Unlock()
+}
+
+func TestURIToPathRoundTrip(t *testing.T) {
+	cases := []string{
+		"/tmp/x/y.go",
+		"/home/user/my project/file with space.ts",
+		"/root/pl+us,comma#.json",
+	}
+	for _, p := range cases {
+		uri := PathToURI(p)
+		if !strings.HasPrefix(uri, "file://") {
+			t.Errorf("PathToURI(%q) = %q, not a file URI", p, uri)
+		}
+		back := URIToPath(uri)
+		if back != p {
+			t.Errorf("round trip failed: %q -> %q -> %q", p, uri, back)
+		}
+	}
+	if URIToPath("file:///a/b%20c/d.txt") != "/a/b c/d.txt" {
+		t.Errorf("URIToPath percent decoding failed")
+	}
+	if URIToPath("not-a-uri") != "not-a-uri" {
+		t.Errorf("URIToPath should pass through non-file URIs")
+	}
+}
+
+func TestNormalizeToRel(t *testing.T) {
+	root := "/proj"
+	if got := NormalizeToRel(root, PathToURI("/proj/src/a.go")); got != "src/a.go" {
+		t.Errorf("NormalizeToRel = %q, want src/a.go", got)
+	}
+	if got := NormalizeToRel(root, PathToURI("/other/b.go")); got != PathToURI("/other/b.go") {
+		t.Errorf("out-of-root path should stay a URI, got %q", got)
+	}
+}
+
+func TestLanguageIDMapping(t *testing.T) {
+	cases := map[string]string{
+		"a.ts": "typescript", "a.tsx": "typescriptreact", "a.js": "javascript",
+		"a.jsx": "javascriptreact", "a.go": "go", "a.py": "python",
+		"a.rs": "rust", "a.json": "json", "a.md": "markdown",
+		"a.sh": "shellscript", "a.c": "c", "a.cpp": "cpp", "a.java": "java",
+		"a.yaml": "yaml",
+	}
+	for name, want := range cases {
+		if got := LanguageID(name); got != want {
+			t.Errorf("LanguageID(%q) = %q, want %q", name, got, want)
+		}
+	}
+	if got := LanguageID("a.rb"); got != "plaintext" {
+		t.Errorf("LanguageID(unknown) = %q, want plaintext", got)
+	}
+}
+
+func TestConcurrentRPCs(t *testing.T) {
+	c := startFake(t, "")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			want := fmt.Sprintf("payload-%d", i)
+			res, err := c.rpc(ctx, "test/echo", map[string]any{"text": want})
+			if err != nil {
+				t.Errorf("rpc %d: %v", i, err)
+				return
+			}
+			var out struct {
+				Echo struct {
+					Text string `json:"text"`
+				} `json:"echo"`
+			}
+			if json.Unmarshal(res, &out) != nil || out.Echo.Text != want {
+				t.Errorf("rpc %d: mismatched response", i)
+			}
+		}(i)
+	}
+	wg.Wait()
+}

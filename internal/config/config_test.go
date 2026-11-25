@@ -1,0 +1,505 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// isolate gives each test a private XDG config home and clears the
+// AFFER_* env vars that Load consults.
+func isolate(t *testing.T) (cfgHome, projectDir string) {
+	t.Helper()
+	root := t.TempDir()
+	cfgHome = filepath.Join(root, "config")
+	projectDir = filepath.Join(root, "project")
+	for _, d := range []string{cfgHome, projectDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("HOME", root)
+	for _, k := range []string{"AFFER_MODEL", "AFFER_SMALL_MODEL", "AFFER_LOCAL_ENDPOINT",
+		"AFFER_DATA_DIR", "AFFER_CONFIG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		"GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY",
+		"OPENROUTER_API_KEY", "AFFER_ANTHROPIC_API_KEY", "AFFER_GROQ_API_KEY"} {
+		t.Setenv(k, "")
+	}
+	// marker so project discovery cannot escape the temp root
+	if err := os.WriteFile(filepath.Join(root, ".git"), []byte("gitdir: x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return cfgHome, projectDir
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	_, dir := isolate(t)
+	cfg, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Model.Provider != "anthropic" || cfg.Model.ID != "claude-sonnet-5-5" {
+		t.Errorf("model = %+v", cfg.Model)
+	}
+	if cfg.SmallModel.Provider != "groq" || cfg.SmallModel.ID != "openai/gpt-oss-20b" {
+		t.Errorf("smallModel = %+v", cfg.SmallModel)
+	}
+	if cfg.SmallModel.String() != "groq/openai/gpt-oss-20b" {
+		t.Errorf("smallModel string = %q", cfg.SmallModel.String())
+	}
+	if !cfg.AutoCompact {
+		t.Error("autoCompact should default true")
+	}
+	if cfg.TUI.Theme != "affer" {
+		t.Errorf("theme = %q", cfg.TUI.Theme)
+	}
+	if cfg.Bash.DefaultTimeoutMs != 120000 || cfg.Bash.MaxTimeoutMs != 600000 {
+		t.Errorf("timeouts = %d/%d", cfg.Bash.DefaultTimeoutMs, cfg.Bash.MaxTimeoutMs)
+	}
+	for _, want := range []string{"curl", "wget", "nc"} {
+		found := false
+		for _, b := range cfg.Bash.Banned {
+			if b == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("banned missing %q", want)
+		}
+	}
+}
+
+func TestParseErrorPosition(t *testing.T) {
+	home, dir := isolate(t)
+	path := filepath.Join(home, "affer", "affer.json")
+	write(t, path, "{\n  \"model\": \"anthropic/claude-sonnet-5-5\",\n  \"tui\": { \"theme\": affer }\n}\n")
+
+	_, err := Load(Options{Dir: dir})
+	if err == nil {
+		t.Fatal("expected parse error")
+	}
+	msg := err.Error()
+	want := path + ":3:21: $: parse error:"
+	if !strings.Contains(msg, want) {
+		t.Fatalf("error %q does not contain %q", msg, want)
+	}
+}
+
+func TestValidationIssuePositions(t *testing.T) {
+	home, dir := isolate(t)
+	path := filepath.Join(home, "affer", "affer.json")
+	write(t, path, `{
+  "model": "anthropic/claude-sonnet-5-5",
+  "models": ["typo"],
+  "providers": {
+    "mine": { "type": "openai" }
+  },
+  "permissions": { "rules": { "allow": [1] } }
+}
+`)
+	_, err := Load(Options{Dir: dir})
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	ve, ok := err.(*ValidationError)
+	if !ok {
+		t.Fatalf("error type %T", err)
+	}
+	if len(ve.Issues) != 3 {
+		t.Fatalf("issues = %d: %v", len(ve.Issues), ve.Issues)
+	}
+	wantSubstrings := []string{
+		path + ":3:3: $.models: unknown top-level key \"models\"",
+		path + ":5:15: $.providers.mine.type: provider type \"openai\" must be one of anthropic, openai-compatible, gemini",
+		path + ":7:41: $.permissions.rules.allow.0: must be a string",
+	}
+	for i, want := range wantSubstrings {
+		if ve.Issues[i] != want {
+			t.Errorf("issue %d =\n  %q\nwant\n  %q", i, ve.Issues[i], want)
+		}
+	}
+}
+
+func TestBOMCommentsTrailingCommas(t *testing.T) {
+	home, dir := isolate(t)
+	path := filepath.Join(home, "affer", "affer.json")
+	write(t, path, "\uFEFF{\n  // leading comment\n  \"model\": \"openai/gpt-4o\", /* inline */\n  \"contextPaths\": [\"AGENTS.md\", \"docs/**\",],\n  \"tui\": { \"theme\": \"gruvbox\", },\n}\n")
+	cfg, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Model.Provider != "openai" || cfg.Model.ID != "gpt-4o" {
+		t.Errorf("model = %+v", cfg.Model)
+	}
+	if len(cfg.ContextPaths) != 2 || cfg.ContextPaths[1] != "docs/**" {
+		t.Errorf("contextPaths = %v", cfg.ContextPaths)
+	}
+	if cfg.TUI.Theme != "gruvbox" {
+		t.Errorf("theme = %q", cfg.TUI.Theme)
+	}
+}
+
+func TestModelObjectForm(t *testing.T) {
+	home, dir := isolate(t)
+	write(t, filepath.Join(home, "affer", "affer.json"),
+		"{\n  \"model\": { \"provider\": \"gemini\", \"id\": \"gemini-2.5-pro\" },\n  \"agents\": { \"coder\": { \"model\": \"anthropic/claude-sonnet-5-5\", \"maxTokens\": 8192, \"reasoningEffort\": \"high\" } }\n}\n")
+	cfg, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Model.Provider != "gemini" || cfg.Model.ID != "gemini-2.5-pro" {
+		t.Errorf("model = %+v", cfg.Model)
+	}
+	coder := cfg.Agents["coder"]
+	if coder.Model.Provider != "anthropic" || coder.MaxTokens != 8192 || coder.ReasoningEffort != "high" {
+		t.Errorf("coder = %+v", coder)
+	}
+}
+
+func TestModelValidation(t *testing.T) {
+	cases := []struct{ name, body, wantSubstr string }{
+		{"no slash", `{"model": "sonnet"}`, "$.model: model \"sonnet\" must be \"provider/id\""},
+		{"object missing id", `{"model": {"provider": "a"}}`, "$.model: model object requires both provider and id"},
+		{"bad number", `{"model": 12}`, "$.model: must be a string \"provider/id\" or object {provider, id}"},
+		{"bad theme", `{"tui": {"theme": "solarized"}}`, "$.tui.theme: theme \"solarized\" must be one of affer, catppuccin, gruvbox, tokyonight"},
+		{"bad rules", `{"permissions": {"rules": {"deny": [true]}}}`, "$.permissions.rules.deny.0: must be a string"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home, dir := isolate(t)
+			write(t, filepath.Join(home, "affer", "affer.json"), tc.body)
+			_, err := Load(Options{Dir: dir})
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error %q missing %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestLayerMergePrecedence(t *testing.T) {
+	home, dir := isolate(t)
+	write(t, filepath.Join(home, "affer", "affer.json"), `{
+  "model": "global/one",
+  "smallModel": "global/small",
+  "tui": { "theme": "catppuccin" },
+  "providers": { "alpha": { "type": "anthropic", "baseURL": "https://global.example" } },
+  "bash": { "defaultTimeoutMs": 5000 }
+}
+`)
+	write(t, filepath.Join(dir, "affer.json"), `{
+  "model": "project/two",
+  "tui": { "theme": "gruvbox" },
+  "providers": { "alpha": { "apiKey": "literal-key" } }
+}
+`)
+	extra := filepath.Join(t.TempDir(), "extra.json")
+	write(t, extra, `{
+  "model": "extra/three",
+  "bash": { "banned": ["telnet"] }
+}
+`)
+
+	cfg, err := Load(Options{Dir: dir, ExtraPath: extra})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Model.String(); got != "extra/three" {
+		t.Errorf("model = %q, want extra/three", got)
+	}
+	// smallModel only set globally: survives.
+	if got := cfg.SmallModel.String(); got != "global/small" {
+		t.Errorf("smallModel = %q", got)
+	}
+	// project overrides global theme; extra does not mention tui.
+	if cfg.TUI.Theme != "gruvbox" {
+		t.Errorf("theme = %q, want gruvbox", cfg.TUI.Theme)
+	}
+	// deep merge of provider entries: type/baseURL from global, apiKey from project.
+	p := cfg.Providers["alpha"]
+	if p == nil {
+		t.Fatal("provider alpha missing")
+	}
+	if p.BaseURL != "https://global.example" || p.APIKey != "literal-key" || p.Type != ProviderAnthropic {
+		t.Errorf("provider alpha = %+v", p)
+	}
+	// extra replaces the banned list wholesale, global timeout survives.
+	if len(cfg.Bash.Banned) != 1 || cfg.Bash.Banned[0] != "telnet" {
+		t.Errorf("banned = %v", cfg.Bash.Banned)
+	}
+	if cfg.Bash.DefaultTimeoutMs != 5000 {
+		t.Errorf("defaultTimeoutMs = %d", cfg.Bash.DefaultTimeoutMs)
+	}
+}
+
+func TestEnvOverrides(t *testing.T) {
+	_, dir := isolate(t)
+	t.Setenv("AFFER_MODEL", "openrouter/meta-llama/llama-3")
+	t.Setenv("AFFER_SMALL_MODEL", "groq/llama-3.1-8b")
+	t.Setenv("AFFER_LOCAL_ENDPOINT", "http://localhost:11434/v1")
+	t.Setenv("AFFER_DATA_DIR", "/tmp/affer-data-test")
+
+	cfg, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Model.Provider != "openrouter" || cfg.Model.ID != "meta-llama/llama-3" {
+		t.Errorf("model = %+v", cfg.Model)
+	}
+	if cfg.SmallModel.Provider != "groq" || cfg.SmallModel.ID != "llama-3.1-8b" {
+		t.Errorf("smallModel = %+v", cfg.SmallModel)
+	}
+	local, ok := cfg.Providers["local"]
+	if !ok || local.BaseURL != "http://localhost:11434/v1" || local.Type != ProviderOpenAICompatible {
+		t.Errorf("local provider = %+v", local)
+	}
+	if cfg.Data.Directory != "/tmp/affer-data-test" {
+		t.Errorf("data dir = %q", cfg.Data.Directory)
+	}
+}
+
+func TestHeaderEnvExpansion(t *testing.T) {
+	home, dir := isolate(t)
+	t.Setenv("MY_TOKEN", "s3cret")
+	t.Setenv("MISSING_VAR_UNSET_FOR_TEST", "")
+	write(t, filepath.Join(home, "affer", "affer.json"), `{
+  "providers": {
+    "corp": {
+      "type": "openai-compatible",
+      "baseURL": "https://corp.example/v1",
+      "headers": {
+        "Authorization": "Bearer ${MY_TOKEN}",
+        "X-Static": "plain",
+        "X-Missing": "${MISSING_VAR_UNSET_FOR_TEST}"
+      }
+    }
+  }
+}
+`)
+	cfg, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	h := cfg.Providers["corp"].Headers
+	if h["Authorization"] != "Bearer s3cret" {
+		t.Errorf("Authorization = %q", h["Authorization"])
+	}
+	if h["X-Static"] != "plain" {
+		t.Errorf("X-Static = %q", h["X-Static"])
+	}
+	if h["X-Missing"] != "" {
+		t.Errorf("X-Missing = %q, want empty", h["X-Missing"])
+	}
+}
+
+func TestDotPathGetSet(t *testing.T) {
+	cfg := NewDefault()
+	if err := Set(cfg, "model", "openai/gpt-4o"); err != nil {
+		t.Fatalf("Set model: %v", err)
+	}
+	if cfg.Model.Provider != "openai" || cfg.Model.ID != "gpt-4o" {
+		t.Errorf("model = %+v", cfg.Model)
+	}
+	if err := Set(cfg, "permissions.defaultMode", "plan"); err != nil {
+		t.Fatalf("Set permissions.defaultMode: %v", err)
+	}
+	if cfg.Permissions.DefaultMode != "plan" {
+		t.Errorf("defaultMode = %q", cfg.Permissions.DefaultMode)
+	}
+	if err := Set(cfg, "bash.defaultTimeoutMs", float64(1000)); err != nil {
+		t.Fatalf("Set bash.defaultTimeoutMs: %v", err)
+	}
+	if cfg.Bash.DefaultTimeoutMs != 1000 {
+		t.Errorf("defaultTimeoutMs = %d", cfg.Bash.DefaultTimeoutMs)
+	}
+	if err := Set(cfg, "mcpServers.files.command", "npx"); err != nil {
+		t.Fatalf("Set mcpServers.files.command: %v", err)
+	}
+	if cfg.MCPServers["files"].Command != "npx" {
+		t.Errorf("mcp command = %+v", cfg.MCPServers["files"])
+	}
+	if err := Set(cfg, "providers.corp.apiKey", "k-1"); err != nil {
+		t.Fatalf("Set providers.corp.apiKey: %v", err)
+	}
+	if cfg.Providers["corp"].APIKey != "k-1" {
+		t.Errorf("provider apiKey = %+v", cfg.Providers["corp"])
+	}
+	if err := Set(cfg, "tui.theme", "tokyonight"); err != nil {
+		t.Fatalf("Set tui.theme: %v", err)
+	}
+	if v, ok := Get(cfg, "tui.theme"); !ok || v != "tokyonight" {
+		t.Errorf("Get tui.theme = %v %v", v, ok)
+	}
+	if v, ok := Get(cfg, "model.provider"); !ok || v != "openai" {
+		t.Errorf("Get model.provider = %v %v", v, ok)
+	}
+	if v, ok := Get(cfg, "permissions.defaultMode"); !ok || v != "plan" {
+		t.Errorf("Get permissions.defaultMode = %v %v", v, ok)
+	}
+	if _, ok := Get(cfg, "nope.nothing"); ok {
+		t.Error("expected missing path")
+	}
+}
+
+func TestDotPathForbiddenKeys(t *testing.T) {
+	cfg := NewDefault()
+	bad := []string{"__proto__", "constructor", "prototype", "permissions.__proto__", "providers.constructor.apiKey", "hooks.__proto__.x"}
+	for _, p := range bad {
+		if _, ok := Get(cfg, p); ok {
+			t.Errorf("Get(%q) should be rejected", p)
+		}
+		if err := Set(cfg, p, "x"); err == nil {
+			t.Errorf("Set(%q) should be rejected", p)
+		}
+	}
+	if err := SetInFile(filepath.Join(t.TempDir(), "affer.json"), "__proto__", "x"); err == nil {
+		t.Error("SetInFile(__proto__) should be rejected")
+	}
+}
+
+func TestSetInFilePreservesCommentsAndUnknownKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "affer.json")
+	original := `// affer config
+{
+  // which model to use
+  "model": "anthropic/claude-sonnet-5-5", // default model
+  "customUnknown": { "keep": [1, 2, 3] },
+  "tui": {
+    // theme note
+    "theme": "affer"
+  }
+}
+`
+	write(t, path, original)
+
+	if err := SetInFile(path, "tui.theme", "gruvbox"); err != nil {
+		t.Fatalf("SetInFile: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	for _, want := range []string{
+		"// affer config",
+		"// which model to use",
+		"// default model",
+		"// theme note",
+		`"customUnknown": { "keep": [1, 2, 3] }`,
+		`"model": "anthropic/claude-sonnet-5-5"`,
+		`"theme": "gruvbox"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("rewritten file missing %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, `"theme": "affer"`) {
+		t.Error("old theme value still present")
+	}
+
+	// The model node must still be on its original line (order preserved).
+	if strings.Index(s, `"model"`) > strings.Index(s, `"customUnknown"`) {
+		t.Errorf("key order changed:\n%s", s)
+	}
+}
+
+func TestSetInFileCreatesMissingPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "affer.json")
+	write(t, path, `{
+  // keep me
+  "model": "anthropic/claude-sonnet-5-5"
+}
+`)
+	if err := SetInFile(path, "permissions.defaultMode", "plan"); err != nil {
+		t.Fatalf("SetInFile: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(data)
+	if !strings.Contains(s, `"defaultMode": "plan"`) {
+		t.Errorf("missing created value:\n%s", s)
+	}
+	if !strings.Contains(s, "// keep me") {
+		t.Errorf("comment lost:\n%s", s)
+	}
+	// Result must be loadable.
+	cfg, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load after SetInFile: %v", err)
+	}
+	if cfg.Permissions.DefaultMode != "plan" {
+		t.Errorf("defaultMode = %q", cfg.Permissions.DefaultMode)
+	}
+}
+
+func TestBlockCommentPreservation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "affer.json")
+	write(t, path, `/* header
+   spanning lines */
+{
+  /* intro */ "model": "anthropic/claude-sonnet-5-5",
+  "tui": { "theme": "affer" } // end
+}
+`)
+	if err := SetInFile(path, "tui.theme", "gruvbox"); err != nil {
+		t.Fatalf("SetInFile: %v", err)
+	}
+	s := readFileStr(t, path)
+	for _, want := range []string{"/* header", "spanning lines */", "/* intro */", "// end"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q:\n%s", want, s)
+		}
+	}
+}
+
+func readFileStr(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestSaveRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "affer.json")
+	cfg := NewDefault()
+	cfg.Permissions.DefaultMode = "accept-edits"
+	cfg.Providers = map[string]*ProviderConfig{
+		"corp": {Type: ProviderOpenAICompatible, BaseURL: "https://corp.example/v1"},
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Permissions.DefaultMode != "accept-edits" {
+		t.Errorf("defaultMode = %q", loaded.Permissions.DefaultMode)
+	}
+	if loaded.Providers["corp"].BaseURL != "https://corp.example/v1" {
+		t.Errorf("provider = %+v", loaded.Providers["corp"])
+	}
+}

@@ -1,0 +1,376 @@
+package ai
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/affer-dev/affer/internal/schema"
+	"github.com/google/uuid"
+)
+
+type geminiProvider struct {
+	baseProvider
+}
+
+func newGeminiProvider(cfg ProviderConfig) *geminiProvider {
+	return &geminiProvider{baseProvider{cfg: cfg}}
+}
+
+// Chat streams one gemini :streamGenerateContent completion.
+func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
+	p.model = req.Model
+	p.price = p.cfg.Models[req.Model]
+
+	maxTok, errEv := p.precheck(req)
+	ch := make(chan schema.AiEvent, maxStreamEventSize)
+	if errEv != nil {
+		ch <- *errEv
+		close(ch)
+		return ch, nil
+	}
+
+	msgs := normalizeMessages(req.Messages)
+
+	go func() {
+		defer close(ch)
+		max := maxTok
+		useThinking := req.ThinkingBudget > 0
+		for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
+			body, err := p.buildBody(req, msgs, max, useThinking)
+			if err != nil {
+				emitError(ctx, ch, http.StatusInternalServerError, "ai: gemini: build request: "+err.Error())
+				return
+			}
+			endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/models/" + req.Model + ":streamGenerateContent?alt=sse"
+			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body)
+			if err != nil {
+				emitError(ctx, ch, 0, "ai: gemini: "+err.Error())
+				return
+			}
+			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
+				text := readJSONBody(resp.Body)
+				resp.Body.Close()
+				// Retry ONCE without thinkingConfig when the error blames thinking.
+				if useThinking && strings.Contains(strings.ToLower(text), "thinking") {
+					useThinking = false
+					continue
+				}
+				if adapt < maxOverflowAdapt && isOverflowBody(text) {
+					reported, _ := parseOverflowTokens(text)
+					max = p.adaptMaxTokens(max, reported)
+					continue
+				}
+				emitError(ctx, ch, resp.StatusCode, "ai: gemini: "+resp.Status+": "+strings.TrimSpace(text))
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				text := readJSONBody(resp.Body)
+				resp.Body.Close()
+				emitError(ctx, ch, resp.StatusCode, "ai: gemini: "+resp.Status+": "+strings.TrimSpace(text))
+				return
+			}
+			p.stream(ctx, resp.Body, ch)
+			return
+		}
+	}()
+	return ch, nil
+}
+
+func (p *geminiProvider) headers() map[string]string {
+	h := map[string]string{"accept": "text/event-stream"}
+	if p.cfg.APIKey != "" {
+		h["x-goog-api-key"] = p.cfg.APIKey
+	}
+	for k, v := range p.cfg.Headers {
+		h[k] = v
+	}
+	return h
+}
+
+func (p *geminiProvider) stream(ctx context.Context, body io.Reader, ch chan schema.AiEvent) {
+	var stop schema.StopReason
+	stopSet := false
+	usage := schema.Usage{}
+
+	sr := newSSEReader(body)
+	for {
+		payload, err := sr.Next()
+		if err != nil {
+			if err != io.EOF {
+				emitError(ctx, ch, 0, "ai: gemini: stream read: "+err.Error())
+				return
+			}
+			break
+		}
+		if strings.TrimSpace(payload) == "" {
+			continue
+		}
+		var ev struct {
+			Candidates []struct {
+				Content struct {
+					Parts []map[string]any `json:"parts"`
+				} `json:"content"`
+				FinishReason *string `json:"finishReason"`
+			} `json:"candidates"`
+			UsageMetadata *struct {
+				PromptTokenCount        int `json:"promptTokenCount"`
+				CandidatesTokenCount    int `json:"candidatesTokenCount"`
+				ThoughtsTokenCount      int `json:"thoughtsTokenCount"`
+				CachedContentTokenCount int `json:"cachedContentTokenCount"`
+			} `json:"usageMetadata"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			continue
+		}
+		if ev.UsageMetadata != nil {
+			u := ev.UsageMetadata
+			usage.Input = u.PromptTokenCount
+			usage.CacheRead = u.CachedContentTokenCount
+			if u.CandidatesTokenCount > 0 || u.ThoughtsTokenCount > 0 {
+				usage.Output = u.CandidatesTokenCount + u.ThoughtsTokenCount
+			}
+			usage.Cost = usage.ComputeCost(p.price)
+			sendEvent(ctx, ch, schema.AiEvent{Type: "usage", Usage: &usage})
+		}
+		for _, c := range ev.Candidates {
+			if c.FinishReason != nil && *c.FinishReason != "" {
+				switch *c.FinishReason {
+				case "STOP":
+					stop, stopSet = schema.StopEndTurn, true
+				case "MAX_TOKENS":
+					stop, stopSet = schema.StopMaxTokens, true
+				default:
+					stop, stopSet = schema.StopOther, true
+				}
+			}
+			for _, part := range c.Content.Parts {
+				sig, _ := part["thoughtSignature"].(string)
+				if fc, ok := part["functionCall"].(map[string]any); ok {
+					name, _ := fc["name"].(string)
+					var args any = fc["args"]
+					if args == nil {
+						args = map[string]any{}
+					}
+					tEv := schema.AiEvent{
+						Type:   "tool_call",
+						CallID: geminiCallID(),
+						Tool:   name,
+						Args:   args,
+					}
+					if sig != "" {
+						tEv.ExtraContent = map[string]any{
+							"google": map[string]any{"thought_signature": sig},
+						}
+					}
+					sendEvent(ctx, ch, tEv)
+					continue
+				}
+				text, _ := part["text"].(string)
+				if text == "" && sig == "" {
+					continue
+				}
+				thought, _ := part["thought"].(bool)
+				typ := "text_delta"
+				if thought {
+					typ = "reasoning_delta"
+				}
+				dEv := schema.AiEvent{Type: typ, Text: text}
+				if sig != "" {
+					dEv.ExtraContent = map[string]any{
+						"google": map[string]any{"thought_signature": sig},
+					}
+				}
+				sendEvent(ctx, ch, dEv)
+			}
+		}
+	}
+	if !stopSet {
+		emitEnd(ctx, ch, schema.StopTruncated)
+		return
+	}
+	emitEnd(ctx, ch, stop)
+}
+
+// geminiCallID produces a collision-free call id from a fresh uuid.
+func geminiCallID() string {
+	u := uuid.New()
+	return "call_g_" + hexN(u, 12)
+}
+
+func hexN(u uuid.UUID, n int) string {
+	var buf [32]byte
+	const hexdigits = "0123456789abcdef"
+	for i, b := range u {
+		buf[i*2] = hexdigits[b>>4]
+		buf[i*2+1] = hexdigits[b&0x0f]
+	}
+	return string(buf[:n])
+}
+
+// googleSig extracts a preserved gemini thought signature from ExtraContent.
+func googleSig(ec any) string {
+	m, ok := ec.(map[string]any)
+	if !ok {
+		return ""
+	}
+	g, ok := m["google"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	s, _ := g["thought_signature"].(string)
+	return s
+}
+
+// buildBody converts the request into the gemini wire JSON.
+func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTokens int, thinking bool) ([]byte, error) {
+	body := map[string]any{}
+
+	if req.System != "" {
+		body["systemInstruction"] = map[string]any{
+			"parts": []map[string]any{{"text": req.System}},
+		}
+	}
+
+	gc := map[string]any{"maxOutputTokens": maxTokens}
+	if thinking {
+		tc := map[string]any{"includeThoughts": true}
+		if req.ThinkingBudget > 0 {
+			tc["thinkingBudget"] = req.ThinkingBudget
+		}
+		gc["thinkingConfig"] = tc
+	}
+	body["generationConfig"] = gc
+
+	var contents []map[string]any
+	for _, m := range msgs {
+		role := "user"
+		if m.Role == schema.RoleAssistant {
+			role = "model"
+		}
+		var parts []map[string]any
+		for _, part := range m.Parts {
+			switch part.Type {
+			case schema.PartText:
+				if part.Text == "" {
+					continue
+				}
+				pm := map[string]any{"text": part.Text}
+				if sig := googleSig(part.ExtraContent); sig != "" {
+					pm["thoughtSignature"] = sig
+				}
+				parts = append(parts, pm)
+			case schema.PartReasoning:
+				// reasoning text is only replayed when it carries a
+				// thoughtSignature (otherwise gemini rejects it)
+				if part.Text == "" {
+					continue
+				}
+				if sig := googleSig(part.ExtraContent); sig != "" {
+					parts = append(parts, map[string]any{
+						"text":             part.Text,
+						"thought":          true,
+						"thoughtSignature": sig,
+					})
+				}
+			case schema.PartToolCall:
+				fc := map[string]any{"name": part.Tool, "args": jsonArgs(part.Args, part.InvalidArgs)}
+				pm := map[string]any{"functionCall": fc}
+				if sig := googleSig(part.ExtraContent); sig != "" {
+					pm["thoughtSignature"] = sig
+				}
+				parts = append(parts, pm)
+			case schema.PartToolResult:
+				parts = append(parts, map[string]any{
+					"functionResponse": map[string]any{
+						"name": part.Tool,
+						"response": map[string]any{
+							"result": capReplay(part.Output),
+						},
+					},
+				})
+			case schema.PartAttachment:
+				data, err := os.ReadFile(part.Path)
+				if err != nil {
+					return nil, fmt.Errorf("read attachment %q: %w", part.Path, err)
+				}
+				mime := part.Mime
+				if mime == "" {
+					mime = "image/png"
+				}
+				parts = append(parts, map[string]any{
+					"inlineData": map[string]any{
+						"mimeType": mime,
+						"data":     base64.StdEncoding.EncodeToString(data),
+					},
+				})
+			default:
+			}
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		contents = append(contents, map[string]any{"role": role, "parts": parts})
+	}
+	body["contents"] = contents
+
+	if len(req.Tools) > 0 {
+		var decls []map[string]any
+		for _, t := range req.Tools {
+			params := stripGeminiSchemaKeys(t.Parameters)
+			if params == nil {
+				params = map[string]any{"type": "object"}
+			}
+			decls = append(decls, map[string]any{
+				"name":        t.Name,
+				"description": t.Description,
+				"parameters":  params,
+			})
+		}
+		body["tools"] = []map[string]any{{"functionDeclarations": decls}}
+	}
+
+	return json.Marshal(body)
+}
+
+// stripGeminiSchemaKeys removes $schema and additionalProperties recursively.
+func stripGeminiSchemaKeys(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == "$schema" || k == "additionalProperties" {
+			continue
+		}
+		switch tv := v.(type) {
+		case map[string]any:
+			out[k] = stripGeminiSchemaKeys(tv)
+		case []any:
+			out[k] = stripGeminiSchemaSlice(tv)
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func stripGeminiSchemaSlice(s []any) []any {
+	out := make([]any, 0, len(s))
+	for _, v := range s {
+		switch tv := v.(type) {
+		case map[string]any:
+			out = append(out, stripGeminiSchemaKeys(tv))
+		case []any:
+			out = append(out, stripGeminiSchemaSlice(tv))
+		default:
+			out = append(out, v)
+		}
+	}
+	return out
+}

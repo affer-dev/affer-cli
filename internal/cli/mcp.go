@@ -1,0 +1,437 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/mcp"
+	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/schema"
+)
+
+// cmdMCP implements `affer mcp` (list/add/remove/serve-proxy).
+func (c *CLI) cmdMCP(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(c.err(), "usage: affer mcp <list|add|remove|serve-proxy> [flags]")
+		return ExitUsage
+	}
+	sub, rest := args[0], args[1:]
+	switch sub {
+	case "list":
+		return c.mcpList(rest)
+	case "add":
+		return c.mcpAdd(rest)
+	case "remove":
+		return c.mcpRemove(rest)
+	case "serve-proxy":
+		return c.mcpServeProxy(rest)
+	default:
+		fmt.Fprintf(c.err(), "affer mcp: unknown subcommand %q\n", sub)
+		return ExitUsage
+	}
+}
+
+// toMCPServerConfig maps a config MCP entry to the client config.
+func toMCPServerConfig(name string, sc *config.MCPServerConfig) mcp.ServerConfig {
+	out := mcp.ServerConfig{Name: name}
+	if sc == nil {
+		return out
+	}
+	if sc.Command != "" {
+		out.Transport = "stdio"
+		out.Command = sc.Command
+		out.Args = sc.Args
+		out.Env = sc.Env
+	} else {
+		out.Transport = "http"
+		out.URL = sc.URL
+	}
+	return out
+}
+
+func (c *CLI) mcpList(args []string) int {
+	cfg, err := c.loadConfig()
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	if len(cfg.MCPServers) == 0 {
+		fmt.Fprintln(c.out(), "no MCP servers configured")
+		return ExitOK
+	}
+	for _, name := range sortedKeys(cfg.MCPServers) {
+		sc := cfg.MCPServers[name]
+		kind := "stdio"
+		if sc.Command == "" {
+			kind = "http"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := mcp.Connect(ctx, toMCPServerConfig(name, sc))
+		if err != nil {
+			fmt.Fprintf(c.out(), "%s  %s  ERROR: %v\n", name, kind, err)
+			cancel()
+			continue
+		}
+		fmt.Fprintf(c.out(), "%s  %s  ok  tools=%d\n", name, kind, len(conn.Tools()))
+		conn.Close()
+		cancel()
+	}
+	return ExitOK
+}
+
+func (c *CLI) mcpAdd(args []string) int {
+	name := ""
+	var positional []string
+	transport := ""
+	url := ""
+	env := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--transport":
+			if i+1 >= len(args) {
+				fmt.Fprintln(c.err(), "affer mcp add: --transport requires a value")
+				return ExitUsage
+			}
+			i++
+			transport = args[i]
+		case a == "--url":
+			if i+1 >= len(args) {
+				fmt.Fprintln(c.err(), "affer mcp add: --url requires a value")
+				return ExitUsage
+			}
+			i++
+			url = args[i]
+		case a == "--env":
+			if i+1 >= len(args) {
+				fmt.Fprintln(c.err(), "affer mcp add: --env requires KEY=val")
+				return ExitUsage
+			}
+			i++
+			k, v, ok := strings.Cut(args[i], "=")
+			if !ok {
+				fmt.Fprintf(c.err(), "affer mcp add: invalid --env %q (want KEY=val)\n", args[i])
+				return ExitUsage
+			}
+			env[k] = v
+		case a == "--":
+			i++
+			positional = append(positional, args[i:]...)
+			i = len(args)
+		default:
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				fmt.Fprintf(c.err(), "affer mcp add: unknown flag %q\n", a)
+				return ExitUsage
+			}
+			if name == "" {
+				name = a
+			} else {
+				positional = append(positional, a)
+			}
+		}
+	}
+	if name == "" || (len(positional) == 0 && url == "") {
+		fmt.Fprintln(c.err(), "usage: affer mcp add <name> [--transport stdio|http] [--url URL] [--env KEY=val] -- <command> [args...]")
+		return ExitUsage
+	}
+
+	cfg, err := c.loadConfig()
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	entry := map[string]any{}
+	if url != "" || transport == "http" || transport == "sse" {
+		entry["url"] = url
+	} else {
+		entry["command"] = positional[0]
+		if len(positional) > 1 {
+			entry["args"] = toAnyList(positional[1:])
+		}
+	}
+	if len(env) > 0 {
+		entry["env"] = mapToAnyMap(env)
+	}
+	if cfg.MCPServers != nil && cfg.MCPServers[name] != nil {
+		fmt.Fprintf(c.err(), "affer mcp add: server %q already exists (remove it first)\n", name)
+		return ExitError
+	}
+	if err := c.writeMCPEntry(name, entry); err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	fmt.Fprintf(c.out(), "added MCP server %q\n", name)
+	return ExitOK
+}
+
+func (c *CLI) mcpRemove(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(c.err(), "usage: affer mcp remove <name>")
+		return ExitUsage
+	}
+	name := args[0]
+	cfg, err := c.loadConfig()
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	if cfg.MCPServers == nil || cfg.MCPServers[name] == nil {
+		fmt.Fprintf(c.err(), "affer mcp remove: no such server %q\n", name)
+		return ExitError
+	}
+	path := c.mcpConfigPath()
+	if err := removeKeyInFile(path, []string{"mcpServers", name}); err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	fmt.Fprintf(c.out(), "removed MCP server %q\n", name)
+	return ExitOK
+}
+
+// removeKeyInFile deletes a nested object key from a JSONC file while
+// preserving all other text (comments, other keys) byte-for-byte.
+func removeKeyInFile(path string, segs []string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	root, err := schema.ParseJSONC(string(data))
+	if err != nil {
+		return fmt.Errorf("%s: %v", path, err)
+	}
+	node := root
+	for _, seg := range segs[:len(segs)-1] {
+		if node.Kind != schema.KindObject {
+			return fmt.Errorf("%s: %s is not an object", path, strings.Join(segs, "."))
+		}
+		next, ok := node.Props[seg]
+		if !ok {
+			return fmt.Errorf("%s: no such key %q", path, seg)
+		}
+		node = next
+	}
+	if node.Kind != schema.KindObject {
+		return fmt.Errorf("%s: %s is not an object", path, strings.Join(segs, "."))
+	}
+	key := segs[len(segs)-1]
+	val, ok := node.Props[key]
+	if !ok {
+		return fmt.Errorf("%s: no such key %q", path, key)
+	}
+	src := string(data)
+	// key starts at (keyLine, keyCol); value ends after its node text.
+	start, ok := offsetAtLineCol(src, node.KeyPos[key].Line, node.KeyPos[key].Col)
+	if !ok {
+		return fmt.Errorf("%s: cannot locate key %q", path, key)
+	}
+	end, ok := valueEnd(src, val)
+	if !ok {
+		return fmt.Errorf("%s: cannot locate value end for %q", path, key)
+	}
+	// Swallow a following comma (and one trailing newline) if present.
+	rest := src[end:]
+	trimmed := strings.TrimLeft(rest, " \t")
+	cut := end + (len(rest) - len(trimmed))
+	if cut < len(src) && src[cut] == ',' {
+		cut++
+		// also drop the line break directly after the comma
+		for cut < len(src) && (src[cut] == ' ' || src[cut] == '\t') {
+			cut++
+		}
+		if cut < len(src) && src[cut] == '\n' {
+			cut++
+		}
+	}
+	out := src[:start] + src[cut:]
+	return os.WriteFile(path, []byte(out), fileModePreserve(path))
+}
+
+func fileModePreserve(path string) os.FileMode {
+	if fi, err := os.Stat(path); err == nil {
+		return fi.Mode().Perm()
+	}
+	return 0o644
+}
+
+// offsetAtLineCol converts 1-based line/col to a byte offset.
+func offsetAtLineCol(src string, line, col int) (int, bool) {
+	if line < 1 || col < 1 {
+		return 0, false
+	}
+	off := 0
+	curLine := 1
+	for curLine < line {
+		nl := strings.IndexByte(src[off:], '\n')
+		if nl < 0 {
+			return 0, false
+		}
+		off += nl + 1
+		curLine++
+	}
+	// col counts runes
+	runes := []rune(src[off:])
+	if col-1 >= len(runes) {
+		return 0, false
+	}
+	byteOff := 0
+	for i := 0; i < col-1; i++ {
+		byteOff += len(string(runes[i]))
+	}
+	return off + byteOff, true
+}
+
+// valueEnd returns the byte offset just past a node's literal text.
+func valueEnd(src string, n *schema.Node) (int, bool) {
+	start, ok := offsetAtLineCol(src, n.Line, n.Col)
+	if !ok {
+		return 0, false
+	}
+	switch n.Kind {
+	case schema.KindString, schema.KindNumber, schema.KindBool, schema.KindNull:
+		// scan to the closing quote for strings
+		if n.Kind == schema.KindString {
+			i := start
+			for i < len(src) {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == '"' {
+					return i + 1, true
+				}
+				i++
+			}
+			return 0, false
+		}
+		// primitive: run until a delimiter
+		i := start
+		for i < len(src) && !strings.ContainsRune(",}]\n", rune(src[i])) {
+			i++
+		}
+		return i, true
+	default:
+		// object/array: bracket matching from the first brace
+		open := byte('{')
+		close := byte('}')
+		if n.Kind == schema.KindArray {
+			open, close = '[', ']'
+		}
+		depth := 0
+		i := start
+		inStr := false
+		for i < len(src) {
+			ch := src[i]
+			if inStr {
+				if ch == '\\' {
+					i += 2
+					continue
+				}
+				if ch == '"' {
+					inStr = false
+				}
+				i++
+				continue
+			}
+			if ch == '"' {
+				inStr = true
+			} else if ch == open {
+				depth++
+			} else if ch == close {
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	}
+}
+
+func _bool(i int, src string, start int) (int, bool) { return i, true }
+
+// mcpConfigPath picks the file mutated by mcp add/remove: the extra
+// --config layer when given, else the global affer.json.
+func (c *CLI) mcpConfigPath() string {
+	if c.Config != "" {
+		return c.Config
+	}
+	return paths.GlobalConfigPath()
+}
+
+func (c *CLI) writeMCPEntry(name string, entry map[string]any) error {
+	path := c.mcpConfigPath()
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		doc := map[string]any{"mcpServers": map[string]any{name: entry}}
+		data, _ := json.MarshalIndent(doc, "", "  ")
+		return os.WriteFile(path, append(data, '\n'), 0o644)
+	}
+	return config.SetInFile(path, "mcpServers."+name, entry)
+}
+
+// mcpServeProxy bridges the local stdio JSON-RPC stream to a configured
+// stdio MCP server: bytes on stdin are forwarded verbatim to the server
+// process and its stdout is forwarded back.
+func (c *CLI) mcpServeProxy(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(c.err(), "usage: affer mcp serve-proxy <name>")
+		return ExitUsage
+	}
+	cfg, err := c.loadConfig()
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	sc := cfg.MCPServers[args[0]]
+	if sc == nil || sc.Command == "" {
+		fmt.Fprintf(c.err(), "affer mcp serve-proxy: %q is not a configured stdio server\n", args[0])
+		return ExitError
+	}
+	cmd := exec.Command(sc.Command, sc.Args...)
+	cmd.Env = os.Environ()
+	for k, v := range sc.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	stderr := io.Discard
+	if os.Getenv("AFFER_PROXY_STDERR") != "" {
+		stderr = os.Stderr
+	}
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			_ = ee
+			return ee.ExitCode()
+		}
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	return ExitOK
+}
+
+func toAnyList(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}
+
+func mapToAnyMap(m map[string]string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+var _ = bufio.NewScanner

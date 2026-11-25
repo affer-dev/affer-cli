@@ -1,0 +1,52 @@
+package tui
+
+import "strings"
+
+// InputKind classifies submitted user input.
+type InputKind int
+
+const (
+	InputEmpty InputKind = iota
+	InputPrompt
+	InputMultiline
+	InputSlash
+)
+
+// ParsedInput is the classified result of one submitted input.
+type ParsedInput struct {
+	Kind InputKind
+	// Name is the slash command name without the leading "/".
+	Name string
+	// Args is everything after the command name.
+	Args string
+	// Text is the raw prompt text (prompt/multiline kinds).
+	Text string
+}
+
+// ParseInput classifies raw submitted input: empty, single-line prompt,
+// multi-line prompt, or a slash command ("/name args...").
+func ParseInput(raw string) ParsedInput {
+	s := strings.TrimRight(raw, "\n")
+	if strings.TrimSpace(s) == "" {
+		return ParsedInput{Kind: InputEmpty}
+	}
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "/") {
+		rest := trimmed[1:]
+		name, args := rest, ""
+		if i := strings.IndexAny(rest, " \t"); i >= 0 {
+			name, args = rest[:i], strings.TrimSpace(rest[i+1:])
+		}
+		name = strings.ToLower(name)
+		return ParsedInput{Kind: InputSlash, Name: name, Args: args, Text: trimmed}
+	}
+	if strings.Contains(s, "\n") {
+		return ParsedInput{Kind: InputMultiline, Text: s}
+	}
+	return ParsedInput{Kind: InputPrompt, Text: s}
+}
+
+// SplitLines normalizes CRLF and trims a trailing newline for display.
+func SplitLines(raw string) []string {
+	return strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+}

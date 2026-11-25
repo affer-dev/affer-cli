@@ -1,0 +1,348 @@
+// Package compact implements session compaction: summarizer windowing,
+// /compact, auto-compact (80% threshold) and the deterministic
+// truncation fallback.
+package compact
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/store"
+)
+
+// AUTO_COMPACT_THRESHOLD is the fraction of the context window at which
+// auto-compact triggers.
+const AUTO_COMPACT_THRESHOLD = 0.80
+
+// SummaryMarker prefixes the stored compaction summary message.
+const SummaryMarker = "[Conversation Summary]"
+
+const (
+	charsPerToken    = 4
+	minWindowChars   = 16000
+	perMessageCutoff = 8000 // head + tail chars kept per message
+)
+
+// Summarizer condenses a transcript into a short summary. It is
+// typically backed by an LLM call made by the caller.
+type Summarizer func(ctx context.Context, transcript string) (string, error)
+
+// EstimateTokens approximates token count at 4 chars/token.
+func EstimateTokens(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	return int64((len(s) + charsPerToken - 1) / charsPerToken)
+}
+
+// Window is the result of BuildSummarizerWindow.
+type Window struct {
+	Transcript   string
+	Kept         []schema.Message
+	Dropped      []schema.Message
+	DroppedCount int
+}
+
+// messageChars renders one message as flat text, capping each message at
+// perMessageCutoff head + perMessageCutoff tail characters.
+func messageChars(msg schema.Message) string {
+	var parts []string
+	for _, p := range msg.Parts {
+		switch p.Type {
+		case schema.PartText:
+			parts = append(parts, p.Text)
+		case schema.PartReasoning:
+			// reasoning is never replayed; skip
+		case schema.PartToolCall:
+			args := p.Args
+			if args == nil && p.InvalidArgs != "" {
+				args = p.InvalidArgs
+			}
+			b, _ := json.Marshal(args)
+			parts = append(parts, fmt.Sprintf("[tool_call %s(%s)]", p.Tool, string(b)))
+		case schema.PartToolResult:
+			parts = append(parts, fmt.Sprintf("[tool_result %s]: %s", p.CallID, p.Output))
+		case schema.PartAttachment:
+			parts = append(parts, fmt.Sprintf("[attachment %s]", p.Path))
+		}
+	}
+	text := string(msg.Role) + ": " + strings.Join(parts, "\n")
+	if len(text) <= perMessageCutoff*2 {
+		return text
+	}
+	return text[:perMessageCutoff] + "\n[... truncated ...]\n" + text[len(text)-perMessageCutoff:]
+}
+
+// isSummary reports whether the message is a prior compaction summary.
+func isSummary(msg schema.Message) bool {
+	return msg.Role == schema.RoleAssistant && strings.HasPrefix(textOf(msg), SummaryMarker)
+}
+
+func textOf(msg schema.Message) string {
+	var texts []string
+	for _, p := range msg.Parts {
+		if p.Type == schema.PartText {
+			texts = append(texts, p.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+// BuildSummarizerWindow renders the transcript, capping the input at 50%
+// of the context window (min 16000 chars) with an 8000-char head+tail
+// cap per message. Prior [Conversation Summary] messages are always
+// retained. When earlier messages are dropped the transcript is
+// prepended with an honest omission notice.
+func BuildSummarizerWindow(msgs []schema.Message, contextWindow int) Window {
+	maxChars := contextWindow / 2
+	if maxChars < minWindowChars {
+		maxChars = minWindowChars
+	}
+
+	// Walk backwards, keeping as many recent messages as fit. Prior
+	// summaries are always retained regardless of budget.
+	used := 0
+	cutoff := 0 // index of earliest non-summary message retained
+	for i := len(msgs) - 1; i >= 0; i-- {
+		msg := msgs[i]
+		if isSummary(msg) {
+			used += len(messageChars(msg))
+			continue
+		}
+		c := len(messageChars(msg))
+		if used+c > maxChars && cutoff > 0 {
+			cutoff = i + 1
+			break
+		}
+		used += c
+		cutoff = i
+	}
+
+	kept := msgs[cutoff:]
+	var dropped []schema.Message
+	for i := 0; i < cutoff; i++ {
+		if !isSummary(msgs[i]) {
+			dropped = append(dropped, msgs[i])
+		}
+	}
+
+	var b strings.Builder
+	if len(dropped) > 0 {
+		fmt.Fprintf(&b, "[Omitted context notice] %d earlier message(s) were dropped before this summary window. "+
+			"They are NOT included below; the digest may be incomplete.\n\n", len(dropped))
+	}
+	for i, msg := range kept {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(messageChars(msg))
+	}
+	w := Window{Transcript: b.String(), Kept: kept, Dropped: dropped, DroppedCount: len(dropped)}
+	if len(kept) == 0 {
+		w.Transcript = "(no messages)"
+	}
+	return w
+}
+
+// TruncateSessionContext builds a deterministic digest of the dropped
+// messages: dropped user prompts, tool call counts, touched files and a
+// flattened rendering of the most recent kept turns.
+func TruncateSessionContext(dropped, recent []schema.Message) string {
+	var b strings.Builder
+	b.WriteString("Context was truncated. Digest of dropped messages:\n")
+
+	var prompts []string
+	toolCounts := map[string]int{}
+	touchedFiles := map[string]bool{}
+	for _, msg := range dropped {
+		for _, p := range msg.Parts {
+			switch p.Type {
+			case schema.PartText:
+				if msg.Role == schema.RoleUser && strings.TrimSpace(p.Text) != "" {
+					t := p.Text
+					if len(t) > 200 {
+						t = t[:200] + "..."
+					}
+					prompts = append(prompts, t)
+				}
+			case schema.PartToolCall:
+				toolCounts[p.Tool]++
+				collectPaths(p.Args, touchedFiles)
+			}
+		}
+	}
+
+	if len(prompts) > 0 {
+		b.WriteString("\nDropped user prompts:\n")
+		if len(prompts) > 20 {
+			prompts = prompts[len(prompts)-20:]
+		}
+		for _, p := range prompts {
+			b.WriteString("- " + strings.ReplaceAll(p, "\n", " ") + "\n")
+		}
+	}
+	if len(toolCounts) > 0 {
+		b.WriteString("\nTool calls in dropped messages:\n")
+		names := make([]string, 0, len(toolCounts))
+		for n := range toolCounts {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			fmt.Fprintf(&b, "- %s: %d call(s)\n", n, toolCounts[n])
+		}
+	}
+	if len(touchedFiles) > 0 {
+		b.WriteString("\nFiles touched:\n")
+		paths := make([]string, 0, len(touchedFiles))
+		for p := range touchedFiles {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		for _, p := range paths {
+			b.WriteString("- " + p + "\n")
+		}
+	}
+	if len(recent) > 0 {
+		b.WriteString("\nMost recent turns:\n")
+		for _, msg := range recent {
+			if len(msg.Parts) == 0 {
+				continue
+			}
+			b.WriteString(messageChars(msg) + "\n")
+		}
+	}
+	return b.String()
+}
+
+func collectPaths(args any, into map[string]bool) {
+	m, ok := args.(map[string]any)
+	if !ok {
+		return
+	}
+	for _, k := range []string{"path", "file_path", "filePath"} {
+		if v, ok := m[k].(string); ok && v != "" {
+			into[v] = true
+		}
+	}
+	if v, ok := m["command"].(string); ok {
+		_ = v // commands are not scanned for paths
+	}
+}
+
+// Options configure Compact / RecoverContext.
+type Options struct {
+	Store           *store.Store
+	SessionID       string
+	ContextWindow   int
+	Summarizer      Summarizer
+	SummarizerUsage *schema.Usage // optional token usage of the summarizer LLM call
+	Price           schema.ModelPrice
+}
+
+// Compact summarizes the session history, stores the summary as an
+// assistant message starting with [Conversation Summary], updates
+// summary_message_id, records summarizer usage with updateLastInput=false
+// and sets last_input_tokens to the summary token estimate.
+// Returns the summary message ID.
+func Compact(ctx context.Context, opts Options) (string, error) {
+	msgs, err := opts.Store.History(opts.SessionID, true)
+	if err != nil {
+		return "", err
+	}
+	return compactMessages(ctx, opts, msgs)
+}
+
+// RecoverContext compacts everything except the last user turn
+// (keepLastUserTurn=true). After compaction the last user message is
+// re-appended so the next provider round still sees it.
+func RecoverContext(ctx context.Context, opts Options) (string, error) {
+	msgs, err := opts.Store.History(opts.SessionID, true)
+	if err != nil {
+		return "", err
+	}
+	lastUser := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == schema.RoleUser {
+			lastUser = i
+			break
+		}
+	}
+	if lastUser < 0 {
+		return compactMessages(ctx, opts, msgs)
+	}
+	id, err := compactMessages(ctx, opts, msgs[:lastUser])
+	if err != nil {
+		return "", err
+	}
+	// Re-append the last user turn (fresh IDs) so the retry round has it.
+	src := msgs[lastUser]
+	now := time.Now().UnixMilli()
+	parts := make([]schema.Part, len(src.Parts))
+	for i, p := range src.Parts {
+		p.ID = newID("part")
+		parts[i] = p
+	}
+	msg := &schema.Message{ID: newID("msg"), SessionID: opts.SessionID, Role: schema.RoleUser, TimeCreated: now, Parts: parts}
+	if err := opts.Store.AppendMessage(msg); err != nil {
+		return id, err
+	}
+	return id, nil
+}
+
+func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (string, error) {
+	if opts.Summarizer == nil {
+		return "", fmt.Errorf("compact: no summarizer configured")
+	}
+	w := BuildSummarizerWindow(msgs, opts.ContextWindow)
+
+	summary, err := opts.Summarizer(ctx, w.Transcript)
+	if err != nil || strings.TrimSpace(summary) == "" {
+		summary = TruncateSessionContext(w.Dropped, w.Kept)
+	}
+	summary = strings.TrimSpace(summary)
+	if summary == "" {
+		summary = "(empty session)"
+	}
+
+	now := time.Now().UnixMilli()
+	sess, _ := opts.Store.GetSession(opts.SessionID)
+	msg := &schema.Message{
+		ID:          newID("msg"),
+		SessionID:   opts.SessionID,
+		Role:        schema.RoleAssistant,
+		TimeCreated: now,
+		Parts:       []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: SummaryMarker + "\n" + summary}},
+	}
+	if err := opts.Store.AppendMessage(msg); err != nil {
+		return "", err
+	}
+	// Preserve existing model/todos; never touch finished_at (0 → NULL).
+	var model, todos string
+	if sess != nil {
+		model, todos = sess.Model, sess.TodosJSON
+	}
+	if err := opts.Store.SetSessionMeta(opts.SessionID, msg.ID, model, todos, 0); err != nil {
+		return msg.ID, err
+	}
+	if opts.SummarizerUsage != nil {
+		u := opts.SummarizerUsage
+		opts.Store.AddUsage(opts.SessionID, int64(u.Input), int64(u.Output), int64(u.CacheRead), u.ComputeCost(opts.Price), false)
+	}
+	opts.Store.SetLastInputTokens(opts.SessionID, EstimateTokens(summary))
+	return msg.ID, nil
+}
+
+func newID(prefix string) string {
+	var b [8]byte
+	timeNano := time.Now().UnixNano()
+	for i := range b {
+		b[i] = "0123456789abcdef"[byte(timeNano>>(uint(i)*4))&0xf]
+	}
+	return fmt.Sprintf("%s_%x_%d", prefix, b, timeNano)
+}
