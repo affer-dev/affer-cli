@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/config"
@@ -90,7 +91,7 @@ func (c *CLI) cmdConfig(args []string) int {
 				path = paths.GlobalConfigPath()
 			}
 		}
-		if dir := dirOf(path); dir != "" {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
 			_ = os.MkdirAll(dir, 0o755)
 		}
 		if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -115,8 +116,31 @@ func (c *CLI) cmdConfig(args []string) int {
 		}
 		fmt.Fprintf(c.out(), "set %s = %s in %s\n", dotPath, raw, path)
 		return ExitOK
+	case "schema":
+		schemaDoc := map[string]any{
+			"$schema": "https://json-schema.org/draft/2020-12/schema",
+			"type":    "object",
+			"properties": map[string]any{
+				"model":        map[string]any{"type": []string{"string", "object"}},
+				"smallModel":   map[string]any{"type": []string{"string", "object"}},
+				"agents":       map[string]any{"type": "object"},
+				"providers":    map[string]any{"type": "object"},
+				"permissions":  map[string]any{"type": "object"},
+				"mcpServers":   map[string]any{"type": "object"},
+				"lsp":          map[string]any{"type": "object"},
+				"hooks":        map[string]any{"type": "object"},
+				"tui":          map[string]any{"type": "object"},
+				"shell":        map[string]any{"type": "object"},
+				"data":         map[string]any{"type": "object"},
+				"contextPaths": map[string]any{"type": "array"},
+				"autoCompact":  map[string]any{"type": "boolean"},
+			},
+		}
+		data, _ := json.MarshalIndent(schemaDoc, "", "  ")
+		fmt.Fprintln(c.out(), string(data))
+		return ExitOK
 	default:
-		fmt.Fprintf(c.err(), "affer config: unknown subcommand %q (want get|set|list)\n", sub)
+		fmt.Fprintf(c.err(), "affer config: unknown subcommand %q (want get|set|list|show|schema)\n", sub)
 		return ExitUsage
 	}
 }
@@ -174,13 +198,4 @@ func setDotPathMap(m map[string]any, dotPath string, value any) error {
 		cur = next
 	}
 	return nil
-}
-
-func dirOf(path string) string {
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i] == '/' {
-			return path[:i]
-		}
-	}
-	return ""
 }

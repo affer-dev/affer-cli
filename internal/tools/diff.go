@@ -5,6 +5,11 @@ import (
 	"strings"
 )
 
+// UnifiedDiff renders an LCS-based unified diff with 3 context lines.
+func UnifiedDiff(oldS, newS, path string) string {
+	return unifiedDiff(oldS, newS, path)
+}
+
 // unifiedDiff renders an LCS-based unified diff with 3 context lines.
 func unifiedDiff(oldS, newS, path string) string {
 	o := splitKeepEnds(oldS)

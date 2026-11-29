@@ -7,14 +7,17 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -23,6 +26,9 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
 )
+
+// ErrPermissionRequired is returned by headless Server runners when a tool requires interactive approval.
+var ErrPermissionRequired = errors.New("permission_required")
 
 // AgentRunner is the agent seam tests and the CLI inject.
 type AgentRunner interface {
@@ -62,6 +68,7 @@ type ServerDeps struct {
 type Server struct {
 	deps    ServerDeps
 	token   atomic.Value // string
+	tokenMu sync.Mutex
 	handler http.Handler
 }
 
@@ -86,16 +93,28 @@ func (s *Server) TokenPath() string {
 	return defaultTokenPath()
 }
 
-// loadToken reads (or creates with 0600) the bearer token file.
+// loadToken reads (or creates with 0600) the bearer token file atomically.
 func (s *Server) loadToken() (string, error) {
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+	if cur, _ := s.token.Load().(string); cur != "" {
+		return cur, nil
+	}
 	path := s.TokenPath()
-	data, err := os.ReadFile(path)
-	if err == nil {
-		tok := strings.TrimSpace(string(data))
-		if tok != "" {
-			s.token.Store(tok)
-			return tok, nil
+	readExisting := func() (string, bool) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", false
 		}
+		tok := strings.TrimSpace(string(data))
+		if tok == "" {
+			return "", false
+		}
+		s.token.Store(tok)
+		return tok, true
+	}
+	if tok, ok := readExisting(); ok {
+		return tok, nil
 	}
 	tok, err := newToken()
 	if err != nil {
@@ -104,8 +123,28 @@ func (s *Server) loadToken() (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if existing, ok := readExisting(); ok {
+				return existing, nil
+			}
+			// Empty/corrupt existing token file: overwrite safely.
+			if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
+				return "", err
+			}
+			s.token.Store(tok)
+			return tok, nil
+		}
 		return "", err
+	}
+	_, werr := f.WriteString(tok + "\n")
+	cerr := f.Close()
+	if werr != nil {
+		return "", werr
+	}
+	if cerr != nil {
+		return "", cerr
 	}
 	s.token.Store(tok)
 	return tok, nil
@@ -166,18 +205,53 @@ func bearerToken(r *http.Request) string {
 	return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
 }
 
+func sameProjectDir(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 // handleHealth is unauthenticated.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "affer-server", "version": "0.2.0"})
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "affer-server", "version": "0.0.1"})
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		return
+	}
 	if s.deps.Store == nil {
 		writeErr(w, http.StatusServiceUnavailable, "no_store")
 		return
 	}
-	sessions, err := s.deps.Store.ListSessions(s.deps.ProjectDir, 100, true)
+	q := r.URL.Query()
+	includeArch := q.Get("archived") == "1" || q.Get("archived") == "true"
+	archivedOnly := q.Get("archived_only") == "1" || q.Get("archived_only") == "true"
+	pinnedOnly := q.Get("pinned") == "1" || q.Get("pinned") == "true"
+	allProj := q.Get("all") == "1" || q.Get("all") == "true"
+	limit := 100
+	if l := q.Get("limit"); l != "" {
+		if n, err := strconv.Atoi(l); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	sessions, err := s.deps.Store.ListSessionsWithFilter(store.ListSessionsFilter{
+		ProjectDir:      s.deps.ProjectDir,
+		AllProjects:     allProj,
+		IncludeArchived: includeArch || archivedOnly,
+		ArchivedOnly:    archivedOnly,
+		PinnedOnly:      pinnedOnly,
+		Limit:           limit,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -186,7 +260,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(sessions)
 }
 
-// handleSessionSub serves GET /sessions/{id} and /sessions/{id}/messages.
+// handleSessionSub serves /sessions/{id} and subresources (messages, turns, items, queue, archive, unarchive, pin, fork).
 func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeErr(w, http.StatusServiceUnavailable, "no_store")
@@ -194,29 +268,184 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/sessions/")
 	id := rest
+	sub := ""
 	if i := strings.IndexByte(rest, '/'); i >= 0 {
 		id = rest[:i]
+		sub = rest[i+1:]
 	}
 	if id == "" {
 		writeErr(w, http.StatusNotFound, "not_found")
 		return
 	}
+	switch sub {
+	case "", "messages", "turns", "items", "queue", "archive", "unarchive", "pin", "fork":
+	default:
+		writeErr(w, http.StatusNotFound, "not_found")
+		return
+	}
+
 	sess, err := s.deps.Store.GetSession(id)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "not_found")
 		return
 	}
-	if sess.ProjectDir != s.deps.ProjectDir {
+	if !sameProjectDir(sess.ProjectDir, s.deps.ProjectDir) {
 		writeErr(w, http.StatusForbidden, "forbidden")
 		return
 	}
-	history, err := s.deps.Store.History(id, true)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+
+	q := r.URL.Query()
+	parseIntParam := func(key string, def int) int {
+		if v := q.Get(key); v != "" {
+			if n, convErr := strconv.Atoi(v); convErr == nil {
+				return n
+			}
+		}
+		return def
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"session": sess, "messages": history})
+
+	switch sub {
+	case "", "messages":
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		history, err := s.deps.Store.History(id, true)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		resp := map[string]any{"session": sess, "messages": history}
+		if sub == "" {
+			if st, serr := s.deps.Store.GetProjectionState(id); serr == nil {
+				resp["projection"] = st
+			}
+			if children, cerr := s.deps.Store.ListSpawnChildren(id); cerr == nil && len(children) > 0 {
+				resp["spawn_children"] = children
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+
+	case "turns":
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		page, err := s.deps.Store.ListTurns(id, parseIntParam("limit", 50), parseIntParam("offset", 0))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(page)
+
+	case "items":
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		page, err := s.deps.Store.ListItems(id, q.Get("turn_id"), parseIntParam("limit", 100), parseIntParam("offset", 0))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(page)
+
+	case "queue":
+		switch r.Method {
+		case http.MethodGet:
+			items, err := s.deps.Store.ListQueue(id, q.Get("status"))
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(items)
+		case http.MethodPost:
+			var body struct {
+				Prompt string `json:"prompt"`
+				Mode   string `json:"mode"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeErr(w, http.StatusBadRequest, "invalid_json")
+				return
+			}
+			qi, err := s.deps.Store.EnqueueItem(id, body.Prompt, body.Mode)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(qi)
+		case http.MethodDelete:
+			n, err := s.deps.Store.ClearQueue(id)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"cleared": n})
+		default:
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+		}
+
+	case "archive", "unarchive":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		var updated *schema.Session
+		if sub == "archive" {
+			updated, err = s.deps.Store.ArchiveSession(id)
+		} else {
+			updated, err = s.deps.Store.UnarchiveSession(id)
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(updated)
+
+	case "pin":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		var body struct {
+			Pinned bool `json:"pinned"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		updated, err := s.deps.Store.PinSession(id, body.Pinned)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(updated)
+
+	case "fork":
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
+			return
+		}
+		var body struct {
+			BeforeTurnID string `json:"before_turn_id"`
+			Title        string `json:"title"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		forked, err := s.deps.Store.ForkSessionAt(id, store.NewUUIDv7(), body.BeforeTurnID, body.Title)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(forked)
+	}
 }
 
 // handleRun streams NDJSON AgentEvent envelopes for POST /run.
@@ -237,10 +466,14 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "session_id and prompt are required")
 		return
 	}
+	if s.deps.Runner == nil {
+		writeErr(w, http.StatusServiceUnavailable, "no_runner")
+		return
+	}
 	// Session ownership check.
 	if s.deps.Store != nil && body.SessionID != "" {
 		if sess, err := s.deps.Store.GetSession(body.SessionID); err == nil && sess != nil {
-			if sess.ProjectDir != s.deps.ProjectDir {
+			if !sameProjectDir(sess.ProjectDir, s.deps.ProjectDir) {
 				writeErr(w, http.StatusForbidden, "forbidden")
 				return
 			}
@@ -248,23 +481,61 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 	evs, err := s.deps.Runner.RunSession(r.Context(), body.SessionID, body.Prompt)
 	if err != nil {
+		if errors.Is(err, ErrPermissionRequired) || strings.Contains(err.Error(), "permission_required") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":      "permission_required",
+				"session_id": body.SessionID,
+			})
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	fl, ok := w.(http.Flusher)
 	if !ok {
+		go func() {
+			for range evs {
+			}
+		}()
 		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
+	// Drain remaining events asynchronously if the HTTP client disconnects early.
+	defer func() {
+		go func() {
+			for range evs {
+			}
+		}()
+	}()
+	wroteHeader := false
 	enc := json.NewEncoder(w)
 	for ev := range evs {
+		if !wroteHeader {
+			if ev.Type == "complete" && ev.Reason == schema.CompletePermissionDenied {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":      "permission_required",
+					"session_id": body.SessionID,
+				})
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			wroteHeader = true
+		}
 		if err := enc.Encode(ev); err != nil {
 			return
 		}
 		fl.Flush()
+	}
+	if !wroteHeader {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
 	}
 }
 

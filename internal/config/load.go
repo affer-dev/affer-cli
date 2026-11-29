@@ -32,13 +32,13 @@ func Load(opts Options) (*Config, error) {
 	var issues []string
 	var layers []map[string]any
 
-	addLayer := func(path string) {
+	addLayer := func(path string, required bool) {
 		if path == "" {
 			return
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			if required || !errors.Is(err, os.ErrNotExist) {
 				issues = append(issues, fmt.Sprintf("%s:1:1: $: %v", path, err))
 			}
 			return
@@ -57,9 +57,9 @@ func Load(opts Options) (*Config, error) {
 		layers = append(layers, nodeToMap(root))
 	}
 
-	// Defaults as the base layer.
+	// Defaults as the base layer (no default primary model; active model is
+	// resolved from configured/connected providers and recent usage).
 	base := map[string]any{
-		"model":       DefaultModel,
 		"smallModel":  DefaultSmallModel,
 		"autoCompact": true,
 		"tui":         map[string]any{"theme": DefaultTheme},
@@ -70,12 +70,12 @@ func Load(opts Options) (*Config, error) {
 		},
 	}
 
-	addLayer(paths.GlobalConfigPath())
-	addLayer(projectConfigPath(opts.Dir))
+	addLayer(paths.GlobalConfigPath(), false)
+	addLayer(projectConfigPath(opts.Dir), false)
 	if opts.ExtraPath != "" {
-		addLayer(opts.ExtraPath)
+		addLayer(opts.ExtraPath, true)
 	} else if v := os.Getenv("AFFER_CONFIG"); v != "" {
-		addLayer(v)
+		addLayer(v, true)
 	}
 
 	if len(issues) > 0 {
@@ -128,9 +128,15 @@ func applyEnvOverrides(cfg *Config) {
 		if cfg.Providers == nil {
 			cfg.Providers = map[string]*ProviderConfig{}
 		}
-		if _, exists := cfg.Providers["local"]; !exists {
-			cfg.Providers["local"] = &ProviderConfig{Type: ProviderOpenAICompatible, BaseURL: ep}
+		p, exists := cfg.Providers["local"]
+		if !exists || p == nil {
+			p = &ProviderConfig{Type: ProviderOpenAICompatible}
+			cfg.Providers["local"] = p
 		}
+		if p.Type == "" {
+			p.Type = ProviderOpenAICompatible
+		}
+		p.BaseURL = ep
 	}
 	if v := os.Getenv("AFFER_DATA_DIR"); v != "" {
 		cfg.Data.Directory = v

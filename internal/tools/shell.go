@@ -2,9 +2,10 @@ package tools
 
 import (
 	"bytes"
-	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -23,18 +24,20 @@ const (
 type ShellEntry struct {
 	ID        string
 	cmd       *exec.Cmd
+	pg        *procGroup
 	buf       *ringBuf
 	running   bool
 	Exited    bool
 	ExitCode  int
 	StartedAt time.Time
 	ExitedAt  time.Time
-	readMark  int // byte offset of last bash_output read
+	readMark  int // cumulative byte offset of last bash_output read
 }
 
 type ringBuf struct {
-	data []byte
-	lock sync.Mutex
+	data    []byte
+	baseOff int
+	lock    sync.Mutex
 }
 
 func (r *ringBuf) Write(p []byte) (int, error) {
@@ -42,24 +45,52 @@ func (r *ringBuf) Write(p []byte) (int, error) {
 	defer r.lock.Unlock()
 	r.data = append(r.data, p...)
 	if len(r.data) > shellRingMax {
-		r.data = r.data[len(r.data)-shellRingMax:]
+		drop := len(r.data) - shellRingMax
+		copy(r.data, r.data[drop:])
+		r.data = r.data[:shellRingMax]
+		r.baseOff += drop
 	}
 	return len(p), nil
 }
 
-func (r *ringBuf) readFrom(off int) string {
+func (r *ringBuf) readFrom(off int) (string, int) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
-	if off < 0 || off > len(r.data) {
-		off = len(r.data)
+	end := r.baseOff + len(r.data)
+	if off < 0 {
+		off = 0
 	}
-	return string(r.data[off:])
+	if off >= end {
+		return "", end
+	}
+	if off < r.baseOff {
+		skipped := r.baseOff - off
+		return fmt.Sprintf("[... %d bytes evicted from 256KB ring buffer ...]\n%s", skipped, string(r.data)), end
+	}
+	return string(r.data[off-r.baseOff:]), end
 }
 
 func (r *ringBuf) size() int {
 	r.lock.Lock()
 	defer r.lock.Unlock()
-	return len(r.data)
+	return r.baseOff + len(r.data)
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (lb *lockedBuffer) Write(p []byte) (int, error) {
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	return lb.b.Write(p)
+}
+
+func (lb *lockedBuffer) String() string {
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	return lb.b.String()
 }
 
 // ShellTable holds background shells for one Context.
@@ -71,6 +102,9 @@ type ShellTable struct {
 
 func newShellTable() *ShellTable { return &ShellTable{shells: map[string]*ShellEntry{}} }
 
+// NewShellTable returns an initialized ShellTable for callers sharing shells across calls.
+func NewShellTable() *ShellTable { return newShellTable() }
+
 func (t *ShellTable) get(id string) (*ShellEntry, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -78,11 +112,23 @@ func (t *ShellTable) get(id string) (*ShellEntry, bool) {
 	return s, ok
 }
 
+func (t *ShellTable) pruneExpiredLocked(excludeID string) {
+	now := time.Now()
+	for id, e := range t.shells {
+		if id == excludeID {
+			continue
+		}
+		if e.Exited && now.Sub(e.ExitedAt) > shellRetention {
+			delete(t.shells, id)
+		}
+	}
+}
+
 func registerBash(r *Registry) {
 	r.add(Def{
 		Name: "bash",
 		Description: "Run a shell command (default timeout 120s, max 600s). Supports run_in_background. " +
-			"Banned network commands are refused; timeouts kill the whole process group.",
+			"Prefer glob/grep/ls/read over unbounded recursive find/du scans; banned network commands are refused; timeouts kill the whole process group.",
 		Params: objSchema(map[string]any{
 			"command":          strP("The shell command"),
 			"timeout":          map[string]any{"type": "integer", "description": "timeout ms (alias timeout_ms)"},
@@ -116,47 +162,84 @@ func registerBash(r *Registry) {
 }
 
 func shellFor(ctx *Context) string {
-	if ctx.ShellPath != "" {
+	if ctx != nil && ctx.ShellPath != "" {
 		return ctx.ShellPath
 	}
-	return "bash"
+	return findBash()
+}
+
+func wrapCommandWithCwd(command, cwdFile string) string {
+	esc := strings.ReplaceAll(filepath.ToSlash(cwdFile), "'", `'\''`)
+	return fmt.Sprintf("__affer_cwd_file='%s'\ntrap '__affer_rc=$?; pwd -W 2>/dev/null >\"$__affer_cwd_file\" || pwd -P >\"$__affer_cwd_file\"; exit \"$__affer_rc\"' EXIT\n%s", esc, command)
 }
 
 func runForeground(ctx *Context, command string, timeout time.Duration) Result {
-	cctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, shellFor(ctx), "-c", command)
+	var cwdFile string
+	execCmd := command
+	if ctx != nil && ctx.Cwd != nil {
+		if tmp, err := os.CreateTemp("", "affer-cwd-*"); err == nil {
+			cwdFile = tmp.Name()
+			_ = tmp.Close()
+			defer os.Remove(cwdFile)
+			execCmd = wrapCommandWithCwd(command, cwdFile)
+		}
+	}
+
+	cmd := exec.Command(shellFor(ctx), "-c", execCmd)
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
-	var out bytes.Buffer
+	var out lockedBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	done := make(chan error, 1)
 	if err := cmd.Start(); err != nil {
 		return Result{IsErr: true, Output: err.Error()}
 	}
+	pg := assignProcessGroup(cmd)
+	defer pg.release()
+
+	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	var status string
+	var timedOut bool
+	var runErr error
 	select {
-	case err := <-done:
-		if err != nil {
-			status = fmt.Sprintf("[exit: %v]", err)
+	case runErr = <-done:
+		if runErr != nil {
+			status = fmt.Sprintf("[exit: %v]", runErr)
+		} else if cwdFile != "" {
+			if raw, err := os.ReadFile(cwdFile); err == nil {
+				nextDir := strings.TrimSpace(strings.TrimRight(string(raw), "\r\n"))
+				if nextDir != "" {
+					nextDir = filepath.Clean(filepath.FromSlash(nextDir))
+					if info, err := os.Stat(nextDir); err == nil && info.IsDir() {
+						*ctx.Cwd = nextDir
+					}
+				}
+			}
 		}
-	case <-cctx.Done():
-		killProcessGroup(cmd)
-		<-done
+	case <-timer.C:
+		timedOut = true
+		pg.kill(cmd)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 		status = fmt.Sprintf("[timed out after %s; process group killed]", timeout)
 	}
 	output := truncatedOutput(out.String(), bashTruncLimit)
 	if status != "" {
 		output += "\n" + status
 	}
-	return Result{IsErr: strings.Contains(status, "exit status") || strings.Contains(status, "timed out"), Output: output}
+	return Result{IsErr: timedOut || runErr != nil, Output: output}
 }
 
 func runBackground(ctx *Context, command string) Result {
 	ctx.Shells.mu.Lock()
+	ctx.Shells.pruneExpiredLocked("")
 	ctx.Shells.seq++
 	id := fmt.Sprintf("shell_%d", ctx.Shells.seq)
 	cmd := exec.Command(shellFor(ctx), "-c", command)
@@ -169,17 +252,19 @@ func runBackground(ctx *Context, command string) Result {
 		ctx.Shells.mu.Unlock()
 		return Result{IsErr: true, Output: err.Error()}
 	}
+	entry.pg = assignProcessGroup(cmd)
 	ctx.Shells.shells[id] = entry
 	ctx.Shells.mu.Unlock()
 	go func() {
 		err := cmd.Wait()
+		entry.pg.release()
 		ctx.Shells.mu.Lock()
 		entry.running = false
 		entry.Exited = true
 		entry.ExitedAt = time.Now()
 		if err != nil {
 			entry.ExitCode = 1
-			entry.buf.Write([]byte("\n[exit: " + err.Error() + "]"))
+			_, _ = entry.buf.Write([]byte("\n[exit: " + err.Error() + "]"))
 		}
 		ctx.Shells.mu.Unlock()
 	}()
@@ -198,6 +283,7 @@ func registerBashOutput(r *Registry) {
 		}
 		ctx.Shells.mu.Lock()
 		defer ctx.Shells.mu.Unlock()
+		ctx.Shells.pruneExpiredLocked(id)
 		e, ok := ctx.Shells.shells[id]
 		if !ok {
 			return Result{IsErr: true, Output: "unknown shell " + id}
@@ -207,8 +293,8 @@ func registerBashOutput(r *Registry) {
 			delete(ctx.Shells.shells, id)
 			return Result{IsErr: true, Output: id + " expired (exited >5m ago)"}
 		}
-		newOut := e.buf.readFrom(e.readMark)
-		e.readMark = e.buf.size()
+		var newOut string
+		newOut, e.readMark = e.buf.readFrom(e.readMark)
 		status := "running"
 		if e.Exited {
 			status = fmt.Sprintf("exited (%d)", e.ExitCode)
@@ -229,11 +315,12 @@ func registerKillShell(r *Registry) {
 		}
 		ctx.Shells.mu.Lock()
 		defer ctx.Shells.mu.Unlock()
+		ctx.Shells.pruneExpiredLocked(id)
 		e, ok := ctx.Shells.shells[id]
 		if !ok {
 			return Result{IsErr: true, Output: "unknown shell " + id}
 		}
-		killProcessGroup(e.cmd)
+		e.pg.kill(e.cmd)
 		delete(ctx.Shells.shells, id)
 		return Result{Output: "killed " + id}
 	})
@@ -257,6 +344,8 @@ func stripFDRedup(s string) string {
 	return fdDupRe.ReplaceAllString(s, " ")
 }
 
+var wrapperUnwrapRe = regexp.MustCompile(`(?:^|[\s;&|("'` + "`" + `])(?:/[\w./-]+/)?(?:sudo|env|xargs|timeout|nice|nohup|command|exec|eval|bash|sh|zsh|cmd|powershell|pwsh)(?:["'` + "`" + `])?(\s+(?:-\S+|\d+[smhd]?|\w+=\S*)\s*)*`)
+
 // CheckBannedCommand scans a command (including wrappers, subshells and
 // Windows .exe paths) for banned binaries. Returns the offending binary or "".
 func CheckBannedCommand(command string, banned []string) string {
@@ -264,19 +353,19 @@ func CheckBannedCommand(command string, banned []string) string {
 		banned = bannedDefault
 	}
 	scan := stripFDRedup(command)
-	// unwrap common wrappers so `sudo -u root curl`, `timeout 5 curl` are caught
-	for _, w := range []string{"sudo", "env", "xargs", "timeout", "nice", "nohup", "bash", "sh", "zsh"} {
-		for {
-			re := regexp.MustCompile(`(?:^|[\s;&(])` + regexp.QuoteMeta(w) + `(\s+(-\S+\s+)*)`)
-			m := re.FindStringIndex(scan)
-			if m == nil {
-				break
-			}
-			scan = scan[:m[0]] + " " + scan[m[1]:]
+	// Collapse empty adjacent quote pairs (e.g. c''url, ""curl) that defeat naive token checks.
+	scan = strings.ReplaceAll(scan, "''", "")
+	scan = strings.ReplaceAll(scan, `""`, "")
+	// Unwrap common wrappers (even when quoted or path-prefixed) so `sudo -u root curl` or `'bash' -c "wget"` are caught.
+	for i := 0; i < 8; i++ {
+		next := wrapperUnwrapRe.ReplaceAllString(scan, " ")
+		if next == scan {
+			break
 		}
+		scan = next
 	}
 	scan = strings.ToLower(scan)
-	// normalize windows paths: C:\Windows\System32\curl.exe → curl
+	// Normalize Windows paths: C:\Windows\System32\curl.exe → curl.
 	scan = strings.ReplaceAll(scan, "\\", "/")
 	for _, b := range banned {
 		for _, variant := range []string{b, b + ".exe", "/usr/bin/" + b, "/bin/" + b, "/usr/local/bin/" + b, "/windows/system32/" + b + ".exe"} {

@@ -32,8 +32,8 @@ const (
 	FinishMaxTokens       FinishReason = "max_tokens"
 	FinishToolUse         FinishReason = "tool_use"
 	FinishCanceled        FinishReason = "canceled"
-	FinishError           FinishReason = "error"
-	FinishPermissionDenie FinishReason = "permission_denied"
+	FinishError            FinishReason = "error"
+	FinishPermissionDenied FinishReason = "permission_denied"
 )
 
 // StopReason values for AiEvent "end".
@@ -67,10 +67,11 @@ const (
 	CompleteAborted   CompletionReason = "aborted"
 	CompleteError     CompletionReason = "error"
 	CompleteMaxRounds CompletionReason = "max_rounds"
-	CompleteMaxTokens CompletionReason = "max_tokens"
+	CompleteMaxTokens        CompletionReason = "max_tokens"
+	CompletePermissionDenied CompletionReason = "permission_denied"
 )
 
-// ToolCallArgs holds either parsed args or the raw invalid JSON.
+// ToolCallData holds either parsed args or the raw invalid JSON.
 type ToolCallData struct {
 	CallID        string `json:"callID"`
 	Tool          string `json:"tool"`
@@ -214,6 +215,28 @@ type Session struct {
 	FinishedAt    int64  `json:"finishedAt,omitempty"`
 	TodosJSON     string `json:"todosJSON,omitempty"`
 	LastInputTokens int64 `json:"lastInputTokens"`
+	SessionID        string `json:"sessionID,omitempty"`
+	ForkedFromID     string `json:"forkedFromID,omitempty"`
+	RolloutPath      string `json:"rolloutPath,omitempty"`
+	HistoryMode      string `json:"historyMode,omitempty"`
+	Source           string `json:"source,omitempty"`
+	Originator       string `json:"originator,omitempty"`
+	CLIVersion       string `json:"cliVersion,omitempty"`
+	FirstUserMessage string `json:"firstUserMessage,omitempty"`
+	Preview          string `json:"preview,omitempty"`
+	Archived         bool   `json:"archived,omitempty"`
+	ArchivedAt       int64  `json:"archivedAt,omitempty"`
+	IsPinned         bool   `json:"isPinned,omitempty"`
+	RecencyAt        int64  `json:"recencyAt,omitempty"`
+	GitBranch        string `json:"gitBranch,omitempty"`
+	GitSHA           string `json:"gitSHA,omitempty"`
+	AgentRole           string   `json:"agentRole,omitempty"`
+	AgentNickname       string   `json:"agentNickname,omitempty"`
+	AgentDepth          int      `json:"agentDepth,omitempty"`
+	Ephemeral           bool     `json:"ephemeral,omitempty"`
+	PermissionMode      string   `json:"permissionMode,omitempty"`
+	SessionAllowedTools []string `json:"sessionAllowedTools,omitempty"`
+	HarnessVersion      string   `json:"harnessVersion,omitempty"`
 }
 
 // Snapshot is a checkpoint file snapshot.

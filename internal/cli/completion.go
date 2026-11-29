@@ -25,7 +25,7 @@ func (c *CLI) cmdCompletion(args []string) int {
 	return ExitOK
 }
 
-const afferCommands = "run sessions models mcp auth config doctor serve upgrade completion version help"
+const afferCommands = "run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config doctor serve upgrade completion version help"
 
 const bashCompletion = `# affer bash completion
 _affer_completions() {
@@ -36,12 +36,14 @@ _affer_completions() {
     return 0
   fi
   case "$prev" in
-    --config|--data-dir|--model|--provider|--limit|--session-id|--output-format|--input-format|--max-turns|--permission-mode|--transport|--url|--env)
+    --config|--data-dir|--model|--provider|--limit|--session-id|--output-format|--input-format|--max-turns|--permission-mode|--transport|--url|--env|--thread|--before-turn|--name)
       COMPREPLY=() ;;
     completion)
       COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
     sessions)
-      COMPREPLY=( $(compgen -W "list show fork delete --all --limit --json --force" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate --all --archived --pinned --limit --json --force --apply" -- "$cur") ) ;;
+    rsi)
+      COMPREPLY=( $(compgen -W "harvest status show mark harness eval propose proposals apply rollback loop --all --archived --class --model --status --limit --ledger --sim --max-files --max-added-bytes --iterations --include-proposed --harvest --category --case --compare-default --from-sim --dry-run --no-verify --no-record --no-fail --keep-sim --global --force --json" -- "$cur") ) ;;
     mcp)
       COMPREPLY=( $(compgen -W "list add remove serve-proxy --transport --url --env" -- "$cur") ) ;;
     config)
@@ -49,7 +51,15 @@ _affer_completions() {
     auth)
       COMPREPLY=( $(compgen -W "login logout status list" -- "$cur") ) ;;
     run)
-      COMPREPLY=( $(compgen -W "--resume --fork --continue --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --dangerously-skip-permissions --config" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --dangerously-skip-permissions --config" -- "$cur") ) ;;
+    resume)
+      COMPREPLY=( $(compgen -W "--last --all --archived --print --model --json" -- "$cur") ) ;;
+    fork)
+      COMPREPLY=( $(compgen -W "--last --before-turn --name --print --open --json" -- "$cur") ) ;;
+    queue)
+      COMPREPLY=( $(compgen -W "--thread --message --mode --resume --list --clear --json" -- "$cur") ) ;;
+    migrate-rollouts)
+      COMPREPLY=( $(compgen -W "--apply --thread --session --json" -- "$cur") ) ;;
     *)
       COMPREPLY=( $(compgen -W "--config --data-dir --version --help" -- "$cur") ) ;;
   esac
@@ -61,7 +71,7 @@ const zshCompletion = `#compdef affer
 # affer zsh completion
 _affer() {
   local -a commands
-  commands=(run sessions models mcp auth config doctor serve upgrade completion version help)
+  commands=(run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config doctor serve upgrade completion version help)
   _arguments -C \
     '--config[extra config path]' \
     '--data-dir[override data directory]' \
@@ -74,7 +84,8 @@ _affer() {
     args)
       case $words[1] in
         completion) _values shell bash zsh fish ;;
-        sessions) _values action list show fork delete ;;
+        sessions) _values action list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate ;;
+        rsi) _values action harvest status show mark harness eval propose proposals apply rollback loop ;;
         auth) _values action login logout status list ;;
         config) _values action get set list ;;
         mcp) _values action list add remove serve-proxy ;;
@@ -90,7 +101,8 @@ complete -c affer -l config -d 'extra config path' -r
 complete -c affer -l data-dir -d 'override data directory' -r
 complete -c affer -l version -d 'print version'
 complete -c affer -n "__fish_seen_subcommand_from completion" -a "bash zsh fish"
-complete -c affer -n "__fish_seen_subcommand_from sessions" -a "list show fork delete"
+complete -c affer -n "__fish_seen_subcommand_from sessions" -a "list show fork archive unarchive pin unpin delete rename revert turns items queue backfill migrate"
+complete -c affer -n "__fish_seen_subcommand_from rsi" -a "harvest status show mark harness eval propose proposals apply rollback loop"
 complete -c affer -n "__fish_seen_subcommand_from auth" -a "login logout status list"
 complete -c affer -n "__fish_seen_subcommand_from config" -a "get set list"
 complete -c affer -n "__fish_seen_subcommand_from mcp" -a "list add remove serve-proxy"

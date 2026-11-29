@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -25,17 +26,22 @@ var (
 )
 
 func goTool() string {
+	goName := "go"
+	if runtime.GOOS == "windows" {
+		goName = "go.exe"
+	}
+	if p := os.Getenv("GOROOT"); p != "" {
+		cand := filepath.Join(p, "bin", goName)
+		if _, err := os.Stat(cand); err == nil {
+			goMissing = false
+			return cand
+		}
+	}
 	if _, err := exec.LookPath("go"); err != nil {
 		goMissing = true
 		return ""
 	}
 	goMissing = false
-	if p := os.Getenv("GOROOT"); p != "" {
-		cand := filepath.Join(p, "bin", "go")
-		if _, err := os.Stat(cand); err == nil {
-			return cand
-		}
-	}
 	return "go"
 }
 
@@ -50,7 +56,11 @@ func buildBinary(t *testing.T) string {
 			binErr = err
 			return
 		}
-		binPath = filepath.Join(dir, "affer")
+		name := "affer"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		binPath = filepath.Join(dir, name)
 		cmd := exec.Command(goTool(), "build", "-o", binPath, "./cmd/affer")
 		cmd.Dir = repoRoot(t)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -158,7 +168,7 @@ func TestGate4ExitCodes(t *testing.T) {
 	dir := t.TempDir()
 	env := isolatedEnv(t)
 	code, out, _ := runBinary(t, dir, env, "", "--version")
-	if code != 0 || !strings.Contains(out, "0.2.0") {
+	if code != 0 || !strings.Contains(out, "0.0.1") {
 		t.Fatalf("--version: exit=%d out=%q", code, out)
 	}
 	code, _, _ = runBinary(t, dir, env, "", "definitely-not-a-command")
@@ -256,6 +266,9 @@ func TestGate4DataDirectoryHonored(t *testing.T) {
 // TestGate4ExitAbortedOnSIGINT drives a real run against a slow mock and
 // verifies SIGINT maps to exit code 130.
 func TestGate4ExitAbortedOnSIGINT(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support sending os.Interrupt via Process.Signal to a child process")
+	}
 	m := startSlowAnthropicMock(t)
 	defer m.Close()
 

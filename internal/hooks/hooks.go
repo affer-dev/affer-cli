@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"strings"
 	"time"
 )
 
@@ -81,23 +84,53 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 		}
 		hctx, cancel := context.WithTimeout(ctx, timeout)
 		payloadJSON, _ := json.Marshal(payload)
-		cmd := exec.CommandContext(hctx, shellPath(), "-c", h.Command)
+		command := h.Command
+		if runtime.GOOS == "windows" {
+			if _, statErr := os.Stat(command); statErr == nil {
+				command = filepath.ToSlash(command)
+			}
+		}
+		cmd := exec.Command(shellPath(), "-c", command)
 		cmd.Dir = projectDir
-		cmd.Env = append(os.Environ(), "AFFER_PROJECT_DIR="+projectDir)
+		cmd.Env = withEnvVar(os.Environ(), "AFFER_PROJECT_DIR", projectDir)
+		cmd.SysProcAttr = procAttrGroup()
 		cmd.Stdin = bytes.NewReader(payloadJSON)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		var errOut bytes.Buffer
 		cmd.Stderr = &errOut
-		err := cmd.Run()
+
+		var err error
+		timedOut := false
+		if startErr := cmd.Start(); startErr != nil {
+			err = startErr
+		} else {
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case err = <-done:
+			case <-hctx.Done():
+				timedOut = true
+				killProcessGroup(cmd)
+				<-done
+				err = hctx.Err()
+			}
+		}
 		cancel()
 		dec := &Decision{Stdout: out.String()}
 		if err != nil {
+			if timedOut {
+				dec.Blocked = true
+				dec.ExitCode = 1
+				dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(errOut.String()))
+				return dec
+			}
 			if exitErr, ok := err.(*exec.ExitError); ok {
 				dec.ExitCode = exitErr.ExitCode()
 			} else {
+				dec.Blocked = true
 				dec.ExitCode = 1
-				dec.Reason = fmt.Sprintf("hook error: %v: %s", err, errOut.String())
+				dec.Reason = fmt.Sprintf("hook error: %v: %s", err, strings.TrimSpace(errOut.String()))
 				return dec // infrastructure failure blocks conservatively
 			}
 		}
@@ -119,20 +152,68 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 }
 
 func strings0(s, fallback string) string {
-	s = trimSpace(s)
+	s = strings.TrimSpace(s)
 	if s == "" {
 		return fallback
 	}
 	return s
 }
 
-func trimSpace(s string) string {
-	return regexp.MustCompile(`^\s+|\s+$`).ReplaceAllString(s, "")
+func withEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if runtime.GOOS == "windows" {
+			if len(e) >= len(prefix) && strings.EqualFold(e[:len(prefix)], prefix) {
+				continue
+			}
+		} else if strings.HasPrefix(e, prefix) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return append(out, prefix+val)
 }
 
 func shellPath() string {
 	if v := os.Getenv("SHELL"); v != "" {
-		return v
+		if runtime.GOOS != "windows" || !isWindowsAppsStub(v) {
+			return v
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if p := findGitBash(); p != "" {
+			return p
+		}
 	}
 	return "bash"
+}
+
+func isWindowsAppsStub(p string) bool {
+	sl := strings.ToLower(filepath.ToSlash(p))
+	return strings.Contains(sl, "/windowsapps/bash.exe") || strings.HasSuffix(sl, "/system32/bash.exe")
+}
+
+func findGitBash() string {
+	candidates := []string{
+		`C:\Program Files\Git\bin\bash.exe`,
+		`C:\Program Files\Git\usr\bin\bash.exe`,
+		`C:\Program Files (x86)\Git\bin\bash.exe`,
+	}
+	if gitPath, err := exec.LookPath("git"); err == nil {
+		gitRoot := filepath.Dir(filepath.Dir(gitPath))
+		candidates = append([]string{
+			filepath.Join(gitRoot, "bin", "bash.exe"),
+			filepath.Join(gitRoot, "usr", "bin", "bash.exe"),
+		}, candidates...)
+	}
+	for _, c := range candidates {
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	if p, err := exec.LookPath("bash"); err == nil && !isWindowsAppsStub(p) {
+		return p
+	}
+	return ""
 }

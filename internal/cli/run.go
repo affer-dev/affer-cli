@@ -2,42 +2,65 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/compact"
 	"github.com/affer-dev/affer/internal/config"
+	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/eventbus"
+	"github.com/affer-dev/affer/internal/harness"
+	"github.com/affer-dev/affer/internal/hooks"
+	"github.com/affer-dev/affer/internal/lsp"
+	"github.com/affer-dev/affer/internal/mcp"
+	"github.com/affer-dev/affer/internal/modelselect"
+	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
+	"github.com/affer-dev/affer/internal/subagents"
 	"github.com/affer-dev/affer/internal/tools"
 )
 
 // RunFlags holds the parsed flags for `affer run`.
 type RunFlags struct {
-	Prompt       string
-	Resume       string
-	Fork         string
-	Continue     bool
-	SessionID    string
-	Print        bool
-	Quiet        bool
-	Usage        bool
-	OutputFormat string // text | json | stream-json
-	InputFormat  string
-	MaxTurns     int
-	Model        string
-	PermMode     string
-	SkipPerms    bool
+	Prompt             string
+	Resume             string
+	Fork               string
+	ForkSet            bool
+	Continue           bool
+	SessionID          string
+	Print              bool
+	Quiet              bool
+	Usage              bool
+	OutputFormat       string // text | json | stream-json
+	InputFormat        string
+	MaxTurns           int
+	Model              string
+	PermMode           string
+	SkipPerms          bool
+	IncludePartial     bool
+	AllowedTools       []string
+	DisallowedTools    []string
+	AddDirs            []string
+	AppendSystemPrompt string
+	SystemPrompt       string
+	MCPConfig          string
+	ConfigPath         string
+	Ephemeral          bool
+	Last               bool
+	Name               string
+	AllProjects        bool
 }
 
 // parseRunFlags parses `affer run` arguments. Unknown flags are usage errors.
@@ -48,33 +71,52 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 		fmt.Fprintf(os.Stderr, "affer run: "+format+"\n", a)
 		return ExitUsage
 	}
+	splitList := func(s string) []string {
+		var out []string
+		for _, part := range strings.Split(s, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		val := func(what string) (string, bool) {
+			if _, after, ok := strings.Cut(a, "="); ok {
+				return after, true
+			}
 			if i+1 >= len(args) {
 				return "", false
 			}
 			i++
 			return args[i], true
 		}
+		key := a
+		if k, _, ok := strings.Cut(a, "="); ok {
+			key = k
+		}
 		switch {
-		case a == "--resume":
-			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		case key == "--resume":
+			if _, after, ok := strings.Cut(a, "="); ok {
+				f.Resume = after
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++
 				f.Resume = args[i]
 			} else {
 				f.Resume = "latest"
 			}
-		case strings.HasPrefix(a, "--resume="):
-			f.Resume = strings.TrimPrefix(a, "--resume=")
-		case a == "--fork":
-			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		case key == "--fork":
+			f.ForkSet = true
+			if _, after, ok := strings.Cut(a, "="); ok {
+				f.Fork = after
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++
 				f.Fork = args[i]
 			}
 		case a == "--continue" || a == "-c":
 			f.Continue = true
-		case a == "--session-id":
+		case key == "--session-id":
 			v, ok := val("--session-id")
 			if !ok {
 				return nil, bad("--session-id requires a value", nil)
@@ -86,7 +128,7 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 			f.Quiet = true
 		case a == "--usage":
 			f.Usage = true
-		case a == "--output-format":
+		case key == "--output-format":
 			v, ok := val("--output-format")
 			if !ok {
 				return nil, bad("--output-format requires a value", nil)
@@ -97,13 +139,18 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 			default:
 				return nil, bad("invalid --output-format %q", v)
 			}
-		case a == "--input-format":
+		case key == "--input-format":
 			v, ok := val("--input-format")
 			if !ok {
 				return nil, bad("--input-format requires a value", nil)
 			}
-			f.InputFormat = v
-		case a == "--max-turns":
+			switch v {
+			case "text", "stream-json":
+				f.InputFormat = v
+			default:
+				return nil, bad("invalid --input-format %q", v)
+			}
+		case key == "--max-turns":
 			v, ok := val("--max-turns")
 			if !ok {
 				return nil, bad("--max-turns requires a value", nil)
@@ -113,13 +160,13 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 				return nil, bad("invalid --max-turns %q", v)
 			}
 			f.MaxTurns = n
-		case a == "--model":
+		case key == "--model":
 			v, ok := val("--model")
 			if !ok {
 				return nil, bad("--model requires a value", nil)
 			}
 			f.Model = v
-		case a == "--permission-mode":
+		case key == "--permission-mode":
 			v, ok := val("--permission-mode")
 			if !ok {
 				return nil, bad("--permission-mode requires a value", nil)
@@ -128,16 +175,67 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 		case a == "--dangerously-skip-permissions":
 			f.SkipPerms = true
 		case a == "--include-partial-messages":
-			// accepted; deltas are always emitted in stream-json mode
-		case a == "--allowed-tools", a == "--disallowed-tools", a == "--add-dir",
-			a == "--append-system-prompt", a == "--system-prompt", a == "--mcp-config",
-			a == "--config":
-			if _, ok := val(a); !ok {
-				return nil, bad("%s requires a value", a)
+			f.IncludePartial = true
+		case key == "--allowed-tools":
+			v, ok := val("--allowed-tools")
+			if !ok {
+				return nil, bad("--allowed-tools requires a value", nil)
 			}
+			f.AllowedTools = append(f.AllowedTools, splitList(v)...)
+		case key == "--disallowed-tools":
+			v, ok := val("--disallowed-tools")
+			if !ok {
+				return nil, bad("--disallowed-tools requires a value", nil)
+			}
+			f.DisallowedTools = append(f.DisallowedTools, splitList(v)...)
+		case key == "--add-dir":
+			v, ok := val("--add-dir")
+			if !ok {
+				return nil, bad("--add-dir requires a value", nil)
+			}
+			f.AddDirs = append(f.AddDirs, v)
+		case key == "--append-system-prompt":
+			v, ok := val("--append-system-prompt")
+			if !ok {
+				return nil, bad("--append-system-prompt requires a value", nil)
+			}
+			f.AppendSystemPrompt = v
+		case key == "--system-prompt":
+			v, ok := val("--system-prompt")
+			if !ok {
+				return nil, bad("--system-prompt requires a value", nil)
+			}
+			f.SystemPrompt = v
+		case key == "--mcp-config":
+			v, ok := val("--mcp-config")
+			if !ok {
+				return nil, bad("--mcp-config requires a value", nil)
+			}
+			f.MCPConfig = v
+		case a == "--ephemeral":
+			f.Ephemeral = true
+		case a == "--last":
+			f.Last = true
+		case a == "--all" || a == "--all-projects":
+			f.AllProjects = true
+		case key == "--name":
+			v, ok := val("--name")
+			if !ok {
+				return nil, bad("--name requires a value", nil)
+			}
+			f.Name = v
+		case key == "--config":
+			v, ok := val("--config")
+			if !ok {
+				return nil, bad("--config requires a value", nil)
+			}
+			f.ConfigPath = v
 		case a == "--help" || a == "-h":
 			fmt.Fprint(os.Stdout, "usage: affer run [flags] [prompt]\n")
 			return nil, ExitOK
+		case a == "--":
+			positional = append(positional, args[i+1:]...)
+			i = len(args)
 		default:
 			if strings.HasPrefix(a, "-") && len(a) > 1 {
 				return nil, bad("unknown flag %q", a)
@@ -169,43 +267,97 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}
 	defer st.Close()
 
-	model := cfg.Model.String()
-	if flags.Model != "" {
-		model = flags.Model
+	model := c.resolveModel(cfg, flags.Model, st)
+	if model == "" {
+		fmt.Fprintln(c.err(), "affer: no model configured and no connected provider found; pass --model <provider/id>, set \"model\" in affer.json, or run `affer auth login <provider>`")
+		return RunResult{}, ExitError
 	}
-	prov, price, err := c.resolveProvider(cfg, model)
+	// Fail fast if the resolved primary provider/key cannot be resolved.
+	initProv, _, err := c.resolveProvider(cfg, model)
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return RunResult{}, ExitError
 	}
-	defer prov.Close()
+	_ = initProv.Close()
+	if !flags.Ephemeral {
+		modelselect.RecordRecentModel(c.effectiveDataDir(cfg), model)
+	}
 
+	root := projectDir()
+	auth, _ := config.LoadAuth(paths.AuthPath())
 	titleModel := cfg.Agents["title"].Model.String()
-	if titleModel != "" && titleModel != model {
-		if tp, _, terr := c.resolveProvider(cfg, titleModel); terr == nil {
-			defer tp.Close()
-		}
+	if agCfg, ok := cfg.Agents["title"]; ok && !agCfg.Model.IsZero() {
+		titleModel = agCfg.Model.String()
+	} else if titleModel != "" && !modelselect.IsModelConnected(cfg, auth, titleModel) {
+		titleModel = ""
+	}
+	summarizerModel := cfg.SmallModel.String()
+	if agCfg, ok := cfg.Agents["summarizer"]; ok && !agCfg.Model.IsZero() {
+		summarizerModel = agCfg.Model.String()
+	} else if !modelselect.IsModelConnected(cfg, auth, summarizerModel) {
+		summarizerModel = model
 	}
 
 	perm := buildPermissionEngine(cfg, flags)
 	bus := eventbus.NewBus()
+	defer bus.Close()
+
 	resolver := func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
-		if modelRef == "" || modelRef == model {
-			return prov, price, nil
+		if modelRef == "" {
+			modelRef = model
 		}
 		return c.resolveProvider(cfg, modelRef)
 	}
+	summarizer := makeAgentSummarizer(summarizerModel, resolver)
+
+	registry := tools.NewRegistry()
+	mcpClient := startMCPServers(ctx, cfg, flags.MCPConfig, registry)
+	if mcpClient != nil {
+		defer mcpClient.Close()
+	}
+	lspMgr := startLSPServers(ctx, root, cfg)
+	if lspMgr != nil {
+		defer lspMgr.Close()
+	}
+
+	loadHarness := func() *harness.Spec {
+		return harness.LoadForProject(root)
+	}
+	spec := loadHarness()
+
+	addDirs := append([]string(nil), cfg.Permissions.AdditionalDirectories...)
+	addDirs = append(addDirs, flags.AddDirs...)
+	memLoader := func(r string) ([]afercontext.MemoryFile, error) {
+		return afercontext.Load(afercontext.Options{
+			Root:           r,
+			Home:           paths.GlobalConfigDir(),
+			ContextPaths:   cfg.ContextPaths,
+			AdditionalDirs: addDirs,
+		})
+	}
+
 	ag := agent.New(agent.Options{
-		Model:           model,
-		TitleModel:      titleModel,
-		MaxRounds:       flags.MaxTurns,
-		ProjectDir:      projectDir(),
-		Store:           st,
-		Bus:             bus,
-		Perm:            perm,
-		Registry:        tools.NewRegistry(),
-		AutoCompact:     cfg.AutoCompact,
-		ResolveProvider: resolver,
+		Model:             model,
+		TitleModel:        titleModel,
+		System:            flags.SystemPrompt,
+		SystemAppend:      flags.AppendSystemPrompt,
+		HarnessLoader:     loadHarness,
+		MaxRounds:         flags.MaxTurns,
+		ProjectDir:        root,
+		Store:             st,
+		Bus:               bus,
+		Hooks:             parseHooksFromConfig(cfg.Hooks),
+		Perm:              perm,
+		Registry:          registry,
+		ResolveProvider:   resolver,
+		MemoryLoader:      memLoader,
+		SubtreeLoader:     afercontext.LoadSubtree,
+		CompactSummarizer: summarizer,
+		AutoCompact:       cfg.AutoCompact,
+		Diagnostics:       lspDiagnosticsFn(lspMgr),
+		OnFileWrite:       lspOnWriteFn(lspMgr),
+		Task:              makeTaskFn(root, model, st, bus, perm, registry, resolver),
+		TaskWithParent:    makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver),
 	})
 
 	sessionID := flags.SessionID
@@ -213,23 +365,93 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		sessionID = newSessionID()
 	}
 	resuming := false
-	if flags.Resume == "latest" || flags.Continue {
-		if last := latestSessionID(st, projectDir()); last != "" {
+	if flags.Resume != "" && flags.Resume != "latest" {
+		resolved, gerr := st.ResolveSession(flags.Resume, root, true)
+		if gerr != nil {
+			fmt.Fprintf(c.err(), "affer: session %q not found: %v\n", flags.Resume, gerr)
+			return RunResult{}, ExitError
+		}
+		if resolved.Archived {
+			_, _ = st.UnarchiveSession(resolved.ID)
+		}
+		sessionID = resolved.ID
+		resuming = true
+	} else if flags.Resume == "latest" || flags.Continue || flags.Last {
+		if last := latestSessionID(st, root); last != "" {
 			sessionID = last
 			resuming = true
 		}
 	}
-	// Ensure a session row exists; the agent loop touches it.
-	if !resuming {
+	if flags.ForkSet {
+		srcID := flags.Fork
+		if srcID == "" {
+			if resuming {
+				srcID = sessionID
+			} else {
+				srcID = latestSessionID(st, root)
+			}
+		}
+		if srcID == "" {
+			fmt.Fprintln(c.err(), "affer: --fork requires a source session or prior session history")
+			return RunResult{}, ExitError
+		}
+		srcSess, gerr := st.ResolveSession(srcID, root, true)
+		if gerr != nil {
+			fmt.Fprintf(c.err(), "affer: fork source %q not found: %v\n", srcID, gerr)
+			return RunResult{}, ExitError
+		}
+		forkID := newSessionID()
+		if flags.SessionID != "" {
+			forkID = flags.SessionID
+		}
+		forkTitle := flags.Name
+		if forkTitle == "" {
+			forkTitle = store.SuggestForkTitle(srcSess.Title)
+		}
+		if ferr := st.ForkSession(srcSess.ID, forkID, forkTitle); ferr != nil {
+			fmt.Fprintf(c.err(), "affer: fork failed: %v\n", ferr)
+			return RunResult{}, ExitError
+		}
+		sessionID = forkID
+		resuming = true
+	}
+
+	var prevLastMsgID string
+	if resuming {
+		if hist, herr := st.History(sessionID, false); herr == nil && len(hist) > 0 {
+			prevLastMsgID = hist[len(hist)-1].ID
+		}
+	} else {
 		now := time.Now().UnixMilli()
-		if _, err := st.CreateSession(&schema.Session{ID: sessionID, ProjectDir: projectDir(), TimeCreated: now, TimeUpdated: now}); err != nil {
+		if _, err := st.CreateSession(&schema.Session{
+			ID:                  sessionID,
+			SessionID:           sessionID,
+			Title:               flags.Name,
+			ProjectDir:          root,
+			Model:               model,
+			PermissionMode:      string(perm.Mode()),
+			SessionAllowedTools: perm.SessionAllowedList(),
+			HarnessVersion:      spec.Version,
+			Source:              "run",
+			Originator:          "affer-cli",
+			HistoryMode:         "paginated",
+			Ephemeral:           flags.Ephemeral,
+			TimeCreated:         now,
+			TimeUpdated:         now,
+			RecencyAt:           now,
+		}); err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return RunResult{}, ExitError
 		}
+		if flags.Ephemeral {
+			defer func() { _ = st.DeleteEphemeralSession(sessionID) }()
+		}
 	}
+	_ = prevLastMsgID
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGINT)
+	defer signal.Stop(sig)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{})
@@ -250,6 +472,9 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 
 	res := c.consumeEvents(c.out(), c.err(), evs, flags)
 	res.SessionID = sessionID
+	if flags.OutputFormat == "stream-json" && prevLastMsgID != "" && res.SessionID == "" {
+		res.SessionID = sessionID
+	}
 	if res.Reason == string(schema.CompleteAborted) || ctx.Err() != nil {
 		return res, ExitAborted
 	}
@@ -272,12 +497,21 @@ func buildPermissionEngine(cfg *config.Config, flags *RunFlags) *permissions.Eng
 	default:
 		pc.Mode = permissions.ModeDefault
 	}
+	allow := append([]string(nil), cfg.Permissions.Rules.Allow...)
+	deny := append([]string(nil), cfg.Permissions.Rules.Deny...)
+	addDirs := append([]string(nil), cfg.Permissions.AdditionalDirectories...)
+	if flags != nil {
+		allow = append(allow, flags.AllowedTools...)
+		deny = append(deny, flags.DisallowedTools...)
+		addDirs = append(addDirs, flags.AddDirs...)
+	}
 	pc.Rules = permissions.Rules{
-		Allow: cfg.Permissions.Rules.Allow,
+		Allow: allow,
 		Ask:   cfg.Permissions.Rules.Ask,
-		Deny:  cfg.Permissions.Rules.Deny,
+		Deny:  deny,
 	}
 	pc.BashAllow = cfg.Permissions.BashAllow
+	pc.AdditionalDirs = addDirs
 	for tool, mode := range cfg.Permissions.Modes {
 		pc.ToolModes[tool] = permissions.Mode(mode)
 	}
@@ -328,11 +562,15 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 	}
 	switch format {
 	case "json":
-		_ = enc.Encode(map[string]any{
+		outObj := map[string]any{
 			"session_id": res.SessionID,
 			"reason":     res.Reason,
 			"result":     res.Text,
-		})
+		}
+		if flags.Usage && res.Usage != nil {
+			outObj["usage"] = res.Usage
+		}
+		_ = enc.Encode(outObj)
 	case "text":
 		if !flags.Quiet {
 			fmt.Fprintln(out)
@@ -345,11 +583,297 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 	return res
 }
 
-// newSessionID mints a random session id.
+func parseHooksFromConfig(raw map[string]any) []hooks.Hook {
+	var out []hooks.Hook
+	for event, v := range raw {
+		list, ok := v.([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			h := hooks.Hook{Event: hooks.Event(event)}
+			if s, ok := m["command"].(string); ok {
+				h.Command = s
+			}
+			if s, ok := m["matcher"].(string); ok {
+				h.ToolName = s
+			} else if s, ok := m["toolName"].(string); ok {
+				h.ToolName = s
+			}
+			if n, ok := m["timeout"].(float64); ok {
+				h.Timeout = int(n)
+			}
+			if h.Command != "" {
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
+func makeAgentSummarizer(modelRef string, resolver func(string) (ai.Provider, schema.ModelPrice, error)) compact.Summarizer {
+	if modelRef == "" || resolver == nil {
+		return nil
+	}
+	return func(ctx context.Context, transcript string) (string, error) {
+		prov, price, err := resolver(modelRef)
+		if err != nil {
+			return "", err
+		}
+		defer prov.Close()
+		_, modelID := ai.ParseModelRef(modelRef)
+		maxTokens := price.DefaultMaxTokens
+		if maxTokens <= 0 {
+			maxTokens = 8192
+		}
+		stream, err := prov.Chat(ctx, ai.ChatRequest{
+			Model: modelID,
+			System: "Summarize the conversation transcript for context continuation. " +
+				"Preserve key decisions, file paths, and open tasks. Be concise.",
+			Messages: []schema.Message{{
+				ID: newSessionID(), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(),
+				Parts: []schema.Part{{ID: newSessionID(), Type: schema.PartText, Text: transcript}},
+			}},
+			MaxTokens: maxTokens,
+		})
+		if err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		for ae := range stream {
+			if ae.Type == "text_delta" {
+				b.WriteString(ae.Text)
+			}
+		}
+		return b.String(), nil
+	}
+}
+
+func startMCPServers(ctx context.Context, cfg *config.Config, mcpConfig string, registry *tools.Registry) *mcp.Client {
+	cfgs := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
+	for _, name := range sortedKeys(cfg.MCPServers) {
+		cfgs = append(cfgs, toMCPServerConfig(name, cfg.MCPServers[name]))
+	}
+	if mcpConfig != "" {
+		raw := strings.TrimSpace(mcpConfig)
+		var data []byte
+		if strings.HasPrefix(raw, "{") {
+			data = []byte(raw)
+		} else if b, err := os.ReadFile(raw); err == nil {
+			data = b
+		}
+		if len(data) > 0 {
+			var doc struct {
+				MCPServers map[string]*config.MCPServerConfig `json:"mcpServers"`
+			}
+			if json.Unmarshal(data, &doc) == nil && len(doc.MCPServers) > 0 {
+				for _, name := range sortedKeys(doc.MCPServers) {
+					cfgs = append(cfgs, toMCPServerConfig(name, doc.MCPServers[name]))
+				}
+			}
+		}
+	}
+	if len(cfgs) == 0 {
+		return nil
+	}
+	client := mcp.NewClient()
+	client.ConnectAll(ctx, cfgs, 0)
+	for _, t := range client.Tools() {
+		mt := t
+		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(_ *tools.Context, args map[string]any) tools.Result {
+			cctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+			defer cancel()
+			out, err := client.CallTool(cctx, mt.Name, args)
+			if err != nil {
+				return tools.Result{IsErr: true, Output: err.Error()}
+			}
+			return tools.Result{Output: out}
+		})
+	}
+	return client
+}
+
+func startLSPServers(ctx context.Context, root string, cfg *config.Config) *lsp.Manager {
+	if len(cfg.LSP) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.LSP))
+	for k := range cfg.LSP {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var cfgs []lsp.ServerConfig
+	for _, name := range names {
+		m := cfg.LSP[name]
+		cmdStr, _ := m["command"].(string)
+		if cmdStr == "" {
+			continue
+		}
+		var args []string
+		if rawArgs, ok := m["args"].([]any); ok {
+			for _, a := range rawArgs {
+				if s, ok := a.(string); ok {
+					args = append(args, s)
+				}
+			}
+		}
+		cfgs = append(cfgs, lsp.ServerConfig{Name: name, Command: cmdStr, Args: args})
+	}
+	if len(cfgs) == 0 {
+		return nil
+	}
+	mgr := lsp.NewManager(root)
+	mgr.StartAll(ctx, cfgs)
+	return mgr
+}
+
+func lspDiagnosticsFn(mgr *lsp.Manager) func(string) (string, error) {
+	if mgr == nil {
+		return nil
+	}
+	return func(path string) (string, error) {
+		return mgr.GetDiagnostics(path), nil
+	}
+}
+
+func lspOnWriteFn(mgr *lsp.Manager) func(string) {
+	if mgr == nil {
+		return nil
+	}
+	return func(path string) {
+		uri := lsp.PathToURI(path)
+		if b, err := os.ReadFile(path); err == nil {
+			mgr.DidOpenAll(uri, "", string(b))
+			mgr.DidChangeAll(uri, string(b))
+			mgr.DidSaveAll(uri)
+		}
+	}
+}
+
+func makeTaskFn(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error)) func(string, string, string) (string, error) {
+	fn := makeTaskFnWithParent(root, primaryModel, st, bus, perm, registry, resolver)
+	return func(description, prompt, agentName string) (string, error) {
+		return fn("", "", description, prompt, agentName)
+	}
+}
+
+func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error)) func(string, string, string, string, string) (string, error) {
+	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+		def, ok := subagents.Get(paths.GlobalConfigDir(), filepath.Join(root, ".affer", "agents"), agentName)
+		if !ok {
+			b := subagents.Builtin()
+			def = &b
+		}
+		model := def.Model
+		if model == "" {
+			model = primaryModel
+		}
+		child := agent.New(agent.Options{
+			Model:               model,
+			System:              def.System,
+			HarnessLoader:       func() *harness.Spec { return harness.LoadForProject(root) },
+			ProjectDir:          root,
+			Store:               st,
+			Bus:                 bus,
+			Perm:                perm,
+			Registry:            registry,
+			ResolveProvider:     resolver,
+			MaxRounds:           def.MaxRounds,
+			IsSubagent:          true,
+			SessionAllowedTools: def.Tools,
+		})
+		sessID := newSessionID()
+		now := time.Now().UnixMilli()
+		rootSessionID := sessID
+		depth := 0
+		if parentSessionID != "" {
+			rootSessionID = parentSessionID
+			depth = 1
+			if parent, perr := st.GetSession(parentSessionID); perr == nil {
+				if parent.SessionID != "" {
+					rootSessionID = parent.SessionID
+				}
+				depth = parent.AgentDepth + 1
+			}
+		}
+		if _, err := st.CreateSession(&schema.Session{
+			ID:              sessID,
+			ParentID:        parentSessionID,
+			ParentSessionID: rootSessionID,
+			SessionID:       rootSessionID,
+			Title:           description,
+			ProjectDir:      root,
+			Model:           model,
+			Source:          "subagent",
+			Originator:      "affer-cli",
+			HistoryMode:     "paginated",
+			AgentRole:       agentName,
+			AgentNickname:   description,
+			AgentDepth:      depth,
+			HarnessVersion:  harness.LoadForProject(root).Version,
+			TimeCreated:     now,
+			TimeUpdated:     now,
+			RecencyAt:       now,
+		}); err != nil {
+			return "", err
+		}
+		if parentSessionID != "" {
+			_ = st.UpsertSpawnEdge(&schema.SpawnEdge{
+				ParentSessionID: parentSessionID,
+				ParentTurnID:    parentTurnID,
+				ChildSessionID:  sessID,
+				AgentRole:       agentName,
+				AgentNickname:   description,
+				Depth:           depth,
+				Status:          "running",
+				CreatedAt:       now,
+			})
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		ch, err := child.RunSession(ctx, sessID, prompt, nil)
+		if err != nil {
+			if parentSessionID != "" {
+				_ = st.UpsertSpawnEdge(&schema.SpawnEdge{
+					ParentSessionID: parentSessionID,
+					ParentTurnID:    parentTurnID,
+					ChildSessionID:  sessID,
+					AgentRole:       agentName,
+					AgentNickname:   description,
+					Depth:           depth,
+					Status:          "failed",
+				})
+			}
+			return "", err
+		}
+		var text strings.Builder
+		for ev := range ch {
+			if ev.Type == "text_delta" {
+				text.WriteString(ev.Text)
+			}
+		}
+		if parentSessionID != "" {
+			_ = st.UpsertSpawnEdge(&schema.SpawnEdge{
+				ParentSessionID: parentSessionID,
+				ParentTurnID:    parentTurnID,
+				ChildSessionID:  sessID,
+				AgentRole:       agentName,
+				AgentNickname:   description,
+				Depth:           depth,
+				Status:          "completed",
+			})
+		}
+		return text.String(), nil
+	}
+}
+
+// newSessionID mints a time-ordered UUIDv7 session id.
 func newSessionID() string {
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	return fmt.Sprintf("sess_%x", b)
+	return store.NewUUIDv7()
 }
 
 // latestSessionID returns the most recent session for the project.

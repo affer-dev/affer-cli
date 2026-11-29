@@ -24,10 +24,9 @@ func newGeminiProvider(cfg ProviderConfig) *geminiProvider {
 
 // Chat streams one gemini :streamGenerateContent completion.
 func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	p.model = req.Model
-	p.price = p.cfg.Models[req.Model]
+	price := p.cfg.Models[req.Model]
 
-	maxTok, errEv := p.precheck(req)
+	maxTok, errEv := p.precheck(req, price)
 	ch := make(chan schema.AiEvent, maxStreamEventSize)
 	if errEv != nil {
 		ch <- *errEv
@@ -48,7 +47,7 @@ func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 				return
 			}
 			endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/models/" + req.Model + ":streamGenerateContent?alt=sse"
-			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body)
+			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body, req.OnRetry)
 			if err != nil {
 				emitError(ctx, ch, 0, "ai: gemini: "+err.Error())
 				return
@@ -59,12 +58,15 @@ func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 				// Retry ONCE without thinkingConfig when the error blames thinking.
 				if useThinking && strings.Contains(strings.ToLower(text), "thinking") {
 					useThinking = false
+					adapt--
 					continue
 				}
 				if adapt < maxOverflowAdapt && isOverflowBody(text) {
 					reported, _ := parseOverflowTokens(text)
-					max = p.adaptMaxTokens(max, reported)
-					continue
+					if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
+						max = nextMax
+						continue
+					}
 				}
 				emitError(ctx, ch, resp.StatusCode, "ai: gemini: "+resp.Status+": "+strings.TrimSpace(text))
 				return
@@ -75,9 +77,11 @@ func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 				emitError(ctx, ch, resp.StatusCode, "ai: gemini: "+resp.Status+": "+strings.TrimSpace(text))
 				return
 			}
-			p.stream(ctx, resp.Body, ch)
+			p.stream(ctx, resp.Body, price, req.OnStatus, ch)
+			resp.Body.Close()
 			return
 		}
+		emitError(ctx, ch, http.StatusBadRequest, "ai: gemini: context overflow retries exhausted")
 	}()
 	return ch, nil
 }
@@ -93,25 +97,22 @@ func (p *geminiProvider) headers() map[string]string {
 	return h
 }
 
-func (p *geminiProvider) stream(ctx context.Context, body io.Reader, ch chan schema.AiEvent) {
+func (p *geminiProvider) stream(ctx context.Context, body io.ReadCloser, price schema.ModelPrice, onStatus func(string), ch chan schema.AiEvent) {
 	var stop schema.StopReason
 	stopSet := false
 	usage := schema.Usage{}
+	aborted := false
 
-	sr := newSSEReader(body)
-	for {
-		payload, err := sr.Next()
-		if err != nil {
-			if err != io.EOF {
-				emitError(ctx, ch, 0, "ai: gemini: stream read: "+err.Error())
-				return
-			}
-			break
-		}
-		if strings.TrimSpace(payload) == "" {
-			continue
-		}
+	err := readSSEStream(ctx, body, onStatus, func(payload string) bool {
 		var ev struct {
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+				Status  string `json:"status"`
+			} `json:"error"`
+			PromptFeedback *struct {
+				BlockReason string `json:"blockReason"`
+			} `json:"promptFeedback"`
 			Candidates []struct {
 				Content struct {
 					Parts []map[string]any `json:"parts"`
@@ -126,16 +127,38 @@ func (p *geminiProvider) stream(ctx context.Context, body io.Reader, ch chan sch
 			} `json:"usageMetadata"`
 		}
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			continue
+			return true
+		}
+		if ev.Error != nil && (ev.Error.Message != "" || ev.Error.Code != 0) {
+			status := ev.Error.Code
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			msg := ev.Error.Message
+			if msg == "" {
+				msg = ev.Error.Status
+			}
+			emitError(ctx, ch, status, "ai: gemini: "+msg)
+			aborted = true
+			return false
+		}
+		if ev.PromptFeedback != nil && ev.PromptFeedback.BlockReason != "" && len(ev.Candidates) == 0 {
+			emitError(ctx, ch, http.StatusBadRequest, "ai: gemini: prompt blocked: "+ev.PromptFeedback.BlockReason)
+			aborted = true
+			return false
 		}
 		if ev.UsageMetadata != nil {
 			u := ev.UsageMetadata
-			usage.Input = u.PromptTokenCount
+			in := u.PromptTokenCount - u.CachedContentTokenCount
+			if in < 0 {
+				in = 0
+			}
+			usage.Input = in
 			usage.CacheRead = u.CachedContentTokenCount
 			if u.CandidatesTokenCount > 0 || u.ThoughtsTokenCount > 0 {
 				usage.Output = u.CandidatesTokenCount + u.ThoughtsTokenCount
 			}
-			usage.Cost = usage.ComputeCost(p.price)
+			usage.Cost = usage.ComputeCost(price)
 			sendEvent(ctx, ch, schema.AiEvent{Type: "usage", Usage: &usage})
 		}
 		for _, c := range ev.Candidates {
@@ -189,6 +212,14 @@ func (p *geminiProvider) stream(ctx context.Context, body io.Reader, ch chan sch
 				sendEvent(ctx, ch, dEv)
 			}
 		}
+		return true
+	})
+	if err != nil {
+		emitError(ctx, ch, 0, "ai: gemini: "+err.Error())
+		return
+	}
+	if aborted {
+		return
 	}
 	if !stopSet {
 		emitEnd(ctx, ch, schema.StopTruncated)
@@ -247,6 +278,15 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 	}
 	body["generationConfig"] = gc
 
+	callNames := make(map[string]string)
+	for _, m := range msgs {
+		for _, part := range m.Parts {
+			if part.Type == schema.PartToolCall && part.CallID != "" && part.Tool != "" {
+				callNames[part.CallID] = part.Tool
+			}
+		}
+	}
+
 	var contents []map[string]any
 	for _, m := range msgs {
 		role := "user"
@@ -286,9 +326,13 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 				}
 				parts = append(parts, pm)
 			case schema.PartToolResult:
+				toolName := part.Tool
+				if toolName == "" {
+					toolName = callNames[part.CallID]
+				}
 				parts = append(parts, map[string]any{
 					"functionResponse": map[string]any{
-						"name": part.Tool,
+						"name": toolName,
 						"response": map[string]any{
 							"result": capReplay(part.Output),
 						},

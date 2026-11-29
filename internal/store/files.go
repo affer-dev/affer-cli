@@ -10,9 +10,9 @@ import (
 
 // SnapshotInsert stores a file snapshot row.
 func (s *Store) SnapshotInsert(snap *schema.Snapshot) error {
-	_, err := s.db.Exec(`INSERT INTO files(id, session_id, path, content, version, time_created)
-		VALUES(?,?,?,?,?,?)`,
-		snap.ID, snap.SessionID, snap.Path, snap.Content, snap.Version, snap.TimeCreated)
+	_, err := s.db.Exec(`INSERT INTO files(id, session_id, message_id, path, content, version, time_created)
+		VALUES(?,?,?,?,?,?,?)`,
+		snap.ID, snap.SessionID, nullString(snap.MessageID), snap.Path, snap.Content, snap.Version, snap.TimeCreated)
 	if err != nil {
 		return fmt.Errorf("store: insert snapshot: %w", err)
 	}
@@ -22,7 +22,7 @@ func (s *Store) SnapshotInsert(snap *schema.Snapshot) error {
 // SnapshotsForSession returns all snapshots for a session and path,
 // ordered chronologically (rowid).
 func (s *Store) SnapshotsForSession(sessionID, path string) ([]schema.Snapshot, error) {
-	rows, err := s.db.Query(`SELECT id, session_id, path, content, version, time_created
+	rows, err := s.db.Query(`SELECT id, session_id, message_id, path, content, version, time_created
 		FROM files WHERE session_id = ? AND path = ? ORDER BY rowid`, sessionID, path)
 	if err != nil {
 		return nil, err
@@ -50,7 +50,7 @@ func (s *Store) AllSessionPaths(sessionID string) ([]string, error) {
 
 // SnapshotGet returns one snapshot by ID.
 func (s *Store) SnapshotGet(id string) (*schema.Snapshot, error) {
-	row := s.db.QueryRow(`SELECT id, session_id, path, content, version, time_created
+	row := s.db.QueryRow(`SELECT id, session_id, message_id, path, content, version, time_created
 		FROM files WHERE id = ?`, id)
 	snap, err := scanSnapshot(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -65,7 +65,7 @@ func (s *Store) SnapshotGet(id string) (*schema.Snapshot, error) {
 // AllSessionSnapshots returns every snapshot of a session ordered
 // chronologically.
 func (s *Store) AllSessionSnapshots(sessionID string) ([]schema.Snapshot, error) {
-	rows, err := s.db.Query(`SELECT id, session_id, path, content, version, time_created
+	rows, err := s.db.Query(`SELECT id, session_id, message_id, path, content, version, time_created
 		FROM files WHERE session_id = ? ORDER BY rowid`, sessionID)
 	if err != nil {
 		return nil, err
@@ -75,10 +75,12 @@ func (s *Store) AllSessionSnapshots(sessionID string) ([]schema.Snapshot, error)
 
 func scanSnapshot(row interface{ Scan(...any) error }) (*schema.Snapshot, error) {
 	var sn schema.Snapshot
-	err := row.Scan(&sn.ID, &sn.SessionID, &sn.Path, &sn.Content, &sn.Version, &sn.TimeCreated)
+	var msgID sql.NullString
+	err := row.Scan(&sn.ID, &sn.SessionID, &msgID, &sn.Path, &sn.Content, &sn.Version, &sn.TimeCreated)
 	if err != nil {
 		return nil, err
 	}
+	sn.MessageID = msgID.String
 	return &sn, nil
 }
 

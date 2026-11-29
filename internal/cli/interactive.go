@@ -3,21 +3,54 @@ package cli
 import (
 	"fmt"
 	"os"
+	"strings"
 
+	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/tui"
 )
 
 // cmdTUI implements the bare `affer tui` command; it wires the loaded
 // config into internal/tui.RunInteractive.
 func (c *CLI) cmdTUI(args []string) int {
+	var sessionID string
+	var continueLast, ephemeral bool
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--ephemeral":
+			ephemeral = true
+		case a == "--continue" || a == "-c" || a == "--last":
+			continueLast = true
+		case a == "--session" || a == "-s" || a == "--resume":
+			if i+1 >= len(args) {
+				fmt.Fprintf(c.err(), "affer tui: %s requires a value\n", a)
+				return ExitUsage
+			}
+			i++
+			sessionID = args[i]
+		default:
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				fmt.Fprintf(c.err(), "affer tui: unknown flag %q\n", a)
+				return ExitUsage
+			}
+		}
+	}
 	cfg, err := c.loadConfig()
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
 	}
+	if continueLast && sessionID == "" {
+		if st, serr := store.Open(dbPath(cfg)); serr == nil {
+			sessionID = latestSessionID(st, projectDir())
+			st.Close()
+		}
+	}
 	opts := tui.Options{
-		Config:  cfg,
-		DataDir: c.DataDir,
+		Config:    cfg,
+		DataDir:   c.DataDir,
+		SessionID: sessionID,
+		Ephemeral: ephemeral,
 	}
 	if err := tui.RunInteractive(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "affer: %v\n", err)

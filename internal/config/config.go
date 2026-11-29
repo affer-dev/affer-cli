@@ -2,9 +2,14 @@
 // configuration with layered precedence and JSONC support.
 package config
 
-// Default model identifiers baked into the binary.
+import (
+	"encoding/json"
+	"os"
+)
+
+// Default identifiers baked into the binary.
 const (
-	DefaultModel      = "anthropic/claude-sonnet-5-5"
+	DefaultModel      = ""
 	DefaultSmallModel = "groq/openai/gpt-oss-20b"
 	DefaultTheme      = "affer"
 )
@@ -60,7 +65,7 @@ func ParseModelRef(s string) ModelRef {
 
 // AgentConfig is one agent slot tuning.
 type AgentConfig struct {
-	Model           ModelRef `json:"model,omitempty"`
+	Model           ModelRef `json:"model,omitzero"`
 	MaxTokens       int      `json:"maxTokens,omitempty"`
 	ReasoningEffort string   `json:"reasoningEffort,omitempty"`
 }
@@ -83,7 +88,7 @@ func (p *ProviderConfig) ResolveHeaders(environ func(string) string) map[string]
 	}
 	get := environ
 	if get == nil {
-		get = getenv
+		get = os.Getenv
 	}
 	out := make(map[string]string, len(p.Headers))
 	for k, v := range p.Headers {
@@ -103,7 +108,7 @@ type PermissionsRules struct {
 type PermissionsConfig struct {
 	Modes                 map[string]string `json:"modes,omitempty"`
 	BashAllow             []string          `json:"bashAllow,omitempty"`
-	Rules                 PermissionsRules  `json:"rules,omitempty"`
+	Rules                 PermissionsRules  `json:"rules,omitzero"`
 	AdditionalDirectories []string          `json:"additionalDirectories,omitempty"`
 	DefaultMode           string            `json:"defaultMode,omitempty"`
 }
@@ -137,6 +142,59 @@ type MCPServerConfig struct {
 	Extra   map[string]any    `json:"-"`
 }
 
+// MarshalJSON encodes typed fields alongside any extra properties.
+func (m MCPServerConfig) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(m.Extra)+4)
+	for k, v := range m.Extra {
+		out[k] = v
+	}
+	if m.Command != "" {
+		out["command"] = m.Command
+	}
+	if len(m.Args) > 0 {
+		out["args"] = m.Args
+	}
+	if m.URL != "" {
+		out["url"] = m.URL
+	}
+	if len(m.Env) > 0 {
+		out["env"] = m.Env
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON decodes recognized fields and preserves remaining keys in Extra.
+func (m *MCPServerConfig) UnmarshalJSON(data []byte) error {
+	type alias struct {
+		Command string            `json:"command,omitempty"`
+		Args    []string          `json:"args,omitempty"`
+		URL     string            `json:"url,omitempty"`
+		Env     map[string]string `json:"env,omitempty"`
+	}
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Command = a.Command
+	m.Args = a.Args
+	m.URL = a.URL
+	m.Env = a.Env
+	delete(raw, "command")
+	delete(raw, "args")
+	delete(raw, "url")
+	delete(raw, "env")
+	if len(raw) > 0 {
+		m.Extra = raw
+	} else {
+		m.Extra = nil
+	}
+	return nil
+}
+
 // DataConfig is the data directory override.
 type DataConfig struct {
 	Directory string `json:"directory,omitempty"`
@@ -145,20 +203,20 @@ type DataConfig struct {
 // Config is the fully resolved affer configuration.
 type Config struct {
 	Schema       string                      `json:"$schema,omitempty"`
-	Model        ModelRef                    `json:"model"`
-	SmallModel   ModelRef                    `json:"smallModel"`
+	Model        ModelRef                    `json:"model,omitzero"`
+	SmallModel   ModelRef                    `json:"smallModel,omitzero"`
 	Agents       map[string]AgentConfig      `json:"agents,omitempty"`
 	Providers    map[string]*ProviderConfig  `json:"providers,omitempty"`
-	Permissions  PermissionsConfig           `json:"permissions,omitempty"`
+	Permissions  PermissionsConfig           `json:"permissions,omitzero"`
 	ContextPaths []string                    `json:"contextPaths,omitempty"`
 	AutoCompact  bool                        `json:"autoCompact"`
-	TUI          TUIConfig                   `json:"tui,omitempty"`
-	Shell        ShellConfig                 `json:"shell,omitempty"`
-	Bash         BashConfig                  `json:"bash,omitempty"`
+	TUI          TUIConfig                   `json:"tui,omitzero"`
+	Shell        ShellConfig                 `json:"shell,omitzero"`
+	Bash         BashConfig                  `json:"bash,omitzero"`
 	MCPServers   map[string]*MCPServerConfig `json:"mcpServers,omitempty"`
 	LSP          map[string]map[string]any   `json:"lsp,omitempty"`
 	Hooks        map[string]any              `json:"hooks,omitempty"`
-	Data         DataConfig                  `json:"data,omitempty"`
+	Data         DataConfig                  `json:"data,omitzero"`
 }
 
 // TopLevelKeys is the closed set of accepted affer.json top-level keys.
@@ -180,10 +238,9 @@ const (
 // NewDefault returns the builtin default configuration.
 func NewDefault() *Config {
 	return &Config{
-		Model:      ParseModelRef(DefaultModel),
-		SmallModel: ParseModelRef(DefaultSmallModel),
+		SmallModel:  ParseModelRef(DefaultSmallModel),
 		AutoCompact: true,
-		TUI:        TUIConfig{Theme: DefaultTheme},
+		TUI:         TUIConfig{Theme: DefaultTheme},
 		Bash: BashConfig{
 			Banned:           append([]string(nil), DefaultBannedCommands...),
 			DefaultTimeoutMs: DefaultBashTimeoutMs,
@@ -191,5 +248,3 @@ func NewDefault() *Config {
 		},
 	}
 }
-
-func getenv(k string) string { return "" }

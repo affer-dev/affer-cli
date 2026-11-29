@@ -22,8 +22,6 @@ func unmarshalPart(id, data string) (schema.Part, error) {
 	if err := json.Unmarshal([]byte(data), &p); err != nil {
 		return p, fmt.Errorf("store: unmarshal part %s: %w", id, err)
 	}
-	if p.ID == "" {
-		p.ID = id
-	}
+	p.ID = id
 	return p, nil
 }

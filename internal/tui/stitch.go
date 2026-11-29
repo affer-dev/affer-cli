@@ -22,13 +22,14 @@ const (
 // ToolRow is the view-model for one tool call: icon + name + short arg
 // summary, plus the collapsed result preview.
 type ToolRow struct {
-	CallID   string
-	Tool     string
-	Args     string
-	State    ToolRowState
-	Result   string
-	IsError  bool
-	Expanded bool // TODO: toggleable later
+	CallID     string
+	Tool       string
+	Args       string
+	State      ToolRowState
+	Result     string
+	FullResult string
+	IsError    bool
+	Expanded   bool
 }
 
 // ThinkingBlock is a collapsible reasoning block.
@@ -39,7 +40,8 @@ type ThinkingBlock struct {
 
 // MessageView is a rendered conversation entry.
 type MessageView struct {
-	Role      schema.Role // "user", "assistant" or "" for status rows
+	ID        string
+	Role      schema.Role // "user", "assistant" or "" for status/notice rows
 	Text      string      // final/stitched text (assistant accumulates deltas)
 	Usage     *schema.Usage
 	ToolRows  []*ToolRow
@@ -49,24 +51,40 @@ type MessageView struct {
 
 // ViewModel is the pure stitched state of the conversation.
 type ViewModel struct {
-	Messages []*MessageView // ordered
-	Status   schema.AgentPhase
-	Done     bool
-	Error    string
-	Notice   string
+	Messages     []*MessageView // ordered chronologically
+	Status       schema.AgentPhase
+	StatusDetail string
+	Done         bool
+	Error        string
+	Notice       string
 
 	// Cost/tokens accumulated across rounds (for /cost, /tokens).
 	InputTokens, OutputTokens, CacheTokens int64
+	turnOutputTokens                       int64
 	CompleteReason                         schema.CompletionReason
 
 	// openAssistant indexes the in-flight assistant message, -1 if none.
-	openAssistant int
-	rows          map[string]*ToolRow
+	openAssistant  int
+	noticeEmbedded bool
+	rows           map[string]*ToolRow
 }
 
 // NewViewModel returns an empty view model.
 func NewViewModel() *ViewModel {
 	return &ViewModel{openAssistant: -1, rows: map[string]*ToolRow{}}
+}
+
+// AddNotice records a notice chronologically in Messages so subsequent
+// assistant responses always appear below it at the bottom of the chat.
+func (vm *ViewModel) AddNotice(msg string) {
+	vm.Notice = msg
+	if strings.TrimSpace(msg) == "" {
+		vm.noticeEmbedded = false
+		return
+	}
+	vm.closeAssistant()
+	vm.Messages = append(vm.Messages, &MessageView{Role: "", Text: msg})
+	vm.noticeEmbedded = true
 }
 
 // Stitch converts a slice of agent events into a view model (pure).
@@ -83,8 +101,11 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 	switch ev.Type {
 	case "user_message":
 		vm.closeAssistant()
-		vm.Error = ""   // a new turn clears the previous error banner
+		vm.Error = "" // a new turn clears the previous error banner
 		vm.Notice = ""
+		vm.StatusDetail = ""
+		vm.turnOutputTokens = 0
+		vm.noticeEmbedded = false
 		vm.Done = false
 		// The UI applies its own user_message on submit; skip the
 		// agent's duplicate echo of the same text.
@@ -93,19 +114,38 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		}
 		vm.Messages = append(vm.Messages, &MessageView{Role: schema.RoleUser, Text: ev.Text})
 	case "text_delta":
+		vm.StatusDetail = ""
 		m := vm.openOrNewAssistant()
+		if ev.MessageID != "" && m.ID == "" {
+			m.ID = ev.MessageID
+		}
 		m.Text += ev.Text
 	case "reasoning_delta":
+		vm.StatusDetail = ""
 		m := vm.openOrNewAssistant()
+		if ev.MessageID != "" && m.ID == "" {
+			m.ID = ev.MessageID
+		}
 		if m.Thinking == nil {
 			m.Thinking = &ThinkingBlock{}
 		}
 		m.Thinking.Text += ev.Text
 	case "tool_start":
-		vm.closeAssistant()
+		vm.StatusDetail = ""
+		// Keep consecutive parallel tool calls grouped in one message; only
+		// start a new assistant block if the open one already holds text/thinking.
+		if vm.openAssistant >= 0 && vm.openAssistant < len(vm.Messages) {
+			cur := vm.Messages[vm.openAssistant]
+			if cur.Text != "" || (cur.Thinking != nil && cur.Thinking.Text != "") {
+				vm.closeAssistant()
+			}
+		}
 		row := &ToolRow{CallID: ev.CallID, Tool: ev.Tool, Args: shortArgs(ev.Args), State: ToolRunning}
 		vm.rows[ev.CallID] = row
 		m := vm.openOrNewAssistant()
+		if ev.MessageID != "" && m.ID == "" {
+			m.ID = ev.MessageID
+		}
 		m.ToolRows = append(m.ToolRows, row)
 	case "tool_result":
 		row, ok := vm.rows[ev.CallID]
@@ -117,6 +157,7 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 			m.ToolRows = append(m.ToolRows, row)
 		}
 		row.Result = previewLine(ev.Output, 120)
+		row.FullResult = ev.Output
 		row.IsError = ev.IsError
 		if ev.IsError {
 			row.State = ToolFailed
@@ -131,23 +172,28 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 			}
 			vm.InputTokens += int64(ev.Usage.Input)
 			vm.OutputTokens += int64(ev.Usage.Output)
+			vm.turnOutputTokens += int64(ev.Usage.Output)
 			vm.CacheTokens += int64(ev.Usage.CacheRead)
 		}
 		vm.closeAssistant()
 	case "status":
 		vm.Status = ev.Status
+		vm.StatusDetail = ev.Message
 		if ev.Status == schema.PhaseDone {
 			vm.Done = true
+			vm.StatusDetail = ""
 		}
 	case "notice":
-		vm.Notice = ev.Message
+		vm.AddNotice(ev.Message)
 	case "error":
+		vm.StatusDetail = ""
 		vm.Error = ev.Message
 	case "compact":
-		vm.Notice = ev.Message
+		vm.AddNotice(ev.Message)
 	case "complete":
 		vm.Done = true
 		vm.Status = schema.PhaseDone // clear the stale running/thinking status
+		vm.StatusDetail = ""
 		vm.CompleteReason = ev.Reason
 		if ev.Reason == schema.CompleteAborted {
 			if m := vm.openOrNewAssistant(); m != nil {
@@ -162,8 +208,17 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 }
 
 func (vm *ViewModel) assistantByID(id string) *MessageView {
-	if id == "" {
-		return nil
+	if id != "" {
+		for i := len(vm.Messages) - 1; i >= 0; i-- {
+			if vm.Messages[i].Role == schema.RoleAssistant && vm.Messages[i].ID == id {
+				return vm.Messages[i]
+			}
+		}
+	}
+	if vm.openAssistant >= 0 && vm.openAssistant < len(vm.Messages) {
+		if m := vm.Messages[vm.openAssistant]; m.Role == schema.RoleAssistant {
+			return m
+		}
 	}
 	for i := len(vm.Messages) - 1; i >= 0; i-- {
 		if vm.Messages[i].Role == schema.RoleAssistant {
@@ -174,7 +229,10 @@ func (vm *ViewModel) assistantByID(id string) *MessageView {
 }
 
 func (vm *ViewModel) openOrNewAssistant() *MessageView {
-	if vm.openAssistant >= 0 && vm.openAssistant < len(vm.Messages) {
+	// Only reuse the open assistant message if it is still the latest entry
+	// in Messages; if a notice or other entry was appended after it, start a
+	// fresh assistant entry at the bottom of the chat.
+	if vm.openAssistant >= 0 && vm.openAssistant == len(vm.Messages)-1 {
 		return vm.Messages[vm.openAssistant]
 	}
 	m := &MessageView{Role: schema.RoleAssistant}

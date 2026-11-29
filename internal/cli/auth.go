@@ -125,8 +125,16 @@ func (c *CLI) authStatus(args []string) int {
 	}
 	status := 0
 	for _, name := range providers {
-		if cfg != nil && cfg.Providers[name] != nil && cfg.Providers[name].Disabled {
+		var provCfg *config.ProviderConfig
+		if cfg != nil {
+			provCfg = cfg.Providers[name]
+		}
+		if provCfg != nil && provCfg.Disabled {
 			fmt.Fprintf(c.out(), "%-12s disabled\n", name)
+			continue
+		}
+		if aiProviderConfig(name, provCfg).NoAuth {
+			fmt.Fprintf(c.out(), "%-12s no-auth (local)\n", name)
 			continue
 		}
 		rr := config.ResolveKey(name, cfg, auth, paths.AuthPath())

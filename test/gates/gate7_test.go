@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,31 @@ import (
 	"github.com/affer-dev/affer/internal/lsp"
 	"github.com/affer-dev/affer/internal/mcp"
 )
+
+func findGatePython(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"python3", "python"} {
+		if p, err := exec.LookPath(name); err == nil {
+			if runtime.GOOS == "windows" && strings.Contains(strings.ToLower(p), "windowsapps") {
+				continue
+			}
+			return p
+		}
+	}
+	if runtime.GOOS == "windows" {
+		for _, cand := range []string{
+			`C:\Program Files\Python311\python.exe`,
+			`C:\Program Files\Python312\python.exe`,
+			`C:\Program Files\Python313\python.exe`,
+		} {
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
+		}
+	}
+	t.Skip("real python interpreter not available")
+	return ""
+}
 
 var (
 	mcpOnce sync.Once
@@ -33,7 +59,11 @@ func buildMockMCP(t *testing.T) string {
 			mcpErr = err
 			return
 		}
-		mcpBin = filepath.Join(dir, "mockmcp")
+		name := "mockmcp"
+		if runtime.GOOS == "windows" {
+			name += ".exe"
+		}
+		mcpBin = filepath.Join(dir, name)
 		cmd := exec.Command(goTool(), "build", "-o", mcpBin, "./test/gates/mockmcpsrv")
 		cmd.Dir = repoRoot(t)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -97,10 +127,7 @@ func TestGate7MCPStdioRoundTrip(t *testing.T) {
 // TestGate7LSPDiagnostics drives the fake LSP server: didOpen a trigger
 // file, merge both diagnostics and check the summary line.
 func TestGate7LSPDiagnostics(t *testing.T) {
-	py, err := exec.LookPath("python3")
-	if err != nil {
-		t.Fatalf("python3 required for the LSP fixture: %v", err)
-	}
+	py := findGatePython(t)
 	script, err := filepath.Abs(filepath.Join("..", "..", "internal", "lsp", "testdata", "fake_lsp.py"))
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +151,7 @@ func TestGate7LSPDiagnostics(t *testing.T) {
 	defer m.Close()
 
 	target := filepath.Join(root, "trigger.go")
-	uri := "file://" + target
+	uri := lsp.PathToURI(target)
 	m.DidOpenAll(uri, "go", "package main\n")
 
 	deadline := time.Now().Add(10 * time.Second)

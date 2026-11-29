@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
 )
@@ -144,5 +145,92 @@ func TestRenderThinkingCollapsed(t *testing.T) {
 	out = renderThinking(tb, theme)
 	if !strings.Contains(out, "line2") {
 		t.Errorf("expanded thinking missing body: %q", out)
+	}
+}
+
+func TestStitchParallelToolGroupingAndMessageID(t *testing.T) {
+	vm := Stitch([]schema.AgentEvent{
+		{Type: "user_message", Text: "go"},
+		{Type: "tool_start", MessageID: "msg_a", CallID: "c1", Tool: "read", Args: map[string]any{"path": "a.go"}},
+		{Type: "tool_start", MessageID: "msg_a", CallID: "c2", Tool: "glob", Args: map[string]any{"pattern": "*.go"}},
+		{Type: "tool_result", CallID: "c1", Tool: "read", Output: "ok1"},
+		{Type: "tool_result", CallID: "c2", Tool: "glob", Output: "ok2"},
+		{Type: "round_end", MessageID: "msg_a", Usage: &schema.Usage{Input: 50, Output: 10}},
+	})
+	if len(vm.Messages) != 2 {
+		t.Fatalf("parallel tool calls split across messages: got %d messages", len(vm.Messages))
+	}
+	if len(vm.Messages[1].ToolRows) != 2 {
+		t.Fatalf("want 2 grouped tool rows, got %d", len(vm.Messages[1].ToolRows))
+	}
+	if vm.Messages[1].Usage == nil || vm.Messages[1].Usage.Input != 50 {
+		t.Fatalf("usage not attributed by MessageID: %+v", vm.Messages[1].Usage)
+	}
+}
+
+func TestBannerBorderAlignment(t *testing.T) {
+	th := NewTheme(builtinPalettes["affer"], true)
+	out := RenderBanner(BannerInfo{
+		AppName: "affer",
+		Version: "0.2.0",
+		User:    "dev",
+		Model:   "anthropic/claude",
+		Cwd:     "/repo",
+	}, th, 80)
+	lines := strings.Split(out, "\n")
+	if len(lines) < 5 {
+		t.Fatalf("banner too short: %q", out)
+	}
+	wantW := len([]rune(lines[0]))
+	for i, l := range lines {
+		if w := len([]rune(l)); w != wantW {
+			t.Errorf("banner line %d rune width = %d, want %d: %q", i, w, wantW, l)
+		}
+	}
+}
+
+func TestAssistantResponseAppearsBelowPriorNotice(t *testing.T) {
+	th := NewTheme(builtinPalettes["affer"], true)
+	vm := NewViewModel()
+	vm.Apply(schema.AgentEvent{Type: "user_message", Text: "hey bro whats up"})
+	vm.AddNotice("permission mode: auto mode on")
+	vm.Apply(schema.AgentEvent{Type: "text_delta", Text: "Hey! Ready to help."})
+	vm.Apply(schema.AgentEvent{Type: "complete", Reason: schema.CompleteDone})
+
+	out := RenderConversation(vm, th, 80, "")
+	noticePos := strings.Index(out, "permission mode: auto mode on")
+	replyPos := strings.Index(out, "Hey! Ready to help.")
+	if noticePos < 0 || replyPos < 0 {
+		t.Fatalf("missing notice or reply in rendered conversation: %q", out)
+	}
+	if replyPos < noticePos {
+		t.Fatalf("expected assistant reply below prior notice, got:\n%s", out)
+	}
+}
+
+func TestStatusDetailAndAssistantLineWrap(t *testing.T) {
+	th := NewTheme(builtinPalettes["affer"], true)
+	vm := NewViewModel()
+	vm.Apply(schema.AgentEvent{
+		Type:    "status",
+		Status:  schema.PhaseGenerating,
+		Message: "retrying (HTTP 503 high demand) in 2s · attempt 1/5",
+	})
+	stLine := RenderStatus(vm, th, 3*time.Second)
+	if !strings.Contains(stLine, "retrying (HTTP 503 high demand)") {
+		t.Fatalf("status line missing retry detail: %q", stLine)
+	}
+
+	longText := "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi"
+	vm.Apply(schema.AgentEvent{Type: "text_delta", Text: longText})
+	if vm.StatusDetail != "" {
+		t.Fatalf("expected StatusDetail cleared once text_delta arrives, got %q", vm.StatusDetail)
+	}
+	rendered := RenderConversation(vm, th, 40, "")
+	if strings.Contains(rendered, "…") {
+		t.Fatalf("expected long assistant reply to wrap instead of clipping:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "omicron") || !strings.Contains(rendered, "pi") {
+		t.Fatalf("expected wrapped output to preserve trailing words:\n%s", rendered)
 	}
 }

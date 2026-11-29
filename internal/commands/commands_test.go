@@ -93,3 +93,44 @@ func TestLiteralReplacementNoRegexExpansion(t *testing.T) {
 		t.Errorf("literal replacement violated: %q", out)
 	}
 }
+
+func TestExpandPositionalBoundaryAndMetadata(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "deploy.md"), []byte(`---
+description: Deploy service
+argument-hint: "<env> <notes...>"
+agent: ops
+model: anthropic/claude-sonnet-4
+---
+Target: $1
+Notes: $2
+Keep: $PORTFOLIO value=$PORT`), 0o644)
+
+	cmds := Load("", dir)
+	if len(cmds) != 1 {
+		t.Fatalf("want 1 command, got %d", len(cmds))
+	}
+	c := cmds[0]
+	if c.ArgHint != "<env> <notes...>" || c.Agent != "ops" || c.Model != "anthropic/claude-sonnet-4" {
+		t.Fatalf("metadata not parsed cleanly: %+v", c)
+	}
+
+	out, err := Expand(c, ExpandOptions{Args: `prod "rollout fast" PORT=8080`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Target: prod\nNotes: rollout fast PORT=8080\nKeep: $PORTFOLIO value=8080"
+	if out != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", out, want)
+	}
+
+	// Templates without placeholders auto-append trailing args
+	plain := Command{Name: "plain", Body: "Analyze carefully."}
+	out2, err := Expand(plain, ExpandOptions{Args: "focus on auth"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2 != "Analyze carefully.\n\nfocus on auth" {
+		t.Fatalf("auto-append mismatch: %q", out2)
+	}
+}

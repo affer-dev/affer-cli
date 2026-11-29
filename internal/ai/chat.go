@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
@@ -23,27 +24,58 @@ import (
 const (
 	defaultMaxTokens   = 4096
 	minMaxTokens       = 1024
-	maxRetryAttempts   = 8
+	maxRetryAttempts   = 5
 	maxOverflowAdapt   = 3
 	costTailGuard      = 1000
 	replayCapChars     = 12000
 	replayHeadShare    = 0.65
 	retryCapDelay      = 60 * time.Second
+	maxTotalRetryWait  = 45 * time.Second
 	maxStreamEventSize = 64
 )
 
-// retryBaseDelay is the first backoff step (2000ms per spec). Tests lower it.
-var retryBaseDelay = 2000 * time.Millisecond
+// Tunable delays/timeouts; tests lower these for fast deterministic execution.
+var (
+	retryBaseDelay          = 2000 * time.Millisecond
+	streamFirstEventTimeout = 45 * time.Second
+	streamIdleTimeout       = 60 * time.Second
+	streamWaitNoticeAfter   = 4 * time.Second
+)
 
 var newHTTPClient = func() *http.Client {
-	return &http.Client{}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+	return &http.Client{Transport: tr}
+}
+
+func (b *baseProvider) hasAuthHeader() bool {
+	for k, v := range b.cfg.Headers {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		switch strings.ToLower(k) {
+		case "authorization", "x-api-key", "x-goog-api-key":
+			return true
+		}
+	}
+	return false
 }
 
 // precheck enforces fail-fast for missing API keys and clamps max_tokens to
 // the model context window. It returns the effective max_tokens or an error
 // event.
-func (b *baseProvider) precheck(req ChatRequest) (int, *schema.AiEvent) {
-	if !b.cfg.NoAuth && b.cfg.APIKey == "" {
+func (b *baseProvider) precheck(req ChatRequest, price schema.ModelPrice) (int, *schema.AiEvent) {
+	if !b.cfg.NoAuth && b.cfg.APIKey == "" && !b.hasAuthHeader() {
 		u, err := url.Parse(b.cfg.BaseURL)
 		host := ""
 		if err == nil {
@@ -62,23 +94,23 @@ func (b *baseProvider) precheck(req ChatRequest) (int, *schema.AiEvent) {
 
 	maxTok := req.MaxTokens
 	if maxTok <= 0 {
-		maxTok = b.price.DefaultMaxTokens
+		maxTok = price.DefaultMaxTokens
 	}
 	if maxTok <= 0 {
 		maxTok = defaultMaxTokens
 	}
 
-	if b.price.ContextWindow > 0 {
+	if price.ContextWindow > 0 {
 		est := estimateInputTokens(req)
-		if est+costTailGuard >= b.price.ContextWindow {
+		if est+costTailGuard >= price.ContextWindow {
 			ev := schema.AiEvent{
 				Type:    "error",
-				Message: fmt.Sprintf("ai: input of ~%d tokens exceeds model context window of %d", est, b.price.ContextWindow),
+				Message: fmt.Sprintf("ai: input of ~%d tokens exceeds model context window of %d", est, price.ContextWindow),
 				Status:  http.StatusRequestEntityTooLarge,
 			}
 			return 0, &ev
 		}
-		clamped := b.price.ContextWindow - est - costTailGuard
+		clamped := price.ContextWindow - est - costTailGuard
 		if clamped < minMaxTokens {
 			clamped = minMaxTokens
 		}
@@ -98,6 +130,11 @@ func estimateInputTokens(req ChatRequest) int {
 	for _, m := range req.Messages {
 		for _, p := range m.Parts {
 			n += len(p.Text) + len(p.Output) + len(p.InvalidArgs)
+			if p.Args != nil {
+				if b, err := json.Marshal(p.Args); err == nil {
+					n += len(b)
+				}
+			}
 			if p.Path != "" {
 				n += 512
 			}
@@ -113,39 +150,71 @@ func estimateInputTokens(req ChatRequest) int {
 }
 
 // capReplay bounds a tool_result output for wire replay only (head+tail with
-// an explicit omission marker). Stored messages are never modified.
+// an explicit omission marker) while preserving valid UTF-8 boundaries.
 func capReplay(s string) string {
 	if len(s) <= replayCapChars {
 		return s
 	}
-	head := int(float64(replayCapChars) * replayHeadShare)
-	omitted := len(s) - replayCapChars
+	headBudget := int(float64(replayCapChars) * replayHeadShare)
+	headStr := validUTF8Prefix(s, headBudget)
+	tailBudget := replayCapChars - len(headStr) - len("[... omitted 9999999 chars ...]")
+	if tailBudget < 0 {
+		tailBudget = 0
+	}
+	tailStr := validUTF8Suffix(s[len(headStr):], tailBudget)
+	omitted := len(s) - len(headStr) - len(tailStr)
 	marker := fmt.Sprintf("[... omitted %d chars ...]", omitted)
-	tail := replayCapChars - head - len(marker)
-	if tail < 0 {
-		tail = 0
+	if len(headStr)+len(marker)+len(tailStr) > replayCapChars {
+		avail := replayCapChars - len(headStr) - len(marker)
+		if avail < 0 {
+			avail = 0
+		}
+		tailStr = validUTF8Suffix(s[len(headStr):], avail)
+		omitted = len(s) - len(headStr) - len(tailStr)
+		marker = fmt.Sprintf("[... omitted %d chars ...]", omitted)
 	}
-	// Recompute the true omitted count once for an accurate marker.
-	omitted = len(s) - head - tail
-	marker = fmt.Sprintf("[... omitted %d chars ...]", omitted)
-	tail = replayCapChars - head - len(marker)
-	if tail < 0 {
-		tail = 0
+	return headStr + marker + tailStr
+}
+
+func validUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
 	}
-	return s[:head] + marker + s[len(s)-tail:]
+	if maxBytes >= len(s) {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
+func validUTF8Suffix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if maxBytes >= len(s) {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 // sendEvent delivers ev unless the context is done.
 func sendEvent(ctx context.Context, ch chan schema.AiEvent, ev schema.AiEvent) bool {
-	if ctx != nil {
-		select {
-		case <-ctx.Done():
-			return false
-		default:
-		}
+	if ctx == nil {
+		ch <- ev
+		return true
 	}
-	ch <- ev
-	return true
+	select {
+	case <-ctx.Done():
+		return false
+	case ch <- ev:
+		return true
+	}
 }
 
 func emitError(ctx context.Context, ch chan schema.AiEvent, status int, msg string) {
@@ -172,6 +241,27 @@ var rateLimitMarkers = []string{
 	"quota exceeded", "quota_exceeded", "overloaded",
 }
 
+var nonRetryableQuotaMarkers = []string{
+	"insufficient_quota",
+	"billing_hard_limit",
+	"credit balance is too low",
+	"out of credits",
+	"account deactivated",
+	"requestsperday",
+	"perdayperproject",
+	"per day limit exceeded",
+	"daily limit",
+	"monthly limit",
+	"limit: 0",
+	`"quotavalue":"0"`,
+	`"quotavalue": "0"`,
+	`"limit":0`,
+	`"limit": 0`,
+}
+
+var retryDelayJSONPattern = regexp.MustCompile(`(?i)"retryDelay"\s*:\s*"([^"]+)"`)
+var retryAfterTextPattern = regexp.MustCompile(`(?i)(?:please\s+)?retry\s+in\s+([0-9]+(?:\.[0-9]+)?(?:ms|s|m|h)+(?:[0-9]+(?:\.[0-9]+)?(?:ms|s|m|h)+)*)`)
+
 func isRateLimitBody(body string) bool {
 	lb := strings.ToLower(body)
 	for _, m := range rateLimitMarkers {
@@ -182,6 +272,52 @@ func isRateLimitBody(body string) bool {
 	return false
 }
 
+// isNonRetryableQuotaBody reports whether an error body describes exhausted
+// daily/account/zero-limit quota where immediate retries cannot succeed.
+func isNonRetryableQuotaBody(body string) bool {
+	lb := strings.ToLower(body)
+	for _, m := range nonRetryableQuotaMarkers {
+		if strings.Contains(lb, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseServerRetryDelay extracts a server-requested delay from the Retry-After
+// header or JSON/text body (such as Google RPC RetryInfo "retryDelay":"53678s").
+func parseServerRetryDelay(headerVal, body string) time.Duration {
+	best := parseRetryAfter(headerVal)
+	if m := retryDelayJSONPattern.FindStringSubmatch(body); len(m) == 2 {
+		if d, err := time.ParseDuration(strings.TrimSpace(m[1])); err == nil && d > best {
+			best = d
+		}
+	}
+	if m := retryAfterTextPattern.FindStringSubmatch(body); len(m) == 2 {
+		if d, err := time.ParseDuration(strings.TrimSpace(m[1])); err == nil && d > best {
+			best = d
+		}
+	}
+	return best
+}
+
+func summarizeRetryReason(status int, statusText, body string) string {
+	lb := strings.ToLower(body)
+	switch {
+	case status == http.StatusTooManyRequests || isRateLimitBody(body):
+		if status > 0 {
+			return fmt.Sprintf("HTTP %d rate limit", status)
+		}
+		return "rate limit"
+	case status == 529 || (status == http.StatusServiceUnavailable && strings.Contains(lb, "high demand")):
+		return fmt.Sprintf("HTTP %d high demand", status)
+	case status >= 500:
+		return strings.TrimSpace(statusText)
+	default:
+		return "network error"
+	}
+}
+
 func isRetryableNetErr(err error) bool {
 	if err == nil {
 		return false
@@ -189,13 +325,16 @@ func isRetryableNetErr(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	var ne net.Error
-	if errors.As(err, &ne) {
+	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
 	s := strings.ToLower(err.Error())
 	for _, m := range []string{"connection reset", "connection refused", "broken pipe",
-		"unexpected eof", "eof", "timeout", "temporary failure", "no such host", "i/o timeout"} {
+		"unexpected eof", "timeout", "temporary failure", "no such host", "i/o timeout"} {
 		if strings.Contains(s, m) {
 			return true
 		}
@@ -234,11 +373,11 @@ func parseRetryAfter(h string) time.Duration {
 		return 0
 	}
 	h = strings.TrimSpace(h)
-	if secs, err := strconv.Atoi(h); err == nil {
-		if secs < 0 {
+	if secs, err := strconv.ParseFloat(h, 64); err == nil {
+		if secs <= 0 {
 			return 0
 		}
-		return time.Duration(secs) * time.Second
+		return time.Duration(secs * float64(time.Second))
 	}
 	if t, err := http.ParseTime(h); err == nil {
 		d := time.Until(t)
@@ -249,11 +388,12 @@ func parseRetryAfter(h string) time.Duration {
 	return 0
 }
 
-// doWithRetry issues one HTTP request with retry/backoff on 429/529/5xx,
-// rate-limit bodies and transient network errors. The returned response is a
-// non-retryable response whose body the caller must close/read.
-func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, body []byte) (*http.Response, error) {
+// doWithRetry issues one HTTP request with retry/backoff on transient 429/529/5xx,
+// rate-limit bodies and transient network errors. Non-retryable quota exhaustion
+// and multi-minute retry delays fail fast with the HTTP response preserved.
+func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, endpoint string, headers map[string]string, body []byte, onRetry func(RetryInfo)) (*http.Response, error) {
 	var lastErr error
+	var totalWait time.Duration
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		var wait time.Duration
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -264,43 +404,51 @@ func (b *baseProvider) doWithRetry(ctx context.Context, client *http.Client, end
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
+		reqStart := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
-			if attempt == maxRetryAttempts || !isRetryableNetErr(err) {
+			if attempt == maxRetryAttempts || !isRetryableNetErr(err) || time.Since(reqStart) >= 45*time.Second || totalWait >= maxTotalRetryWait {
 				return nil, err
 			}
 			wait = backoffDelay(attempt, 0)
+			if onRetry != nil {
+				onRetry(RetryInfo{
+					Attempt:     attempt,
+					MaxAttempts: maxRetryAttempts,
+					Wait:        wait,
+					Reason:      summarizeRetryReason(0, "", err.Error()),
+				})
+			}
 		} else {
 			retry := retryableStatuses[resp.StatusCode]
-			var bodyText string
-			if !retry && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
-				rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-				resp.Body.Close()
-				bodyText = string(rb)
-				retry = isRateLimitBody(bodyText)
-				if !retry {
-					// Not retryable: restore the body for the caller.
-					resp.Body = io.NopCloser(bytes.NewReader(rb))
-					return resp, nil
-				}
-			}
-			if !retry {
+			checkBody := retry || resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity
+			if !checkBody {
 				return resp, nil
 			}
-			if attempt == maxRetryAttempts {
-				if bodyText != "" {
-					lastErr = fmt.Errorf("ai: %s: %s", resp.Status, strings.TrimSpace(bodyText))
-				} else {
-					lastErr = fmt.Errorf("ai: %s", resp.Status)
-				}
-				resp.Body.Close()
-				return nil, lastErr
-			}
-			wait = backoffDelay(attempt, parseRetryAfter(resp.Header.Get("Retry-After")))
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
+			bodyText := string(rb)
+			if !retry {
+				retry = isRateLimitBody(bodyText)
+			}
+			serverDelay := parseServerRetryDelay(resp.Header.Get("Retry-After"), bodyText)
+			if !retry || isNonRetryableQuotaBody(bodyText) || serverDelay > retryCapDelay || attempt == maxRetryAttempts || totalWait >= maxTotalRetryWait {
+				resp.Body = io.NopCloser(bytes.NewReader(rb))
+				return resp, nil
+			}
+			wait = backoffDelay(attempt, serverDelay)
+			if onRetry != nil {
+				onRetry(RetryInfo{
+					Attempt:     attempt,
+					MaxAttempts: maxRetryAttempts,
+					StatusCode:  resp.StatusCode,
+					Wait:        wait,
+					Reason:      summarizeRetryReason(resp.StatusCode, resp.Status, bodyText),
+				})
+			}
 		}
+		totalWait += wait
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -355,11 +503,15 @@ func parseOverflowTokens(body string) (int, bool) {
 	return 0, false
 }
 
-// adaptMaxTokens shrinks max_tokens after a context-overflow error.
-func (b *baseProvider) adaptMaxTokens(cur, reportedInput int) int {
+// adaptMaxTokens shrinks max_tokens after a context-overflow error. Returns false
+// when already at the floor and no further reduction is possible.
+func (b *baseProvider) adaptMaxTokens(cur, reportedInput int, price schema.ModelPrice) (int, bool) {
+	if cur <= minMaxTokens {
+		return cur, false
+	}
 	next := cur / 2
-	if reportedInput > 0 && b.price.ContextWindow > 0 {
-		next = b.price.ContextWindow - reportedInput - costTailGuard
+	if reportedInput > 0 && price.ContextWindow > 0 {
+		next = price.ContextWindow - reportedInput - costTailGuard
 	}
 	if next >= cur {
 		next = cur / 2
@@ -373,7 +525,7 @@ func (b *baseProvider) adaptMaxTokens(cur, reportedInput int) int {
 			next = minMaxTokens
 		}
 	}
-	return next
+	return next, next < cur
 }
 
 // readJSONBody reads a bounded body and closes it.

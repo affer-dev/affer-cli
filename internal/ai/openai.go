@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -22,10 +23,9 @@ func newOpenAIProvider(cfg ProviderConfig) *openaiProvider {
 
 // Chat streams one openai-compatible /chat/completions completion.
 func (p *openaiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	p.model = req.Model
-	p.price = p.cfg.Models[req.Model]
+	price := p.cfg.Models[req.Model]
 
-	maxTok, errEv := p.precheck(req)
+	maxTok, errEv := p.precheck(req, price)
 	ch := make(chan schema.AiEvent, maxStreamEventSize)
 	if errEv != nil {
 		ch <- *errEv
@@ -45,7 +45,7 @@ func (p *openaiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 				return
 			}
 			endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/chat/completions"
-			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body)
+			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body, req.OnRetry)
 			if err != nil {
 				emitError(ctx, ch, 0, "ai: openai: "+err.Error())
 				return
@@ -55,8 +55,10 @@ func (p *openaiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 				resp.Body.Close()
 				if adapt < maxOverflowAdapt && isOverflowBody(text) {
 					reported, _ := parseOverflowTokens(text)
-					max = p.adaptMaxTokens(max, reported)
-					continue
+					if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
+						max = nextMax
+						continue
+					}
 				}
 				emitError(ctx, ch, resp.StatusCode, "ai: openai: "+resp.Status+": "+strings.TrimSpace(text))
 				return
@@ -67,9 +69,11 @@ func (p *openaiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 				emitError(ctx, ch, resp.StatusCode, "ai: openai: "+resp.Status+": "+strings.TrimSpace(text))
 				return
 			}
-			p.stream(ctx, resp.Body, ch)
+			p.stream(ctx, resp.Body, price, req.OnStatus, ch)
+			resp.Body.Close()
 			return
 		}
+		emitError(ctx, ch, http.StatusBadRequest, "ai: openai: context overflow retries exhausted")
 	}()
 	return ch, nil
 }
@@ -94,7 +98,7 @@ type openaiToolAcc struct {
 }
 
 type openaiStream struct {
-	p       *openaiProvider
+	price   schema.ModelPrice
 	ctx     context.Context
 	ch      chan schema.AiEvent
 	byID    map[string]*openaiToolAcc
@@ -105,39 +109,63 @@ type openaiStream struct {
 	stopSet bool
 }
 
-func (p *openaiProvider) stream(ctx context.Context, body io.Reader, ch chan schema.AiEvent) {
+func (p *openaiProvider) stream(ctx context.Context, body io.ReadCloser, price schema.ModelPrice, onStatus func(string), ch chan schema.AiEvent) {
 	st := &openaiStream{
-		p: p, ctx: ctx, ch: ch,
+		price: price, ctx: ctx, ch: ch,
 		byID:    map[string]*openaiToolAcc{},
 		byIndex: map[int]*openaiToolAcc{},
 	}
-	sr := newSSEReader(body)
-	for {
-		payload, err := sr.Next()
-		if err != nil {
-			break // EOF or read error: finalize with what we have
-		}
+	aborted := false
+	err := readSSEStream(ctx, body, onStatus, func(payload string) bool {
 		payload = strings.TrimSpace(payload)
 		if payload == "" {
-			continue
+			return true
 		}
 		if payload == "[DONE]" {
-			break
+			return false
 		}
-		st.handle(payload)
+		if !st.handle(payload) {
+			aborted = true
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		emitError(ctx, ch, 0, "ai: openai: "+err.Error())
+		return
+	}
+	if aborted {
+		return
 	}
 	st.finish()
 }
 
 func (st *openaiStream) finish() {
 	for _, acc := range st.order {
-		ev := schema.AiEvent{Type: "tool_call", CallID: acc.id, Tool: acc.name}
 		raw := strings.TrimSpace(acc.args)
+		if raw == "" {
+			sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "tool_call", CallID: acc.id, Tool: acc.name, Args: map[string]any{}})
+			continue
+		}
+		if objs := splitConcatenatedJSONObjects(raw); len(objs) > 1 {
+			for idx, obj := range objs {
+				cid := acc.id
+				if idx > 0 {
+					cid = fmt.Sprintf("%s_%d", acc.id, idx+1)
+				}
+				sendEvent(st.ctx, st.ch, schema.AiEvent{
+					Type:   "tool_call",
+					CallID: cid,
+					Tool:   acc.name,
+					Args:   obj,
+				})
+			}
+			continue
+		}
+		ev := schema.AiEvent{Type: "tool_call", CallID: acc.id, Tool: acc.name}
 		var args any
 		if err := json.Unmarshal([]byte(raw), &args); err != nil {
 			ev.InvalidArgs = acc.args
-		} else if raw == "" {
-			ev.Args = map[string]any{}
 		} else {
 			ev.Args = args
 		}
@@ -150,8 +178,11 @@ func (st *openaiStream) finish() {
 	emitEnd(st.ctx, st.ch, st.stop)
 }
 
-func (st *openaiStream) handle(payload string) {
+func (st *openaiStream) handle(payload string) bool {
 	var chunk struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
 		Choices []struct {
 			Delta struct {
 				Content    string          `json:"content"`
@@ -177,21 +208,28 @@ func (st *openaiStream) handle(payload string) {
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-		return
+		return true
+	}
+	if chunk.Error != nil && chunk.Error.Message != "" {
+		emitError(st.ctx, st.ch, http.StatusInternalServerError, "ai: openai: "+chunk.Error.Message)
+		return false
 	}
 
 	if chunk.Usage != nil {
 		in := chunk.Usage.PromptTokens
+		var cached int
 		if chunk.Usage.PromptTokensDetails != nil {
-			in -= chunk.Usage.PromptTokensDetails.CachedTokens
+			cached = chunk.Usage.PromptTokensDetails.CachedTokens
+			in -= cached
 		}
 		if in < 0 {
 			in = 0
 		}
 		st.usage.Input = in
+		st.usage.CacheRead = cached
 		st.usage.Output = chunk.Usage.CompletionTokens
 		u := st.usage
-		u.Cost = u.ComputeCost(st.p.price)
+		u.Cost = u.ComputeCost(st.price)
 		sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "usage", Usage: &u})
 	}
 
@@ -209,6 +247,7 @@ func (st *openaiStream) handle(payload string) {
 		}
 		for _, tc := range d.ToolCalls {
 			var acc *openaiToolAcc
+			reusedCompleted := false
 			if tc.ID != "" {
 				if a, ok := st.byID[tc.ID]; ok {
 					acc = a
@@ -220,14 +259,35 @@ func (st *openaiStream) handle(payload string) {
 						st.byIndex[tc.Index] = acc
 					}
 				}
+			} else if a, ok := st.byIndex[tc.Index]; ok {
+				acc = a
 			} else {
-				if a, ok := st.byIndex[tc.Index]; ok {
-					acc = a
-				} else {
-					acc = &openaiToolAcc{}
-					st.byIndex[tc.Index] = acc
-					st.order = append(st.order, acc)
+				acc = &openaiToolAcc{}
+				st.byIndex[tc.Index] = acc
+				st.order = append(st.order, acc)
+			}
+			// Guard against gateways reusing the same index/id for a subsequent
+			// parallel call once the prior JSON object is already complete.
+			if isCompleteJSONObject(acc.args) {
+				inTrim := strings.TrimSpace(tc.Function.Arguments)
+				newName := tc.Function.Name != "" && !sameOrExtendsName(acc.name, tc.Function.Name)
+				if strings.HasPrefix(inTrim, "{") || newName {
+					reusedCompleted = true
 				}
+			}
+			if reusedCompleted {
+				newID := tc.ID
+				if newID == "" || newID == acc.id || st.byID[newID] != nil {
+					base := acc.id
+					if base == "" {
+						base = fmt.Sprintf("call_idx_%d", tc.Index)
+					}
+					newID = fmt.Sprintf("%s_%d", base, len(st.order)+1)
+				}
+				acc = &openaiToolAcc{id: newID}
+				st.byID[newID] = acc
+				st.byIndex[tc.Index] = acc
+				st.order = append(st.order, acc)
 			}
 			if tc.Function.Name != "" {
 				acc.name = mergeToolName(acc.name, tc.Function.Name)
@@ -239,6 +299,7 @@ func (st *openaiStream) handle(payload string) {
 			st.stopSet = true
 		}
 	}
+	return true
 }
 
 // mergeToolName takes the longer string when one is a prefix of the other,
@@ -257,6 +318,44 @@ func mergeToolName(cur, next string) string {
 		return cur
 	}
 	return cur + next
+}
+
+func sameOrExtendsName(cur, next string) bool {
+	if cur == "" || next == "" || cur == next {
+		return true
+	}
+	return strings.HasPrefix(next, cur) || strings.HasPrefix(cur, next)
+}
+
+func isCompleteJSONObject(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return false
+	}
+	return json.Valid([]byte(trimmed))
+}
+
+func splitConcatenatedJSONObjects(raw string) []any {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	var out []any
+	for dec.More() {
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil {
+			return nil
+		}
+		if obj == nil {
+			obj = map[string]any{}
+		}
+		out = append(out, obj)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
 }
 
 func reasoningText(raw json.RawMessage) string {
@@ -337,12 +436,14 @@ func (p *openaiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 			var textParts []map[string]any
 			var plain strings.Builder
 			hasImage := false
+			hasToolResult := false
 			for _, part := range m.Parts {
 				switch part.Type {
 				case schema.PartText:
 					plain.WriteString(part.Text)
 					textParts = append(textParts, map[string]any{"type": "text", "text": part.Text})
 				case schema.PartToolResult:
+					hasToolResult = true
 					wireMsgs = append(wireMsgs, map[string]any{
 						"role":         "tool",
 						"tool_call_id": part.CallID,
@@ -366,7 +467,7 @@ func (p *openaiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 			}
 			if hasImage {
 				wireMsgs = append(wireMsgs, map[string]any{"role": "user", "content": textParts})
-			} else {
+			} else if plain.Len() > 0 || !hasToolResult {
 				wireMsgs = append(wireMsgs, map[string]any{"role": "user", "content": plain.String()})
 			}
 		}

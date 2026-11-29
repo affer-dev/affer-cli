@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"fmt"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -47,28 +48,48 @@ func (s *Store) SetLastInputTokens(sessionID string, n int64) error {
 // tool_call, each unmatched call gets an isError tool_result. Idempotent:
 // the last message being user (or having no tool_calls) is a no-op.
 func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
-	rows, err := s.db.Query(`SELECT rowid, id, role FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT 1`, sessionID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+
 	var lastID, lastRole string
-	var lastRowid int64
-	hasLast := rows.Next()
-	scanErr := rows.Scan(&lastRowid, &lastID, &lastRole)
-	rows.Close()
-	if !hasLast {
+	err = tx.QueryRow(`SELECT id, role FROM messages WHERE session_id = ? ORDER BY rowid DESC LIMIT 1`, sessionID).Scan(&lastID, &lastRole)
+	if err == sql.ErrNoRows {
 		return nil // empty conversation: nothing to repair
 	}
-	if scanErr != nil {
-		return scanErr
+	if err != nil {
+		return err
 	}
 	if lastRole != "assistant" {
 		return nil
 	}
-	parts, err := s.partsForMessage(sessionID, lastID)
+
+	rows, err := tx.Query(`SELECT id, data FROM parts WHERE message_id = ? AND session_id = ? ORDER BY rowid`, lastID, sessionID)
 	if err != nil {
 		return err
 	}
+	var parts []schema.Part
+	for rows.Next() {
+		var id, data string
+		if err := rows.Scan(&id, &data); err != nil {
+			rows.Close()
+			return err
+		}
+		p, err := unmarshalPart(id, data)
+		if err != nil {
+			rows.Close()
+			return err
+		}
+		parts = append(parts, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
 	// Collect tool_call parts not answered by a tool_result in this message.
 	var calls []schema.Part
 	answered := map[string]bool{}
@@ -91,16 +112,29 @@ func (s *Store) RepairTrailingToolCalls(sessionID string, now int64) error {
 		Role:        schema.RoleUser,
 		TimeCreated: now,
 	}
+	if _, err := tx.Exec(`INSERT INTO messages(id, session_id, role, time_created) VALUES(?,?,?,?)`,
+		msg.ID, msg.SessionID, string(msg.Role), msg.TimeCreated); err != nil {
+		return fmt.Errorf("store: append repair message: %w", err)
+	}
 	for i, c := range calls {
-		msg.Parts = append(msg.Parts, schema.Part{
-			ID:      fmt.Sprintf("repair_part_%d_%d", now, i),
+		p := schema.Part{
+			ID:      fmt.Sprintf("repair_part_%s_%d_%d", sessionID, now, i),
 			Type:    schema.PartToolResult,
 			CallID:  c.CallID,
 			Tool:    c.Tool,
 			Output:  "tool call was interrupted; no result recorded",
 			IsError: true,
 			Time:    now,
-		})
+		}
+		data, err := marshalPart(p)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO parts(id, message_id, session_id, type, call_id, data, time_created)
+			VALUES(?,?,?,?,?,?,?)`,
+			p.ID, msg.ID, msg.SessionID, string(p.Type), nullString(p.CallID), data, p.Time); err != nil {
+			return fmt.Errorf("store: append repair part: %w", err)
+		}
 	}
-	return s.AppendMessage(msg)
+	return tx.Commit()
 }

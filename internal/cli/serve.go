@@ -1,11 +1,16 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
+	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/eventbus"
+	"github.com/affer-dev/affer/internal/harness"
+	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/server"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/tools"
@@ -13,7 +18,7 @@ import (
 
 // cmdServe implements `affer serve [--port N]`.
 func (c *CLI) cmdServe(args []string) int {
-	port := 4096
+	port := 3457
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -46,27 +51,66 @@ func (c *CLI) cmdServe(args []string) int {
 	}
 	defer st.Close()
 
-	model := cfg.Model.String()
+	root := projectDir()
+	model := c.resolveModel(cfg, "", st)
 	perm := buildPermissionEngine(cfg, nil)
 	bus := eventbus.NewBus()
+	defer bus.Close()
+	registry := tools.NewRegistry()
+	ctx := context.Background()
+	mcpClient := startMCPServers(ctx, cfg, "", registry)
+	if mcpClient != nil {
+		defer mcpClient.Close()
+	}
+	lspMgr := startLSPServers(ctx, root, cfg)
+	if lspMgr != nil {
+		defer lspMgr.Close()
+	}
+
+	resolver := func(modelRef string) (ai.Provider, aiPrice, error) {
+		return resolveVia(cfg, modelRef)
+	}
+	summarizerModel := cfg.SmallModel.String()
+	if agCfg, ok := cfg.Agents["summarizer"]; ok && !agCfg.Model.IsZero() {
+		summarizerModel = agCfg.Model.String()
+	}
+	memLoader := func(r string) ([]afercontext.MemoryFile, error) {
+		return afercontext.Load(afercontext.Options{
+			Root:           r,
+			Home:           paths.GlobalConfigDir(),
+			ContextPaths:   cfg.ContextPaths,
+			AdditionalDirs: cfg.Permissions.AdditionalDirectories,
+		})
+	}
 	ag := agent.New(agent.Options{
-		Model:      model,
-		TitleModel: cfg.Agents["title"].Model.String(),
-		ProjectDir: projectDir(),
-		Store:      st,
-		Bus:        bus,
-		Perm:       perm,
-		Registry:   tools.NewRegistry(),
-		AutoCompact: cfg.AutoCompact,
-		ResolveProvider: func(modelRef string) (ai.Provider, aiPrice, error) {
-			return resolveVia(cfg, modelRef)
+		Model:             model,
+		TitleModel:        cfg.Agents["title"].Model.String(),
+		System:            "You are affer, a coding assistant running in HTTP server mode.",
+		HarnessLoader:     func() *harness.Spec { return harness.LoadForProject(root) },
+		ProjectDir:        root,
+		Store:             st,
+		Bus:               bus,
+		Hooks:             parseHooksFromConfig(cfg.Hooks),
+		Perm:              perm,
+		Registry:          registry,
+		AutoCompact:       cfg.AutoCompact,
+		ResolveProvider:   resolver,
+		MemoryLoader:      memLoader,
+		SubtreeLoader:     afercontext.LoadSubtree,
+		CompactSummarizer: makeAgentSummarizer(summarizerModel, resolver),
+		Diagnostics:       lspDiagnosticsFn(lspMgr),
+		OnFileWrite:       lspOnWriteFn(lspMgr),
+		Task:              makeTaskFn(root, model, st, bus, perm, registry, resolver),
+		TaskWithParent:    makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver),
+		AskPermission: func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
+			return permissions.TierDeny, server.ErrPermissionRequired
 		},
 	})
 
 	srv := server.New(server.ServerDeps{
 		Runner:     server.RealAgent{A: ag},
 		Store:      st,
-		ProjectDir: projectDir(),
+		ProjectDir: root,
 	})
 	fmt.Fprintf(c.out(), "affer server listening on 127.0.0.1:%d\n", port)
 	if err := srv.Serve(port); err != nil {

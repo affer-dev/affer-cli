@@ -10,9 +10,11 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
+	"github.com/google/uuid"
 )
 
 // AUTO_COMPACT_THRESHOLD is the fraction of the context window at which
@@ -75,7 +77,28 @@ func messageChars(msg schema.Message) string {
 	if len(text) <= perMessageCutoff*2 {
 		return text
 	}
-	return text[:perMessageCutoff] + "\n[... truncated ...]\n" + text[len(text)-perMessageCutoff:]
+	return utf8Prefix(text, perMessageCutoff) + "\n[... truncated ...]\n" + utf8Suffix(text, perMessageCutoff)
+}
+
+func utf8Prefix(s string, maxBytes int) string {
+	if maxBytes >= len(s) {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
+func utf8Suffix(s string, maxBytes int) string {
+	if maxBytes >= len(s) {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 // isSummary reports whether the message is a prior compaction summary.
@@ -107,7 +130,8 @@ func BuildSummarizerWindow(msgs []schema.Message, contextWindow int) Window {
 	// Walk backwards, keeping as many recent messages as fit. Prior
 	// summaries are always retained regardless of budget.
 	used := 0
-	cutoff := 0 // index of earliest non-summary message retained
+	cutoff := len(msgs)
+	hasNonSummaryKept := false
 	for i := len(msgs) - 1; i >= 0; i-- {
 		msg := msgs[i]
 		if isSummary(msg) {
@@ -115,21 +139,24 @@ func BuildSummarizerWindow(msgs []schema.Message, contextWindow int) Window {
 			continue
 		}
 		c := len(messageChars(msg))
-		if used+c > maxChars && cutoff > 0 {
-			cutoff = i + 1
+		if used+c > maxChars && hasNonSummaryKept {
 			break
 		}
 		used += c
 		cutoff = i
+		hasNonSummaryKept = true
 	}
 
-	kept := msgs[cutoff:]
+	var kept []schema.Message
 	var dropped []schema.Message
 	for i := 0; i < cutoff; i++ {
-		if !isSummary(msgs[i]) {
+		if isSummary(msgs[i]) {
+			kept = append(kept, msgs[i])
+		} else {
 			dropped = append(dropped, msgs[i])
 		}
 	}
+	kept = append(kept, msgs[cutoff:]...)
 
 	var b strings.Builder
 	if len(dropped) > 0 {
@@ -166,7 +193,7 @@ func TruncateSessionContext(dropped, recent []schema.Message) string {
 				if msg.Role == schema.RoleUser && strings.TrimSpace(p.Text) != "" {
 					t := p.Text
 					if len(t) > 200 {
-						t = t[:200] + "..."
+						t = utf8Prefix(t, 200) + "..."
 					}
 					prompts = append(prompts, t)
 				}
@@ -258,9 +285,24 @@ func Compact(ctx context.Context, opts Options) (string, error) {
 	return compactMessages(ctx, opts, msgs)
 }
 
-// RecoverContext compacts everything except the last user turn
-// (keepLastUserTurn=true). After compaction the last user message is
-// re-appended so the next provider round still sees it.
+func isToolResultOnly(m schema.Message) bool {
+	if m.Role != schema.RoleUser || len(m.Parts) == 0 {
+		return false
+	}
+	hasTR := false
+	for _, p := range m.Parts {
+		if p.Type == schema.PartToolResult {
+			hasTR = true
+		} else if p.Type == schema.PartText && strings.TrimSpace(p.Text) != "" {
+			return false
+		}
+	}
+	return hasTR
+}
+
+// RecoverContext compacts everything except the last non-tool-result user
+// turn (keepLastUserTurn=true). After compaction those trailing messages are
+// re-appended so the next provider round still sees the full active turn.
 func RecoverContext(ctx context.Context, opts Options) (string, error) {
 	msgs, err := opts.Store.History(opts.SessionID, true)
 	if err != nil {
@@ -268,9 +310,17 @@ func RecoverContext(ctx context.Context, opts Options) (string, error) {
 	}
 	lastUser := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == schema.RoleUser {
+		if msgs[i].Role == schema.RoleUser && !isToolResultOnly(msgs[i]) {
 			lastUser = i
 			break
+		}
+	}
+	if lastUser < 0 {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == schema.RoleUser {
+				lastUser = i
+				break
+			}
 		}
 	}
 	if lastUser < 0 {
@@ -280,17 +330,18 @@ func RecoverContext(ctx context.Context, opts Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Re-append the last user turn (fresh IDs) so the retry round has it.
-	src := msgs[lastUser]
+	// Re-append the trailing turn (fresh IDs) so the retry round has valid pairs.
 	now := time.Now().UnixMilli()
-	parts := make([]schema.Part, len(src.Parts))
-	for i, p := range src.Parts {
-		p.ID = newID("part")
-		parts[i] = p
-	}
-	msg := &schema.Message{ID: newID("msg"), SessionID: opts.SessionID, Role: schema.RoleUser, TimeCreated: now, Parts: parts}
-	if err := opts.Store.AppendMessage(msg); err != nil {
-		return id, err
+	for _, src := range msgs[lastUser:] {
+		parts := make([]schema.Part, len(src.Parts))
+		for i, p := range src.Parts {
+			p.ID = newID("part")
+			parts[i] = p
+		}
+		msg := &schema.Message{ID: newID("msg"), SessionID: opts.SessionID, Role: src.Role, TimeCreated: now, Parts: parts}
+		if err := opts.Store.AppendMessage(msg); err != nil {
+			return id, err
+		}
 	}
 	return id, nil
 }
@@ -311,7 +362,6 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 	}
 
 	now := time.Now().UnixMilli()
-	sess, _ := opts.Store.GetSession(opts.SessionID)
 	msg := &schema.Message{
 		ID:          newID("msg"),
 		SessionID:   opts.SessionID,
@@ -322,12 +372,8 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 	if err := opts.Store.AppendMessage(msg); err != nil {
 		return "", err
 	}
-	// Preserve existing model/todos; never touch finished_at (0 → NULL).
-	var model, todos string
-	if sess != nil {
-		model, todos = sess.Model, sess.TodosJSON
-	}
-	if err := opts.Store.SetSessionMeta(opts.SessionID, msg.ID, model, todos, 0); err != nil {
+	// Update only summary_message_id so model, todos, and finished_at remain untouched.
+	if err := opts.Store.SetSessionSummary(opts.SessionID, msg.ID); err != nil {
 		return msg.ID, err
 	}
 	if opts.SummarizerUsage != nil {
@@ -339,10 +385,5 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 }
 
 func newID(prefix string) string {
-	var b [8]byte
-	timeNano := time.Now().UnixNano()
-	for i := range b {
-		b[i] = "0123456789abcdef"[byte(timeNano>>(uint(i)*4))&0xf]
-	}
-	return fmt.Sprintf("%s_%x_%d", prefix, b, timeNano)
+	return prefix + "_" + uuid.NewString()
 }

@@ -34,7 +34,10 @@ type Bus struct {
 	ringSize  int
 	head      int
 	dropped   int64
-	logFile   io.Writer
+	logMu     sync.Mutex
+	logFile   *os.File
+	logPath   string
+	logMax    int64
 	closeFile func()
 }
 
@@ -56,6 +59,8 @@ func (b *Bus) Publish(e Event) {
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
+	e.Message = ScrubSecrets(e.Message)
+	e.Extra = ScrubSecrets(e.Extra)
 	b.mu.Lock()
 	if len(b.ring) < b.ringSize {
 		b.ring = append(b.ring, e)
@@ -65,7 +70,6 @@ func (b *Bus) Publish(e Event) {
 		b.dropped++
 	}
 	handlers := append([]Handler(nil), b.handlers...)
-	lf := b.logFile
 	b.mu.Unlock()
 	for _, h := range handlers {
 		func() {
@@ -73,9 +77,35 @@ func (b *Bus) Publish(e Event) {
 			h(e)
 		}()
 	}
-	if lf != nil {
-		fmt.Fprintf(lf, "%s [%s] %s: %s\n", e.Time.Format(time.RFC3339), e.Level, e.Source, e.Message)
+	b.writeLogLine(fmt.Sprintf("%s [%s] %s: %s\n", e.Time.Format(time.RFC3339), e.Level, e.Source, e.Message))
+}
+
+func (b *Bus) writeLogLine(line string) {
+	b.logMu.Lock()
+	defer b.logMu.Unlock()
+	if b.logFile == nil {
+		return
 	}
+	maxBytes := b.logMax
+	if maxBytes <= 0 {
+		maxBytes = 10 * 1024 * 1024
+	}
+	if b.logPath != "" {
+		if info, err := b.logFile.Stat(); err == nil && info.Size()+int64(len(line)) > maxBytes {
+			_ = b.logFile.Close()
+			_ = os.Remove(b.logPath + ".1")
+			_ = os.Rename(b.logPath, b.logPath+".1")
+			if nf, err := os.OpenFile(b.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+				b.logFile = nf
+				b.closeFile = func() { _ = nf.Close() }
+			} else {
+				b.logFile = nil
+				b.closeFile = nil
+				return
+			}
+		}
+	}
+	_, _ = io.WriteString(b.logFile, line)
 }
 
 // PublishInfo is shorthand for an info event.
@@ -121,34 +151,35 @@ func (b *Bus) SetLogFile(path string) error {
 	if err != nil {
 		return err
 	}
-	b.mu.Lock()
+	b.logMu.Lock()
 	if b.closeFile != nil {
 		b.closeFile()
 	}
+	b.logPath = path
 	b.logFile = f
 	b.closeFile = func() { _ = f.Close() }
-	b.mu.Unlock()
+	b.logMu.Unlock()
 	return nil
 }
 
 // Close releases the log file.
 func (b *Bus) Close() {
-	b.mu.Lock()
+	b.logMu.Lock()
 	if b.closeFile != nil {
 		b.closeFile()
 		b.logFile = nil
 		b.closeFile = nil
 	}
-	b.mu.Unlock()
+	b.logMu.Unlock()
 }
 
 var (
-	reOpenAI   = regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`)
-	reGroq     = regexp.MustCompile(`gsk_[A-Za-z0-9_-]{12,}`)
-	reGoogle   = regexp.MustCompile(`AIza[0-9A-Za-z_-]{20,}`)
-	reBearer   = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._-]{4,}`)
-	reXAPIKey  = regexp.MustCompile(`(?i)x-api-key:\s*\S+`)
-	reGoogAPI  = regexp.MustCompile(`(?i)x-goog-api-key:\s*\S+`)
+	reOpenAI  = regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`)
+	reGroq    = regexp.MustCompile(`gsk_[A-Za-z0-9_-]{12,}`)
+	reGoogle  = regexp.MustCompile(`AIza[0-9A-Za-z_-]{20,}`)
+	reBearer  = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._+/=-]{4,}`)
+	reXAPIKey = regexp.MustCompile(`(?i)("?x-api-key"?\s*:\s*)"?[^"\s,}]+`)
+	reGoogAPI = regexp.MustCompile(`(?i)("?x-goog-api-key"?\s*:\s*)"?[^"\s,}]+`)
 )
 
 // ScrubSecrets redacts known API-key formats from text.
@@ -157,8 +188,8 @@ func ScrubSecrets(text string) string {
 	out = reGroq.ReplaceAllString(out, "gsk_***")
 	out = reGoogle.ReplaceAllString(out, "AIza***")
 	out = reBearer.ReplaceAllString(out, "Bearer ***")
-	out = reXAPIKey.ReplaceAllString(out, "x-api-key: ***")
-	out = reGoogAPI.ReplaceAllString(out, "x-goog-api-key: ***")
+	out = reXAPIKey.ReplaceAllString(out, "${1}***")
+	out = reGoogAPI.ReplaceAllString(out, "${1}***")
 	// collapse accidental double masks
 	out = strings.ReplaceAll(out, "******", "***")
 	return out

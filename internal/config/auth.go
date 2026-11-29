@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/affer-dev/affer/internal/schema"
 )
 
 // AuthStore maps provider names to API keys.
@@ -33,6 +35,9 @@ func LoadAuth(path string) (AuthStore, error) {
 	root, perr := parseJSONC(data)
 	if perr != nil {
 		return nil, fmt.Errorf("parse %s: %v", path, perr)
+	}
+	if root.Kind != schema.KindObject {
+		return nil, fmt.Errorf("parse %s: auth store must be a JSON object", path)
 	}
 	for _, k := range root.Keys {
 		if v := root.Props[k]; v != nil && v.Kind == kindString {
@@ -68,24 +73,28 @@ type ResolveResult struct {
 	Literal bool
 }
 
-// presetProviderEnvs maps provider name/type substrings to the preset
-// environment variables checked in order.
-var presetProviderEnvs = map[string][]string{
-	"anthropic":  {"ANTHROPIC_API_KEY"},
-	"openai":     {"OPENAI_API_KEY"},
-	"gemini":     {"GEMINI_API_KEY", "GOOGLE_API_KEY"},
-	"google":     {"GEMINI_API_KEY", "GOOGLE_API_KEY"},
-	"groq":       {"GROQ_API_KEY"},
-	"deepseek":   {"DEEPSEEK_API_KEY"},
-	"openrouter": {"OPENROUTER_API_KEY"},
+// presetProviderEnvs maps provider name/type prefixes in deterministic order.
+var presetProviderEnvs = []struct {
+	prefix string
+	envs   []string
+}{
+	{"anthropic", []string{"ANTHROPIC_API_KEY"}},
+	{"openai", []string{"OPENAI_API_KEY"}},
+	{"gemini", []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}},
+	{"google", []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}},
+	{"groq", []string{"GROQ_API_KEY"}},
+	{"deepseek", []string{"DEEPSEEK_API_KEY"}},
+	{"openrouter", []string{"OPENROUTER_API_KEY"}},
 }
+
+var envNameReplacer = strings.NewReplacer("-", "_", ".", "_", "/", "_", " ", "_")
 
 // providerEnvCandidates returns the environment variable names to probe
 // for a provider, in priority order: the AFFER_<PROVIDER>_API_KEY
 // override first, then preset variables for the provider name and its
 // configured type.
 func providerEnvCandidates(provider string, cfg *Config) []string {
-	upper := strings.ToUpper(strings.ReplaceAll(provider, "-", "_"))
+	upper := strings.ToUpper(envNameReplacer.Replace(provider))
 	var out []string
 	seen := map[string]bool{}
 	add := func(names ...string) {
@@ -99,9 +108,10 @@ func providerEnvCandidates(provider string, cfg *Config) []string {
 	add("AFFER_" + upper + "_API_KEY")
 
 	matches := func(s string) []string {
-		for prefix, envs := range presetProviderEnvs {
-			if strings.EqualFold(s, prefix) || strings.HasPrefix(strings.ToLower(s), prefix) {
-				return envs
+		lower := strings.ToLower(s)
+		for _, entry := range presetProviderEnvs {
+			if lower == entry.prefix || strings.HasPrefix(lower, entry.prefix) {
+				return entry.envs
 			}
 		}
 		return nil

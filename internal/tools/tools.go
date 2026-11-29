@@ -3,8 +3,12 @@ package tools
 
 import (
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 // Result is a tool execution outcome.
@@ -45,7 +49,8 @@ type Context struct {
 	// Shells tracks background shells (auto-initialized by bash).
 	Shells *ShellTable
 
-	mtimes map[string]int64 // last-seen read mtimes (stale-edit guard)
+	mtimesMu sync.Mutex
+	mtimes   map[string]int64 // last-seen read mtimes (stale-edit guard)
 }
 
 // AskQuestion / AskAnswer drive the ask tool.
@@ -127,6 +132,11 @@ func (r *Registry) Run(ctx *Context, name, rawArgs string) Result {
 	return impl(ctx, args)
 }
 
+// Add registers an external or dynamic tool (for example from MCP servers).
+func (r *Registry) Add(d Def, impl func(*Context, map[string]any) Result) {
+	r.add(d, impl)
+}
+
 func (r *Registry) add(d Def, impl func(*Context, map[string]any) Result) {
 	r.defs[d.Name] = d
 	r.impl[d.Name] = impl
@@ -185,22 +195,92 @@ func argBool(args map[string]any, keys ...string) bool {
 
 func argAny(args map[string]any, key string) any { return args[key] }
 
-// truncatedOutput cuts long output with an explicit marker.
+// utf8Prefix truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func utf8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// utf8Suffix keeps the trailing at most maxBytes of s without splitting a multi-byte UTF-8 rune.
+func utf8Suffix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+// truncatedOutput cuts long output with an explicit marker on UTF-8 rune boundaries.
 func truncatedOutput(s string, limit int) string {
-	if len(s) <= limit {
+	if limit <= 0 || len(s) <= limit {
 		return s
 	}
 	head := limit * 2 / 3
 	tail := limit / 3
-	return s[:head] + fmt.Sprintf("\n[... %d characters truncated ...]\n", len(s)-limit) + s[len(s)-tail:]
+	prefix := utf8Prefix(s, head)
+	suffix := utf8Suffix(s, tail)
+	dropped := len(s) - len(prefix) - len(suffix)
+	if dropped <= 0 {
+		return s
+	}
+	return prefix + fmt.Sprintf("\n[... %d characters truncated ...]\n", dropped) + suffix
+}
+
+// normalizeMSYSDrive translates MSYS/Git-Bash paths like "/c/Users/foo" or "/c"
+// into Windows drive paths ("C:\Users\foo", "C:\"). Non-matching paths are returned unchanged.
+func normalizeMSYSDrive(p string) string {
+	if len(p) < 2 || p[0] != '/' {
+		return p
+	}
+	drive := p[1]
+	isASCIIAlpha := (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
+	if !isASCIIAlpha {
+		return p
+	}
+	if len(p) == 2 {
+		return strings.ToUpper(string(drive)) + `:\`
+	}
+	if p[2] != '/' {
+		return p
+	}
+	rest := strings.ReplaceAll(p[3:], "/", `\`)
+	return strings.ToUpper(string(drive)) + `:\` + rest
 }
 
 func absPath(ctx *Context, p string) string {
+	root := ""
+	if ctx != nil && ctx.Root != "" {
+		root = filepath.Clean(ctx.Root)
+	}
 	if p == "" {
-		return ctx.Root
+		return root
 	}
-	if strings.HasPrefix(p, "/") {
-		return p
+	if runtime.GOOS == "windows" {
+		if converted := normalizeMSYSDrive(p); converted != p {
+			return filepath.Clean(converted)
+		}
 	}
-	return ctx.Root + "/" + p
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	rel := filepath.FromSlash(p)
+	if root == "" {
+		return filepath.Clean(rel)
+	}
+	return filepath.Join(root, rel)
 }

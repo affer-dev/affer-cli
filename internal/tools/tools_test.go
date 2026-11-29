@@ -221,12 +221,19 @@ func TestBashTimeoutKillsGroup(t *testing.T) {
 
 func TestBashBackgroundAndOutput(t *testing.T) {
 	ctx, _ := newTestCtx(t)
-	res := run(t, ctx, "bash", `{"command":"echo bg-hello; sleep 0.2","run_in_background":true}`)
+	res := run(t, ctx, "bash", `{"command":"echo bg-hello; sleep 5","run_in_background":true}`)
 	if res.IsErr || !strings.Contains(res.Output, "shell_1") {
 		t.Fatalf("background start failed: %q", res.Output)
 	}
-	time.Sleep(100 * time.Millisecond)
-	out := run(t, ctx, "bash_output", `{"shell_id":"shell_1"}`)
+	var out Result
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		out = run(t, ctx, "bash_output", `{"shell_id":"shell_1"}`)
+		if !out.IsErr && strings.Contains(out.Output, "bg-hello") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	if out.IsErr || !strings.Contains(out.Output, "bg-hello") {
 		t.Errorf("bash_output missing text: %q", out.Output)
 	}
@@ -318,4 +325,135 @@ func TestUnifiedDiffBasics(t *testing.T) {
 func run(t *testing.T, ctx *Context, name, args string) Result {
 	t.Helper()
 	return NewRegistry().Run(ctx, name, args)
+}
+
+func TestToolsTier3Fixes(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+
+	// 1. edit enforces read-before-edit and converts LF newText to CRLF on CRLF files.
+	crlfPath := filepath.Join(dir, "crlf_multi.txt")
+	if err := os.WriteFile(crlfPath, []byte("header\r\noldA\r\noldB\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res := run(t, ctx, "edit", `{"path":"crlf_multi.txt","oldText":"oldA\noldB","newText":"new1\nnew2"}`); !res.IsErr {
+		t.Fatalf("expected edit without prior read to fail, got %q", res.Output)
+	}
+	if res := run(t, ctx, "read", `{"path":"crlf_multi.txt"}`); res.IsErr {
+		t.Fatal(res.Output)
+	}
+	if res := run(t, ctx, "edit", `{"path":"crlf_multi.txt","oldText":"oldA\noldB","newText":"new1\nnew2"}`); res.IsErr {
+		t.Fatal(res.Output)
+	}
+	got, _ := os.ReadFile(crlfPath)
+	if string(got) != "header\r\nnew1\r\nnew2\r\n" {
+		t.Fatalf("unexpected CRLF multi-line edit result: %q", string(got))
+	}
+
+	// 2. image magic byte hint in read.
+	if err := os.WriteFile(filepath.Join(dir, "pic.png"), []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res := run(t, ctx, "read", `{"path":"pic.png"}`); !res.IsErr || !strings.Contains(res.Output, "PNG image") {
+		t.Fatalf("expected PNG image hint, got err=%v %q", res.IsErr, res.Output)
+	}
+
+	// 3. glob respects directory-scoped pattern (no basename leakage).
+	_ = os.MkdirAll(filepath.Join(dir, "pkg"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "root.txt"), []byte("r"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "pkg", "in.txt"), []byte("p"), 0o644)
+	globRes := run(t, ctx, "glob", `{"pattern":"pkg/*.txt"}`)
+	if globRes.IsErr || !strings.Contains(globRes.Output, "pkg/in.txt") || strings.Contains(globRes.Output, "root.txt") {
+		t.Fatalf("directory-scoped glob wrong: %q", globRes.Output)
+	}
+
+	// 4. ls filters ignored/hidden dirs before picking └── connector.
+	lsDir := filepath.Join(dir, "lstest")
+	_ = os.MkdirAll(filepath.Join(lsDir, ".git"), 0o755)
+	_ = os.WriteFile(filepath.Join(lsDir, "alpha.txt"), []byte("a"), 0o644)
+	_ = os.MkdirAll(filepath.Join(lsDir, "node_modules"), 0o755)
+	lsRes := run(t, ctx, "ls", `{"path":"lstest"}`)
+	if lsRes.IsErr || !strings.Contains(lsRes.Output, "└── alpha.txt") {
+		t.Fatalf("expected └── connector for sole visible entry, got %q", lsRes.Output)
+	}
+
+	// 5. patch fuzz level 2 (indentation) + multi-chunk Add File + blank separator tolerance.
+	fuzzPath := filepath.Join(dir, "fuzz.txt")
+	_ = os.WriteFile(fuzzPath, []byte("start\r\n    indentedOne()\r\n    indentedTwo()\r\nend\r\n"), 0o644)
+	patchBody := "*** Begin Patch\n" +
+		"*** Update File: fuzz.txt\n" +
+		"@@\n" +
+		"-indentedOne()\n" +
+		"-indentedTwo()\n" +
+		"+    replacedOne()\n" +
+		"+    replacedTwo()\n" +
+		"\n" +
+		"*** Add File: created.txt\n" +
+		"@@\n" +
+		"+first\n" +
+		"@@\n" +
+		"+second\n" +
+		"\n" +
+		"*** End Patch\n"
+	if _, err := ApplyPatch(ctx, patchBody); err != nil {
+		t.Fatalf("ApplyPatch failed: %v", err)
+	}
+	fData, _ := os.ReadFile(fuzzPath)
+	if string(fData) != "start\r\n    replacedOne()\r\n    replacedTwo()\r\nend\r\n" {
+		t.Fatalf("fuzz CRLF patch mismatch: %q", string(fData))
+	}
+	cData, _ := os.ReadFile(filepath.Join(dir, "created.txt"))
+	if string(cData) != "first\nsecond" {
+		t.Fatalf("multi-chunk Add File mismatch: %q", string(cData))
+	}
+
+	// 6. ringBuf >256KB incremental reads.
+	rb := &ringBuf{}
+	chunk := strings.Repeat("a", 200*1024)
+	_, _ = rb.Write([]byte(chunk))
+	s1, mark := rb.readFrom(0)
+	if len(s1) != 200*1024 || mark != 200*1024 {
+		t.Fatalf("first read mismatch: len=%d mark=%d", len(s1), mark)
+	}
+	_, _ = rb.Write([]byte(strings.Repeat("b", 100*1024)))
+	s2, mark2 := rb.readFrom(mark)
+	if len(s2) != 100*1024 || mark2 != 300*1024 || !strings.HasPrefix(s2, "bb") {
+		t.Fatalf("wraparound incremental read broken: len=%d mark=%d", len(s2), mark2)
+	}
+
+	// 7. bash persists Cwd changes across commands and quoted wrappers are banned.
+	cwd := dir
+	ctxCwd := &Context{Root: dir, Cwd: &cwd, Shells: newShellTable()}
+	if r := CheckBannedCommand(`'bash' -c "c''url http://x"`, nil); r == "" {
+		t.Fatal("expected quoted wrapper curl bypass to be banned")
+	}
+	if res := run(t, ctxCwd, "bash", `{"command":"cd pkg && pwd"}`); res.IsErr {
+		t.Fatalf("cd pkg failed: %q", res.Output)
+	}
+	if filepath.Clean(cwd) != filepath.Clean(filepath.Join(dir, "pkg")) {
+		t.Fatalf("expected persisted cwd %s, got %s", filepath.Join(dir, "pkg"), cwd)
+	}
+
+	// 8. fetch text punctuation regex compiles and strips markdown symbols safely.
+	if stripped := strings.TrimSpace(reMarkdownPunct.ReplaceAllString("**hi** [x](y)", "")); stripped != "hi xy" {
+		t.Fatalf("unexpected regex strip result: %q", stripped)
+	}
+
+	// 9. MSYS / Git-Bash path normalization and ls file/missing errors.
+	if got := normalizeMSYSDrive(`/c/Users/arkyyf/Documents`); got != `C:\Users\arkyyf\Documents` {
+		t.Fatalf("normalizeMSYSDrive(/c/...) = %q", got)
+	}
+	if got := normalizeMSYSDrive(`/d`); got != `D:\` {
+		t.Fatalf("normalizeMSYSDrive(/d) = %q", got)
+	}
+	if got := normalizeMSYSDrive(`src/main.go`); got != `src/main.go` {
+		t.Fatalf("normalizeMSYSDrive relative touched path: %q", got)
+	}
+	fPath := filepath.Join(dir, "single.txt")
+	_ = os.WriteFile(fPath, []byte("hi"), 0o644)
+	if lsFile := run(t, ctx, "ls", `{"path":"single.txt"}`); !lsFile.IsErr || !strings.Contains(lsFile.Output, "use read") {
+		t.Fatalf("expected ls on file to fail cleanly with use read hint, got %+v", lsFile)
+	}
+	if lsMissing := run(t, ctx, "ls", `{"path":"no-such-dir"}`); !lsMissing.IsErr {
+		t.Fatalf("expected ls on missing dir to return error, got %+v", lsMissing)
+	}
 }

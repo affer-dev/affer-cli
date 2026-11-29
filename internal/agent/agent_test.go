@@ -12,6 +12,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
+	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
@@ -575,4 +576,224 @@ func TestCtxCancelAborts(t *testing.T) {
 
 func makeHooks(ev hooks.Event, command, toolName string) []hooks.Hook {
 	return []hooks.Hook{{Event: ev, ToolName: toolName, Command: command, Timeout: 5000}}
+}
+
+type retryAndPhaseProvider struct {
+	events []schema.AiEvent
+	retry  *ai.RetryInfo
+	status string
+}
+
+func (r *retryAndPhaseProvider) Chat(ctx context.Context, req ai.ChatRequest) (chan schema.AiEvent, error) {
+	ch := make(chan schema.AiEvent, len(r.events)+2)
+	if r.retry != nil && req.OnRetry != nil {
+		req.OnRetry(*r.retry)
+	}
+	if r.status != "" && req.OnStatus != nil {
+		req.OnStatus(r.status)
+	}
+	for _, ev := range r.events {
+		ch <- ev
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (r *retryAndPhaseProvider) Close() error { return nil }
+
+func TestAgentSurfacesRetryStatusAndEmptyTruncatedError(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.CreateSession(&schema.Session{ID: "s-retry", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1})
+
+	rp := &retryAndPhaseProvider{
+		retry:  &ai.RetryInfo{Attempt: 1, MaxAttempts: 5, StatusCode: 503, Wait: 2 * time.Second, Reason: "HTTP 503 high demand"},
+		status: "waiting on provider (OPENROUTER PROCESSING)…",
+		events: []schema.AiEvent{
+			{Type: "reasoning_delta", Text: "thinking step"},
+			{Type: "text_delta", Text: "final reply"},
+			{Type: "end", StopReason: schema.StopEndTurn},
+		},
+	}
+	ag := New(Options{
+		Model: "test/m", ProjectDir: dir, Store: st,
+		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return rp, fakePrice(), nil },
+	})
+	ch, err := ag.RunSession(context.Background(), "s-retry", "hi", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := drain(t, ch)
+	var sawRetry, sawStatus, sawThinking bool
+	for _, ev := range evs {
+		if ev.Type == "status" && strings.Contains(ev.Message, "retrying (HTTP 503 high demand)") {
+			sawRetry = true
+		}
+		if ev.Type == "status" && strings.Contains(ev.Message, "OPENROUTER PROCESSING") {
+			sawStatus = true
+		}
+		if ev.Type == "status" && ev.Status == schema.PhaseThinking {
+			sawThinking = true
+		}
+	}
+	if !sawRetry || !sawStatus || !sawThinking {
+		t.Fatalf("missing retry=%v status=%v or thinking=%v status events: %+v", sawRetry, sawStatus, sawThinking, evs)
+	}
+
+	// Empty StopTruncated produces explicit error instead of silent success.
+	st.CreateSession(&schema.Session{ID: "s-trunc", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1})
+	rp2 := &retryAndPhaseProvider{
+		events: []schema.AiEvent{{Type: "end", StopReason: schema.StopTruncated}},
+	}
+	ag2 := New(Options{
+		Model: "test/m", ProjectDir: dir, Store: st,
+		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) { return rp2, fakePrice(), nil },
+	})
+	ch2, _ := ag2.RunSession(context.Background(), "s-trunc", "hi", nil)
+	evs2 := drain(t, ch2)
+	done := findEvent(evs2, "complete")
+	errEv := findEvent(evs2, "error")
+	if done == nil || done.Reason != schema.CompleteError || errEv == nil {
+		t.Fatalf("expected CompleteError on empty truncated stream, got done=%+v err=%+v", done, errEv)
+	}
+}
+
+type capturingPlanProvider struct {
+	fakeProvider
+	reqs []ai.ChatRequest
+}
+
+func (p *capturingPlanProvider) Chat(ctx context.Context, req ai.ChatRequest) (chan schema.AiEvent, error) {
+	p.mu.Lock()
+	p.reqs = append(p.reqs, req)
+	p.mu.Unlock()
+	return p.fakeProvider.Chat(ctx, req)
+}
+
+func TestPlanModeFiltersMutatingToolsAndContinuesWithReadOnlyCalls(t *testing.T) {
+	env, dir := newEnv(t)
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("file body"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	env.ag.opts.Perm = &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModePlan}}
+
+	cp := &capturingPlanProvider{
+		fakeProvider: fakeProvider{
+			scripts: [][]schema.AiEvent{
+				{
+					// Simulate model calling mutating bash + read-only read in the same round.
+					{Type: "tool_call", CallID: "c1", Tool: "bash", Args: map[string]any{"command": "ls -la"}},
+					{Type: "tool_call", CallID: "c2", Tool: "read", Args: map[string]any{"path": "hello.txt"}},
+					{Type: "end", StopReason: schema.StopToolUse},
+				},
+				textScript("plan ready"),
+			},
+		},
+	}
+	env.ag.opts.ResolveProvider = resolver(cp)
+
+	ch, err := env.ag.RunSession(context.Background(), "s1", "make a plan", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := drain(t, ch)
+
+	if len(cp.reqs) < 2 {
+		t.Fatalf("expected agent to continue after mixed bash+read round, got %d LLM rounds", len(cp.reqs))
+	}
+	firstReq := cp.reqs[0]
+	if !strings.Contains(firstReq.System, "PLAN MODE ACTIVE") {
+		t.Fatalf("expected PLAN MODE ACTIVE system directive in plan mode, got:\n%s", firstReq.System)
+	}
+	toolNames := map[string]bool{}
+	for _, td := range firstReq.Tools {
+		toolNames[td.Name] = true
+	}
+	for _, blocked := range []string{"bash", "write", "edit", "patch", "kill_shell"} {
+		if toolNames[blocked] {
+			t.Fatalf("mutating tool %q must be hidden from LLM tool schema in plan mode", blocked)
+		}
+	}
+	for _, allowed := range []string{"read", "glob", "grep", "ls"} {
+		if !toolNames[allowed] {
+			t.Fatalf("read-only tool %q missing from LLM tool schema in plan mode", allowed)
+		}
+	}
+
+	var bashRes, readRes, completeEv *schema.AgentEvent
+	for i := range evs {
+		switch evs[i].Type {
+		case "tool_result":
+			if evs[i].CallID == "c1" {
+				bashRes = &evs[i]
+			} else if evs[i].CallID == "c2" {
+				readRes = &evs[i]
+			}
+		case "complete":
+			completeEv = &evs[i]
+		}
+	}
+	if bashRes == nil || !bashRes.IsError || !strings.Contains(bashRes.Output, "plan mode denies mutating tools") {
+		t.Fatalf("expected bash to be denied in plan mode, got %+v", bashRes)
+	}
+	if readRes == nil || readRes.IsError || !strings.Contains(readRes.Output, "file body") {
+		t.Fatalf("expected read in same round to succeed (not be poisoned by bash denial), got %+v", readRes)
+	}
+	if completeEv == nil || completeEv.Reason != schema.CompleteDone {
+		t.Fatalf("expected normal completion after continuing round, got %+v", completeEv)
+	}
+}
+
+func TestHarnessCompositionAndTurnVersion(t *testing.T) {
+	env, dir := newEnv(t)
+	hDir := filepath.Join(dir, ".affer", "harness")
+	if err := os.MkdirAll(filepath.Join(hDir, "models"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(hDir, "tools.md"), []byte("TOOL RULE: prefer read before write"), 0o644)
+	_ = os.WriteFile(filepath.Join(hDir, "models", "test.md"), []byte("TEST FAMILY HINT"), 0o644)
+
+	cp := &capturingPlanProvider{
+		fakeProvider: fakeProvider{
+			scripts: [][]schema.AiEvent{textScript("ok")},
+		},
+	}
+	env.ag.opts.ResolveProvider = resolver(cp)
+	env.ag.opts.HarnessLoader = func() *harness.Spec {
+		return harness.Load("", hDir)
+	}
+
+	ch, err := env.ag.RunSession(context.Background(), "s1", "hello harness", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = drain(t, ch)
+
+	if len(cp.reqs) == 0 {
+		t.Fatalf("expected captured request")
+	}
+	sys := cp.reqs[0].System
+	if !strings.Contains(sys, "You are affer") || !strings.Contains(sys, "TOOL RULE") || !strings.Contains(sys, "TEST FAMILY HINT") {
+		t.Fatalf("composed harness system prompt missing expected sections:\n%s", sys)
+	}
+
+	wantVer := harness.Load("", hDir).Version
+	turns, err := env.st.ListTurns("s1", 10, 0)
+	if err != nil || len(turns.Turns) != 1 {
+		t.Fatalf("ListTurns err=%v turns=%+v", err, turns)
+	}
+	if turns.Turns[0].HarnessVersion != wantVer {
+		t.Fatalf("turn HarnessVersion = %q, want %q", turns.Turns[0].HarnessVersion, wantVer)
+	}
+	sess, err := env.st.GetSession("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.HarnessVersion != wantVer {
+		t.Fatalf("session HarnessVersion = %q, want %q", sess.HarnessVersion, wantVer)
+	}
 }

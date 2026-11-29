@@ -2,11 +2,17 @@ package tui
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"os/user"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/checkpoint"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	tea "github.com/charmbracelet/bubbletea"
@@ -14,12 +20,14 @@ import (
 )
 
 // appVersion matches the CLI version banner.
-const appVersion = "0.2.0"
+const appVersion = "0.0.1"
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// defaultWidth is the fallback render width before a WindowSizeMsg.
-const defaultWidth = 100
+const (
+	defaultWidth  = 100
+	defaultHeight = 24
+)
 
 var userNameOnce sync.Once
 var userName string
@@ -45,22 +53,98 @@ type spinnerTickMsg struct{}
 // uiRequestMsg carries a permission/ask prompt into the loop.
 type uiRequestMsg struct{ req uiRequest }
 
-// model is the Bubble Tea model wrapping App.
-type model struct {
-	app      *App
-	evCh     <-chan schema.AgentEvent // active run's event channel, nil if idle
-	spinner  int
-	width    int
-	runStart time.Time // current run's start, zero when idle
-	confirm  bool      // ctrl+c quit confirmation pending
-	req      *uiRequestMsg
-	quitting bool
+type editorDoneMsg struct {
+	content string
+	err     error
 }
 
-func newModel(app *App) model { return model{app: app, width: defaultWidth} }
+type compactDoneMsg struct {
+	err error
+}
+
+type diffDoneMsg struct {
+	report DiffReport
+}
+
+func compactSessionCmd(app *App) tea.Cmd {
+	if app == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return compactDoneMsg{err: app.CompactSession()}
+	}
+}
+
+func diffCmd(app *App) tea.Cmd {
+	if app == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		return diffDoneMsg{report: app.CollectDiff()}
+	}
+}
+
+// model is the Bubble Tea model wrapping App.
+type model struct {
+	app            *App
+	evCh           <-chan schema.AgentEvent // active run's event channel, nil if idle
+	spinner        int
+	width          int
+	height         int
+	scrollOffset   int // lines scrolled up from bottom (0 = follow latest)
+	cursor         int // rune offset inside m.app.Input
+	history        []string
+	histIdx        int // -1 when not browsing history
+	askBuf         string
+	runStart       time.Time // current run's start, zero when idle
+	confirm        bool      // ctrl+c quit confirmation pending
+	req            *uiRequestMsg
+	renderCache    *RenderCache
+	quitting       bool
+	slashIdx       int
+	slashDismissed bool
+	modal          modalKind
+	modalQuery     string
+	modalIdx       int
+	modalScroll    int
+	connectTarget      string
+	connectKeyBuf      string
+	themeBackup        string
+	sessionAllProjects bool
+	renameTarget       string
+	renameBuf          string
+	infoKind           string
+	rewindMode         checkpoint.RewindMode
+	vimNormal          bool
+	vimPending         string
+	diffReport         DiffReport
+	diffFileIdx        int
+	diffScroll         int
+	diffHoriz          int
+	diffSideTop        int
+	diffSingle         bool
+	diffShowHelp       bool
+}
+
+func newModel(app *App) model {
+	if app != nil {
+		app.submitAsync = func(text string) {
+			app.mu.Lock()
+			app.pendingSubmit = text
+			app.mu.Unlock()
+		}
+	}
+	return model{
+		app:         app,
+		width:       defaultWidth,
+		height:      defaultHeight,
+		histIdx:     -1,
+		renderCache: NewRenderCache(),
+	}
+}
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(waitRequest(m.app.reqCh), spinnerTick())
+	return tea.Batch(waitRequest(m.app.reqCh), spinnerTick(), refreshCatalogCmd(m.app))
 }
 
 func spinnerTick() tea.Cmd {
@@ -92,7 +176,7 @@ func pumpEvents(ch <-chan schema.AgentEvent) tea.Cmd {
 func (m *model) startRun(text string) tea.Cmd {
 	evCh, ok := m.app.SubmitPrompt(text)
 	if !ok {
-		m.app.Print("a generation is already running")
+		m.app.Print("a generation is already running — press Esc or Ctrl+C to interrupt")
 		return nil
 	}
 	m.evCh = evCh
@@ -103,31 +187,313 @@ func (m *model) startRun(text string) tea.Cmd {
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+		}
+		m.clampScroll()
 		return m, nil
 	case spinnerTickMsg:
 		m.spinner = (m.spinner + 1) % len(spinnerFrames)
 		return m, spinnerTick()
+	case catalogRefreshedMsg:
+		return m, nil
+	case compactDoneMsg:
+		if msg.err != nil {
+			m.app.Print("compact failed: " + msg.err.Error())
+		} else {
+			m.app.Print("context compacted: older turns replaced with a summary")
+		}
+		m.clampScroll()
+		return m, nil
+	case diffDoneMsg:
+		if len(msg.report.Files) == 0 {
+			if m.modal == modalDiff {
+				m.modal = modalNone
+			}
+			m.app.Print(msg.report.FormatSummary())
+			m.clampScroll()
+			return m, nil
+		}
+		m.diffReport = msg.report
+		if m.diffFileIdx >= len(msg.report.Files) || m.diffFileIdx < 0 {
+			m.diffFileIdx = 0
+		}
+		if m.modal != modalDiff {
+			m.diffScroll = 0
+			m.diffHoriz = 0
+			m.diffSideTop = 0
+			m.diffSingle = false
+			m.diffShowHelp = false
+			m.modal = modalDiff
+		} else {
+			m.scrollDiffBy(0)
+		}
+		return m, nil
+	case editorDoneMsg:
+		if msg.err != nil {
+			m.app.Print("editor failed: " + msg.err.Error())
+			return m, nil
+		}
+		trimmed := strings.TrimRight(msg.content, "\r\n")
+		m.setInput(trimmed, len([]rune(trimmed)))
+		m.app.Print("loaded prompt from external editor")
+		return m, nil
 	case agentEventMsg:
 		m.app.VM.Apply(schema.AgentEvent(msg))
+		m.clampScroll()
 		return m, pumpEvents(m.evCh)
 	case agentDoneMsg:
 		m.evCh = nil
 		m.runStart = time.Time{}
+		m.clampScroll()
 		return m, nil
 	case uiRequestMsg:
+		m.askBuf = ""
 		m.req = &msg
 		return m, waitRequest(m.app.reqCh)
+	case tea.MouseMsg:
+		if m.modal == modalDiff {
+			switch msg.Button {
+			case tea.MouseButtonWheelUp:
+				m.scrollDiffBy(-3)
+			case tea.MouseButtonWheelDown:
+				m.scrollDiffBy(3)
+			}
+			return m, nil
+		}
+		if m.modal != modalNone {
+			switch msg.Button {
+			case tea.MouseButtonWheelUp:
+				m.moveModalIdx(-1)
+			case tea.MouseButtonWheelDown:
+				m.moveModalIdx(1)
+			}
+			return m, nil
+		}
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollBy(3)
+		case tea.MouseButtonWheelDown:
+			m.scrollBy(-3)
+		}
+		return m, nil
 	case tea.KeyMsg:
 		return m.handleKey(msg)
 	}
 	return m, nil
 }
 
+func (m model) scrollStep() int {
+	step := m.height / 2
+	if step < 3 {
+		step = 3
+	}
+	return step
+}
+
+func (m *model) scrollBy(delta int) {
+	m.scrollOffset += delta
+	m.clampScroll()
+}
+
+func (m *model) clampScroll() {
+	if m.scrollOffset <= 0 {
+		m.scrollOffset = 0
+		return
+	}
+	maxOff := m.maxScroll()
+	if m.scrollOffset > maxOff {
+		m.scrollOffset = maxOff
+	}
+}
+
+func (m model) maxScroll() int {
+	if m.height <= 0 {
+		return 0
+	}
+	lines, vpH, _ := m.layoutParts()
+	if len(lines) <= vpH {
+		return 0
+	}
+	return len(lines) - vpH
+}
+
+func (m *model) setInput(s string, cursor int) {
+	runes := []rune(s)
+	if cursor < 0 {
+		cursor = 0
+	}
+	if cursor > len(runes) {
+		cursor = len(runes)
+	}
+	if m.app.Input != s {
+		m.slashDismissed = false
+		m.slashIdx = 0
+	}
+	m.app.Input = s
+	m.cursor = cursor
+}
+
+func (m model) executeSlash(text string) (tea.Model, tea.Cmd) {
+	return m.executeSlashWithDraft(text, m.app.Input)
+}
+
+func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd) {
+	p := ParseInput(text)
+	if p.Kind != InputSlash {
+		if m.app.IsRunning() {
+			return m, nil
+		}
+		m.app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: p.Text})
+		return m, m.startRun(p.Text)
+	}
+	if p.Name == "compact" && !m.app.IsRunning() {
+		m.app.Print("compacting session context…")
+		m.clampScroll()
+		return m, compactSessionCmd(m.app)
+	}
+	if p.Name == "diff" {
+		m.clampScroll()
+		return m, diffCmd(m.app)
+	}
+
+	m.app.mu.Lock()
+	prevSession := m.app.sessionID
+	m.app.exitReq = false
+	m.app.pendingSubmit = ""
+	m.app.pendingModal = ""
+	m.app.pendingEditor = false
+	m.app.mu.Unlock()
+
+	Dispatch(p, m.app)
+
+	m.app.mu.Lock()
+	sessionChanged := m.app.sessionID != prevSession
+	exiting := m.app.exitReq
+	queued := m.app.pendingSubmit
+	modalReq := m.app.pendingModal
+	editorReq := m.app.pendingEditor
+	m.app.pendingSubmit = ""
+	m.app.pendingModal = ""
+	m.app.pendingEditor = false
+	m.app.mu.Unlock()
+	if sessionChanged {
+		m.renderCache = NewRenderCache()
+		m.scrollOffset = 0
+	}
+
+	if exiting {
+		m.quitting = true
+		return m, tea.Quit
+	}
+	if editorReq {
+		seed := strings.TrimSpace(p.Args)
+		if seed == "" && strings.TrimSpace(prevDraft) != "" && ParseInput(prevDraft).Name != "editor" {
+			seed = prevDraft
+		}
+		return m, openExternalEditorCmd(seed)
+	}
+	if !m.app.VimMode() {
+		m.vimNormal = false
+		m.vimPending = ""
+	}
+	switch {
+	case modalReq == "model":
+		m.openModal(modalModel)
+		return m, refreshCatalogCmd(m.app)
+	case modalReq == "connect":
+		m.openModal(modalConnect)
+		return m, nil
+	case modalReq == "theme":
+		m.openModal(modalTheme)
+		return m, nil
+	case modalReq == "session":
+		m.openModal(modalSession)
+		return m, nil
+	case modalReq == "commands":
+		m.openModal(modalCommands)
+		return m, nil
+	case modalReq == "help":
+		m.openModal(modalHelp)
+		return m, nil
+	case modalReq == "doctor":
+		m.openModal(modalDoctor)
+		return m, nil
+	case modalReq == "permissions":
+		m.openModal(modalPermissions)
+		return m, nil
+	case modalReq == "rewind":
+		m.openModal(modalRewind)
+		return m, nil
+	case strings.HasPrefix(modalReq, "info:"):
+		m.infoKind = strings.TrimPrefix(modalReq, "info:")
+		m.openModal(modalInfo)
+		return m, nil
+	}
+	if queued != "" {
+		if m.app.IsRunning() {
+			if qi, err := m.app.EnqueuePrompt(queued); err == nil && qi != nil {
+				m.app.Print(fmt.Sprintf("queued prompt %s (rev=%d)", qi.ID, qi.Revision))
+			} else {
+				m.app.Print("response still running — press Esc or Ctrl+C to interrupt")
+			}
+			return m, nil
+		}
+		m.app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: queued})
+		return m, m.startRun(queued)
+	}
+	m.clampScroll()
+	return m, nil
+}
+
+func (m *model) queueCurrentInput() {
+	raw := strings.TrimSpace(m.app.Input)
+	if raw == "" {
+		return
+	}
+	p := ParseInput(raw)
+	if p.Kind != InputSlash {
+		qi, err := m.app.EnqueuePrompt(p.Text)
+		if err != nil {
+			m.app.Print("queue failed: " + err.Error())
+			return
+		}
+		m.setInput("", 0)
+		m.histIdx = -1
+		m.app.Print(fmt.Sprintf("queued prompt %s (%d pending)", previewLine(p.Text, 48), max(1, m.app.QueuedCount())))
+		_ = qi
+		return
+	}
+	spec, ok := FindCommandSpec(m.app, p.Name)
+	if ok && !spec.Queueable {
+		m.app.Print(fmt.Sprintf("cannot queue /%s while response is running", spec.Name))
+		return
+	}
+	if !ok {
+		if _, found := m.app.RunCustomCommand(p.Name, p.Args); !found {
+			m.app.Print("unknown command: /" + p.Name)
+			return
+		}
+	}
+	m.setInput("", 0)
+	m.histIdx = -1
+	Dispatch(p, m.app)
+}
+
 func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.modal != modalNone {
+		return m.handleModalKey(msg)
+	}
 	if m.req != nil {
 		return m.handlePromptKey(msg)
 	}
+	if m.app.VimMode() && m.vimNormal {
+		return m.handleVimNormalKey(msg)
+	}
+	matches := m.slashMatches()
 	switch msg.String() {
 	case "ctrl+c":
 		if m.app.IsRunning() {
@@ -141,46 +507,236 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.confirm = true
 		return m, nil
-	case "ctrl+d", "esc":
+	case "ctrl+d":
 		if m.app.IsRunning() {
 			m.app.Interrupt()
 			return m, nil
 		}
 		m.quitting = true
 		return m, tea.Quit
+	case "esc":
+		if m.app.IsRunning() {
+			m.app.Interrupt()
+			return m, nil
+		}
+		if len(matches) > 0 {
+			m.slashDismissed = true
+			return m, nil
+		}
+		if m.app.VimMode() {
+			m.vimNormal = true
+			m.vimPending = ""
+			if m.cursor > 0 && m.cursor == len([]rune(m.app.Input)) {
+				m.cursor--
+			}
+			return m, nil
+		}
+		m.scrollOffset = 0
+		return m, nil
+	case "ctrl+p", "ctrl+k":
+		m.openModal(modalCommands)
+		return m, nil
+	case "f2", "alt+m":
+		m.openModal(modalModel)
+		return m, refreshCatalogCmd(m.app)
+	case "ctrl+t":
+		m.openModal(modalTheme)
+		return m, nil
+	case "shift+tab":
+		next := m.app.CyclePermMode()
+		m.app.Print("permission mode: " + ModeLabel(next))
+		return m, nil
 	case "ctrl+o":
 		vm := m.app.VM
-		for i := len(vm.Messages) - 1; i >= 0; i-- {
-			mm := vm.Messages[i]
+		hasCollapsible := false
+		expand := false
+		for _, mm := range vm.Messages {
 			if mm.Thinking != nil {
-				mm.Thinking.Expanded = !mm.Thinking.Expanded
-				break
+				hasCollapsible = true
+				if !mm.Thinking.Expanded {
+					expand = true
+				}
+			}
+			for _, r := range mm.ToolRows {
+				hasCollapsible = true
+				if !r.Expanded {
+					expand = true
+				}
 			}
 		}
+		if hasCollapsible {
+			for _, mm := range vm.Messages {
+				if mm.Thinking != nil {
+					mm.Thinking.Expanded = expand
+				}
+				for _, r := range mm.ToolRows {
+					r.Expanded = expand
+				}
+			}
+		}
+		m.clampScroll()
+		return m, nil
+	case "pgup", "ctrl+u", "shift+up":
+		m.scrollBy(m.scrollStep())
+		return m, nil
+	case "pgdown", "shift+down":
+		m.scrollBy(-m.scrollStep())
+		return m, nil
+	case "up":
+		if len(matches) > 0 {
+			m.slashIdx--
+			m.clampSlashIdx(matches)
+			return m, nil
+		}
+		if len(m.history) == 0 || (m.app.Input != "" && m.histIdx < 0) {
+			return m, nil
+		}
+		if m.histIdx < 0 {
+			m.histIdx = len(m.history) - 1
+		} else if m.histIdx > 0 {
+			m.histIdx--
+		}
+		entry := m.history[m.histIdx]
+		m.setInput(entry, len([]rune(entry)))
+		return m, nil
+	case "down":
+		if len(matches) > 0 {
+			m.slashIdx++
+			m.clampSlashIdx(matches)
+			return m, nil
+		}
+		if m.histIdx < 0 {
+			return m, nil
+		}
+		if m.histIdx < len(m.history)-1 {
+			m.histIdx++
+			entry := m.history[m.histIdx]
+			m.setInput(entry, len([]rune(entry)))
+		} else {
+			m.histIdx = -1
+			m.setInput("", 0)
+		}
+		return m, nil
+	case "left":
+		if m.cursor > 0 {
+			m.cursor--
+		}
+		return m, nil
+	case "right":
+		if m.cursor < len([]rune(m.app.Input)) {
+			m.cursor++
+		}
+		return m, nil
+	case "home", "ctrl+a":
+		m.cursor = 0
+		return m, nil
+	case "end", "ctrl+e":
+		m.cursor = len([]rune(m.app.Input))
+		return m, nil
+	case "tab":
+		if len(matches) > 0 {
+			m.clampSlashIdx(matches)
+			sel := matches[m.slashIdx]
+			if sel.IsArg && sel.Fill != "" {
+				m.setInput(sel.Fill, len([]rune(sel.Fill)))
+				m.slashDismissed = true
+				return m, nil
+			}
+			next := sel.Name + " "
+			name := strings.TrimPrefix(sel.Name, "/")
+			keepOpen := false
+			if sp, ok := FindCommandSpec(m.app, name); ok && sp.CompleteArg != nil {
+				keepOpen = true
+			}
+			m.setInput(next, len([]rune(next)))
+			m.slashDismissed = !keepOpen
+			return m, nil
+		}
+		if m.app.IsRunning() && strings.TrimSpace(m.app.Input) != "" {
+			m.queueCurrentInput()
+		}
+		return m, nil
+	case "shift+enter", "alt+enter":
+		runes := []rune(m.app.Input)
+		if m.cursor > len(runes) {
+			m.cursor = len(runes)
+		}
+		updated := string(runes[:m.cursor]) + "\n" + string(runes[m.cursor:])
+		m.setInput(updated, m.cursor+1)
 		return m, nil
 	case "enter":
 		m.confirm = false
+		if len(matches) > 0 {
+			m.clampSlashIdx(matches)
+			sel := matches[m.slashIdx]
+			if sel.IsArg && sel.Fill != "" {
+				m.setInput("", 0)
+				m.histIdx = -1
+				m.history = append(m.history, sel.Fill)
+				m.scrollOffset = 0
+				return m.executeSlashWithDraft(sel.Fill, "")
+			}
+			name := strings.TrimPrefix(sel.Name, "/")
+			if commandNeedsArg(name) {
+				next := sel.Name + " "
+				keepOpen := false
+				if sp, ok := FindCommandSpec(m.app, name); ok && sp.CompleteArg != nil {
+					keepOpen = true
+				}
+				m.setInput(next, len([]rune(next)))
+				m.slashDismissed = !keepOpen
+				return m, nil
+			}
+			prevDraft := m.app.Input
+			m.setInput("", 0)
+			m.histIdx = -1
+			m.history = append(m.history, sel.Name)
+			m.scrollOffset = 0
+			return m.executeSlashWithDraft(sel.Name, prevDraft)
+		}
 		text := m.app.Input
-		m.app.Input = ""
 		if strings.TrimSpace(text) == "" {
+			m.setInput("", 0)
+			m.histIdx = -1
 			return m, nil
 		}
-		p := ParseInput(text)
-		if p.Kind == InputSlash {
-			Dispatch(p, m.app)
+		// Block sending another chat message while a response is still running,
+		// preserving any draft text typed in the composer.
+		if p := ParseInput(text); p.Kind != InputSlash && m.app.IsRunning() {
 			return m, nil
 		}
-		m.app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: p.Text})
-		return m, m.startRun(p.Text)
+		m.setInput("", 0)
+		m.histIdx = -1
+		m.history = append(m.history, text)
+		m.scrollOffset = 0
+		return m.executeSlashWithDraft(text, text)
 	case "backspace":
-		if s := m.app.Input; s != "" {
-			r := []rune(s)
-			m.app.Input = string(r[:len(r)-1])
+		runes := []rune(m.app.Input)
+		if m.cursor > len(runes) {
+			m.cursor = len(runes)
+		}
+		if m.cursor > 0 {
+			updated := string(runes[:m.cursor-1]) + string(runes[m.cursor:])
+			m.setInput(updated, m.cursor-1)
+		}
+		return m, nil
+	case "delete":
+		runes := []rune(m.app.Input)
+		if m.cursor < len(runes) {
+			updated := string(runes[:m.cursor]) + string(runes[m.cursor+1:])
+			m.setInput(updated, m.cursor)
 		}
 		return m, nil
 	default:
-		if len(msg.Runes) > 0 {
-			m.app.Input += string(msg.Runes)
+		if ins := sanitizedKeyText(msg, true); ins != "" {
+			m.histIdx = -1
+			runes := []rune(m.app.Input)
+			if m.cursor > len(runes) {
+				m.cursor = len(runes)
+			}
+			insRunes := []rune(ins)
+			updated := string(runes[:m.cursor]) + ins + string(runes[m.cursor:])
+			m.setInput(updated, m.cursor+len(insRunes))
 		}
 		return m, nil
 	}
@@ -201,45 +757,174 @@ func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.req = nil
 			req.req.reply <- uiReply{tier: permissions.TierDeny}
 		default:
-			// Any other key is ignored — the prompt stays up. Silently
-			// denying on a stray keypress loses the user's tool call.
 			return m, nil
 		}
 	case "ask":
-		m.req = nil
-		if msg.String() == "esc" {
+		switch msg.String() {
+		case "esc", "ctrl+c":
+			m.req = nil
+			m.askBuf = ""
 			req.req.reply <- uiReply{abort: true}
-		} else if len(msg.Runes) > 0 {
-			req.req.reply <- uiReply{answer: string(msg.Runes)}
-		} else {
-			req.req.reply <- uiReply{answer: ""}
+		case "enter":
+			ans := strings.TrimSpace(m.askBuf)
+			m.req = nil
+			m.askBuf = ""
+			req.req.reply <- uiReply{answer: ans}
+		case "backspace":
+			if r := []rune(m.askBuf); len(r) > 0 {
+				m.askBuf = string(r[:len(r)-1])
+			}
+		default:
+			if ins := sanitizedKeyText(msg, false); ins != "" {
+				m.askBuf += ins
+			}
 		}
 	}
 	return m, nil
 }
 
-func (m model) View() string {
+func (m model) renderFooter(maxScrollOff int) string {
 	t := m.app.Theme
-	var b strings.Builder
-
-	// Welcome banner on the first render, before any messages.
-	if len(m.app.VM.Messages) == 0 {
-		b.WriteString(m.renderBanner(t) + "\n\n")
-	}
-
-	b.WriteString(RenderConversation(m.app.VM, t, m.width, spinnerFrames[m.spinner]))
+	running := m.app.IsRunning()
+	var footBuf strings.Builder
+	// Keep one blank breathing line between transcript content and footer controls.
+	footBuf.WriteString("\n")
 	if s := RenderStatus(m.app.VM, t, m.elapsed()); s != "" {
-		b.WriteString(s + "\n")
+		footBuf.WriteString(s + "\n")
 	}
 	if m.req != nil {
-		b.WriteString(m.renderRequestPrompt() + "\n\n")
+		footBuf.WriteString(m.renderRequestPrompt() + "\n")
 	}
-	if m.confirm && !m.app.IsRunning() {
-		b.WriteString(t.Error.Render("press Ctrl+C again to quit") + "\n")
+	if m.confirm && !running {
+		footBuf.WriteString(t.Error.Render("press Ctrl+C again to quit") + "\n")
 	}
-	b.WriteString("\n")
-	b.WriteString(RenderPrompt(m.app.Input, t, m.width, m.app.ModelRef(), m.app.PermMode()))
-	return b.String()
+	if m.scrollOffset > 0 && maxScrollOff > 0 {
+		clamped := min(m.scrollOffset, maxScrollOff)
+		footBuf.WriteString(t.Dim.Render(fmt.Sprintf("↑ scrolled %d / %d lines (pgdn/esc to return)", clamped, maxScrollOff)) + "\n")
+	}
+	if matches := m.slashMatches(); len(matches) > 0 {
+		m.clampSlashIdx(matches)
+		footBuf.WriteString(renderSlashPopup(matches, m.slashIdx, m.width, t) + "\n")
+		if running {
+			footBuf.WriteString(RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()) + "\n")
+		}
+	} else if m.hasNoSlashMatchPopup() {
+		footBuf.WriteString(renderNoMatchSlashPopup(m.width, t) + "\n")
+		if running {
+			footBuf.WriteString(RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()) + "\n")
+		}
+	} else {
+		if running {
+			footBuf.WriteString(RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()) + "\n")
+		}
+		footBuf.WriteString("\n")
+	}
+
+	curProv, _ := ai.ParseModelRef(m.app.ModelRef())
+	hasAuth := m.app.HasProviderAuth(curProv)
+	vimTag := ""
+	if m.app.VimMode() {
+		if m.vimNormal {
+			vimTag = "NORMAL"
+		} else {
+			vimTag = "INSERT"
+		}
+	}
+	footBuf.WriteString(renderComposer(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, vimTag))
+	return footBuf.String()
+}
+
+func (m model) layoutParts() (bodyLines []string, vpH int, footStr string) {
+	t := m.app.Theme
+	var topBuf strings.Builder
+	// Keep the welcome banner at the top of the scrollable transcript so
+	// scrolling up always reaches the header cleanly.
+	topBuf.WriteString(m.renderBanner(t))
+	conv := RenderConversationCached(m.app.VM, t, m.width, spinnerFrames[m.spinner], m.renderCache, m.app.IsRawMode(), m.app.IsThinkingHidden())
+	if conv != "" {
+		topBuf.WriteString("\n\n")
+		topBuf.WriteString(conv)
+	}
+	bodyStr := strings.TrimSuffix(topBuf.String(), "\n")
+	if bodyStr != "" {
+		bodyLines = strings.Split(bodyStr, "\n")
+	}
+
+	// Pass 1: measure footer height without scroll notice, then compute exact maxScroll.
+	footNoScroll := m.renderFooter(0)
+	footLines := strings.Count(footNoScroll, "\n") + 1
+	vpH = m.height - footLines
+	if vpH < 3 {
+		vpH = 3
+	}
+	maxOff := max(0, len(bodyLines)-vpH)
+
+	// Pass 2: if scrolled and scrollable, include the scroll status line and adjust vpH by 1.
+	if m.scrollOffset > 0 && maxOff > 0 {
+		footStr = m.renderFooter(maxOff)
+		footLines = strings.Count(footStr, "\n") + 1
+		vpH = m.height - footLines
+		if vpH < 3 {
+			vpH = 3
+		}
+	} else {
+		footStr = footNoScroll
+	}
+	return bodyLines, vpH, footStr
+}
+
+func (m model) View() string {
+	if m.modal == modalDiff {
+		return m.renderDiffViewer()
+	}
+	t := m.app.Theme
+	lines, vpH, footStr := m.layoutParts()
+
+	var bodyStr string
+	if m.height > 0 {
+		if len(lines) > vpH {
+			maxOff := len(lines) - vpH
+			off := m.scrollOffset
+			if off > maxOff {
+				off = maxOff
+			}
+			if off < 0 {
+				off = 0
+			}
+			end := len(lines) - off
+			start := end - vpH
+			if start < 0 {
+				start = 0
+			}
+			bodyStr = strings.Join(lines[start:end], "\n")
+		} else {
+			// Pad between body and footer so the composer stays docked at the bottom.
+			padLines := vpH - len(lines)
+			bodyStr = strings.Join(lines, "\n")
+			if padLines > 0 {
+				bodyStr += strings.Repeat("\n", padLines)
+			}
+		}
+	} else {
+		bodyStr = strings.Join(lines, "\n")
+	}
+
+	base := footStr
+	if bodyStr != "" {
+		base = bodyStr + "\n" + footStr
+	}
+
+	if m.modal != modalNone {
+		modalBox := m.renderModalBox()
+		return compositeModal(base, modalBox, m.width, m.height, t)
+	}
+	return base
+}
+
+func (m model) hasNoSlashMatchPopup() bool {
+	return m.modal == modalNone && m.req == nil && !m.slashDismissed &&
+		len(m.app.Input) > 1 && strings.HasPrefix(m.app.Input, "/") &&
+		!strings.ContainsAny(m.app.Input, " \t\n")
 }
 
 func (m model) elapsed() time.Duration {
@@ -269,14 +954,229 @@ func (m model) renderRequestPrompt() string {
 	r := m.req.req
 	switch r.kind {
 	case "permission":
-		return t.Error.Render(fmt.Sprintf("allow %s? (y)es / (n)o / (a)lways — %s",
-			r.call.Tool, r.preview))
+		body := fmt.Sprintf("Allow %s? — %s", r.call.Tool, r.preview)
+		return renderRequestCard(
+			"Permission required",
+			r.call.Tool,
+			body,
+			"",
+			"Allow once y   Always allow a   Deny n / esc",
+			m.width,
+			t,
+		)
 	case "ask":
 		q := r.question
-		opts := strings.Join(q.Options, "/")
-		return t.Accent.Render(q.Header + ": " + q.Question + " (" + opts + ")")
+		opts := strings.Join(q.Options, " / ")
+		body := q.Question
+		if opts != "" {
+			body += " (" + opts + ")"
+		}
+		header := q.Header
+		if header == "" {
+			header = "Question"
+		}
+		return renderRequestCard(
+			"Input requested",
+			header,
+			body,
+			"> "+m.askBuf+"▏",
+			"Submit enter   Cancel esc",
+			m.width,
+			t,
+		)
 	}
 	return ""
 }
 
 var _ = lipgloss.NewStyle
+
+func (m model) handleVimNormalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	runes := []rune(m.app.Input)
+	switch key {
+	case "ctrl+c", "ctrl+d", "ctrl+p", "ctrl+k", "f2", "alt+m", "ctrl+t", "shift+tab", "ctrl+o", "pgup", "pgdown", "enter":
+		// Delegate global shortcuts and enter submission to standard handler.
+		m.vimPending = ""
+		m.vimNormal = false
+		next, cmd := m.handleKey(msg)
+		if key == "enter" && m.app.IsRunning() && ParseInput(m.app.Input).Kind != InputSlash {
+			nm := next.(model)
+			nm.vimNormal = true
+			return nm, cmd
+		}
+		if key != "enter" && key != "ctrl+p" && key != "ctrl+k" && key != "f2" && key != "alt+m" && key != "ctrl+t" {
+			nm := next.(model)
+			nm.vimNormal = true
+			return nm, cmd
+		}
+		return next, cmd
+	case "esc":
+		m.vimPending = ""
+		if m.app.IsRunning() {
+			m.app.Interrupt()
+			return m, nil
+		}
+		m.scrollOffset = 0
+		return m, nil
+	case "i":
+		m.vimNormal = false
+		m.vimPending = ""
+		return m, nil
+	case "I":
+		m.cursor = 0
+		m.vimNormal = false
+		m.vimPending = ""
+		return m, nil
+	case "a":
+		if m.cursor < len(runes) {
+			m.cursor++
+		}
+		m.vimNormal = false
+		m.vimPending = ""
+		return m, nil
+	case "A":
+		m.cursor = len(runes)
+		m.vimNormal = false
+		m.vimPending = ""
+		return m, nil
+	case "h", "left":
+		m.vimPending = ""
+		if m.cursor > 0 {
+			m.cursor--
+		}
+		return m, nil
+	case "l", "right":
+		m.vimPending = ""
+		if m.cursor < len(runes) {
+			m.cursor++
+		}
+		return m, nil
+	case "0", "^":
+		m.vimPending = ""
+		m.cursor = 0
+		return m, nil
+	case "$":
+		m.vimPending = ""
+		m.cursor = len(runes)
+		return m, nil
+	case "w":
+		m.vimPending = ""
+		i := m.cursor
+		for i < len(runes) && !unicode.IsSpace(runes[i]) {
+			i++
+		}
+		for i < len(runes) && unicode.IsSpace(runes[i]) {
+			i++
+		}
+		m.cursor = i
+		return m, nil
+	case "b":
+		m.vimPending = ""
+		i := m.cursor
+		if i > 0 {
+			i--
+		}
+		for i > 0 && unicode.IsSpace(runes[i]) {
+			i--
+		}
+		for i > 0 && !unicode.IsSpace(runes[i-1]) {
+			i--
+		}
+		m.cursor = i
+		return m, nil
+	case "x":
+		m.vimPending = ""
+		if m.cursor < len(runes) {
+			updated := string(runes[:m.cursor]) + string(runes[m.cursor+1:])
+			m.setInput(updated, m.cursor)
+		}
+		return m, nil
+	case "d":
+		if m.vimPending == "d" {
+			m.vimPending = ""
+			m.setInput("", 0)
+			return m, nil
+		}
+		m.vimPending = "d"
+		return m, nil
+	case "c":
+		if m.vimPending == "c" {
+			m.vimPending = ""
+			m.setInput("", 0)
+			m.vimNormal = false
+			return m, nil
+		}
+		m.vimPending = "c"
+		return m, nil
+	case "k", "up":
+		m.vimPending = ""
+		if len(m.history) > 0 {
+			if m.histIdx < 0 {
+				m.histIdx = len(m.history) - 1
+			} else if m.histIdx > 0 {
+				m.histIdx--
+			}
+			entry := m.history[m.histIdx]
+			m.setInput(entry, len([]rune(entry)))
+		}
+		return m, nil
+	case "j", "down":
+		m.vimPending = ""
+		if m.histIdx >= 0 {
+			if m.histIdx < len(m.history)-1 {
+				m.histIdx++
+				entry := m.history[m.histIdx]
+				m.setInput(entry, len([]rune(entry)))
+			} else {
+				m.histIdx = -1
+				m.setInput("", 0)
+			}
+		}
+		return m, nil
+	default:
+		m.vimPending = ""
+		return m, nil
+	}
+}
+
+func openExternalEditorCmd(initial string) tea.Cmd {
+	editor := strings.TrimSpace(os.Getenv("VISUAL"))
+	if editor == "" {
+		editor = strings.TrimSpace(os.Getenv("EDITOR"))
+	}
+	if editor == "" {
+		if runtime.GOOS == "windows" {
+			editor = "notepad"
+		} else if _, err := exec.LookPath("nano"); err == nil {
+			editor = "nano"
+		} else {
+			editor = "vi"
+		}
+	}
+	f, err := os.CreateTemp("", "affer-prompt-*.md")
+	if err != nil {
+		return func() tea.Msg { return editorDoneMsg{err: err} }
+	}
+	tmpPath := f.Name()
+	if _, err := f.WriteString(initial); err != nil {
+		f.Close()
+		_ = os.Remove(tmpPath)
+		return func() tea.Msg { return editorDoneMsg{err: err} }
+	}
+	f.Close()
+
+	parts := strings.Fields(editor)
+	args := append(parts[1:], tmpPath)
+	c := exec.Command(parts[0], args...)
+	return tea.ExecProcess(c, func(execErr error) tea.Msg {
+		defer os.Remove(tmpPath)
+		if execErr != nil {
+			return editorDoneMsg{err: execErr}
+		}
+		data, rerr := os.ReadFile(tmpPath)
+		if rerr != nil {
+			return editorDoneMsg{err: rerr}
+		}
+		return editorDoneMsg{content: string(data)}
+	})
+}

@@ -28,17 +28,16 @@ func registerGlob(r *Registry) {
 		if pattern == "" {
 			return Result{IsErr: true, Output: "empty pattern"}
 		}
+		pattern = filepath.ToSlash(pattern)
 		var matches []string
 		err := pruneWalk(base, func(rel string, d os.DirEntry) error {
-			if d.IsDir() || len(matches) >= 100 {
+			if d.IsDir() {
 				return nil
 			}
-			ok, _ := doublestar.Match(pattern, rel)
-			if !ok {
-				ok, _ = doublestar.Match(pattern, d.Name())
-			}
+			slashRel := filepath.ToSlash(rel)
+			ok, _ := doublestar.Match(pattern, slashRel)
 			if ok {
-				matches = append(matches, base+"/"+rel)
+				matches = append(matches, filepath.ToSlash(filepath.Join(base, filepath.FromSlash(slashRel))))
 			}
 			return nil
 		})
@@ -47,8 +46,9 @@ func registerGlob(r *Registry) {
 		}
 		sort.Strings(matches)
 		note := ""
-		if len(matches) >= 100 {
-			note = fmt.Sprintf("\n[showing first 100 of >=100 matches]")
+		if len(matches) > 100 {
+			note = fmt.Sprintf("\n[showing first 100 of %d matches]", len(matches))
+			matches = matches[:100]
 		}
 		return Result{Output: strings.Join(matches, "\n") + note}
 	})
@@ -175,11 +175,13 @@ func registerGrep(r *Registry) {
 }
 
 func matchInclude(include, rel string) bool {
-	ok, _ := doublestar.Match(include, filepath.Base(rel))
-	if ok {
-		return true
+	inc := filepath.ToSlash(include)
+	slashRel := filepath.ToSlash(rel)
+	if strings.Contains(inc, "/") {
+		ok, _ := doublestar.Match(inc, slashRel)
+		return ok
 	}
-	ok, _ = doublestar.Match(include, rel)
+	ok, _ := doublestar.Match(inc, filepath.Base(slashRel))
 	return ok
 }
 
@@ -203,9 +205,9 @@ func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder,
 			if mode == "count" {
 				continue
 			}
-			// 400-char line cap
+			// 400-byte UTF-8-safe line cap
 			if len(line) > 400 {
-				line = line[:400] + "…"
+				line = utf8Prefix(line, 400) + "…"
 			}
 			fmt.Fprintf(out, "%s:%d:%s\n", display, i+1, line)
 		}
@@ -219,6 +221,13 @@ func registerLs(r *Registry) {
 		Params:      objSchema(map[string]any{"path": strP("directory"), "ignore": strP("comma-separated names to ignore")}),
 	}, func(ctx *Context, args map[string]any) Result {
 		root := absPath(ctx, argStr(args, "path"))
+		info, statErr := os.Stat(root)
+		if statErr != nil {
+			return Result{IsErr: true, Output: statErr.Error()}
+		}
+		if !info.IsDir() {
+			return Result{IsErr: true, Output: root + " is a file (use read)"}
+		}
 		ignore := map[string]bool{}
 		for _, n := range strings.Split(argStr(args, "ignore"), ",") {
 			if n = strings.TrimSpace(n); n != "" {
@@ -236,22 +245,26 @@ func registerLs(r *Registry) {
 			if err != nil {
 				return
 			}
-			sort.Slice(list, func(i, j int) bool {
-				if list[i].IsDir() != list[j].IsDir() {
-					return list[i].IsDir()
+			visible := make([]os.DirEntry, 0, len(list))
+			for _, e := range list {
+				if ignore[e.Name()] || skipDirs[e.Name()] || (strings.HasPrefix(e.Name(), ".") && e.Name() != ".github") {
+					continue
 				}
-				return list[i].Name() < list[j].Name()
+				visible = append(visible, e)
+			}
+			sort.Slice(visible, func(i, j int) bool {
+				if visible[i].IsDir() != visible[j].IsDir() {
+					return visible[i].IsDir()
+				}
+				return visible[i].Name() < visible[j].Name()
 			})
-			for i, e := range list {
+			for i, e := range visible {
 				if entries >= 1000 {
 					b.WriteString(prefix + "... [1000-entry cap]\n")
 					return
 				}
-				if ignore[e.Name()] || skipDirs[e.Name()] || (strings.HasPrefix(e.Name(), ".") && e.Name() != ".github") {
-					continue
-				}
 				entries++
-				connector, last := "├── ", i == len(list)-1
+				connector, last := "├── ", i == len(visible)-1
 				if last {
 					connector = "└── "
 				}

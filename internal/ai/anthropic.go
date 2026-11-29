@@ -28,10 +28,9 @@ func newAnthropicProvider(cfg ProviderConfig) *anthropicProvider {
 
 // Chat streams one anthropic /v1/messages completion.
 func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	p.model = req.Model
-	p.price = p.cfg.Models[req.Model]
+	price := p.cfg.Models[req.Model]
 
-	maxTok, errEv := p.precheck(req)
+	maxTok, errEv := p.precheck(req, price)
 	ch := make(chan schema.AiEvent, maxStreamEventSize)
 	if errEv != nil {
 		ch <- *errEv
@@ -51,7 +50,7 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (chan sch
 				return
 			}
 			endpoint := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/v1/messages"
-			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body)
+			resp, err := p.doWithRetry(ctx, newHTTPClient(), endpoint, p.headers(), body, req.OnRetry)
 			if err != nil {
 				emitError(ctx, ch, 0, "ai: anthropic: "+err.Error())
 				return
@@ -61,8 +60,10 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (chan sch
 				resp.Body.Close()
 				if adapt < maxOverflowAdapt && isOverflowBody(text) {
 					reported, _ := parseOverflowTokens(text)
-					max = p.adaptMaxTokens(max, reported)
-					continue
+					if nextMax, ok := p.adaptMaxTokens(max, reported, price); ok {
+						max = nextMax
+						continue
+					}
 				}
 				emitError(ctx, ch, resp.StatusCode, "ai: anthropic: "+resp.Status+": "+strings.TrimSpace(text))
 				return
@@ -73,9 +74,11 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (chan sch
 				emitError(ctx, ch, resp.StatusCode, "ai: anthropic: "+resp.Status+": "+strings.TrimSpace(text))
 				return
 			}
-			p.stream(ctx, resp.Body, ch)
+			p.stream(ctx, resp.Body, price, req.OnStatus, ch)
+			resp.Body.Close()
 			return
 		}
+		emitError(ctx, ch, http.StatusBadRequest, "ai: anthropic: context overflow retries exhausted")
 	}()
 	return ch, nil
 }
@@ -102,43 +105,54 @@ type anthropicToolAcc struct {
 }
 
 type anthropicStream struct {
-	p       *anthropicProvider
+	price   schema.ModelPrice
 	ctx     context.Context
 	ch      chan schema.AiEvent
-	cur     *anthropicToolAcc
+	blocks  map[int]*anthropicToolAcc
+	order   []int
 	usage   schema.Usage
 	stop    schema.StopReason
 	stopSet bool
 }
 
-func (p *anthropicProvider) stream(ctx context.Context, body io.Reader, ch chan schema.AiEvent) {
-	st := &anthropicStream{p: p, ctx: ctx, ch: ch}
-	sr := newSSEReader(body)
-	for {
-		payload, err := sr.Next()
-		if err != nil {
-			if err != io.EOF {
-				emitError(ctx, ch, 0, "ai: anthropic: stream read: "+err.Error())
-				return
-			}
-			break
-		}
-		if payload == "" {
-			continue
-		}
-		if !st.handle(payload) {
-			return
-		}
+func (p *anthropicProvider) stream(ctx context.Context, body io.ReadCloser, price schema.ModelPrice, onStatus func(string), ch chan schema.AiEvent) {
+	st := &anthropicStream{
+		price:  price,
+		ctx:    ctx,
+		ch:     ch,
+		blocks: map[int]*anthropicToolAcc{},
 	}
-	// Finalize any unterminated tool block.
-	if st.cur != nil {
-		st.finishTool()
+	aborted := false
+	err := readSSEStream(ctx, body, onStatus, func(payload string) bool {
+		if !st.handle(payload) {
+			aborted = true
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		emitError(ctx, ch, 0, "ai: anthropic: "+err.Error())
+		return
+	}
+	if aborted {
+		return
+	}
+	// Finalize any unterminated tool blocks in index order.
+	for _, idx := range st.order {
+		if acc := st.blocks[idx]; acc != nil {
+			st.finishTool(idx)
+		}
 	}
 	if !st.stopSet {
 		emitEnd(ctx, ch, schema.StopTruncated)
 		return
 	}
 	emitEnd(ctx, ch, st.stop)
+}
+
+func strFromAny(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 func (st *anthropicStream) handle(payload string) bool {
@@ -148,9 +162,9 @@ func (st *anthropicStream) handle(payload string) bool {
 	}
 	switch ev["type"] {
 	case "error":
-		msg := fmt.Sprint(ev["message"])
+		msg := strFromAny(ev["message"])
 		if m, ok := ev["error"].(map[string]any); ok {
-			msg = fmt.Sprint(m["message"])
+			msg = strFromAny(m["message"])
 		}
 		emitError(st.ctx, st.ch, http.StatusInternalServerError, "ai: anthropic: "+msg)
 		return false
@@ -164,34 +178,49 @@ func (st *anthropicStream) handle(payload string) bool {
 			}
 		}
 	case "content_block_start":
+		idx := intFromAny(ev["index"])
 		if cb, ok := ev["content_block"].(map[string]any); ok && cb["type"] == "tool_use" {
-			st.cur = &anthropicToolAcc{
-				id:   fmt.Sprint(cb["id"]),
-				name: fmt.Sprint(cb["name"]),
+			st.blocks[idx] = &anthropicToolAcc{
+				id:   strFromAny(cb["id"]),
+				name: strFromAny(cb["name"]),
 			}
+			st.order = append(st.order, idx)
 		}
 	case "content_block_delta":
+		idx := intFromAny(ev["index"])
 		d, _ := ev["delta"].(map[string]any)
 		if d == nil {
 			return true
 		}
 		switch d["type"] {
 		case "text_delta":
-			sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "text_delta", Text: fmt.Sprint(d["text"])})
+			if txt := strFromAny(d["text"]); txt != "" {
+				sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "text_delta", Text: txt})
+			}
 		case "thinking_delta":
-			sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "reasoning_delta", Text: fmt.Sprint(d["thinking"])})
+			if txt := strFromAny(d["thinking"]); txt != "" {
+				sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "reasoning_delta", Text: txt})
+			}
+		case "signature_delta":
+			if sig := strFromAny(d["signature"]); sig != "" {
+				sendEvent(st.ctx, st.ch, schema.AiEvent{
+					Type:         "reasoning_delta",
+					ExtraContent: map[string]any{"anthropic": map[string]any{"signature": sig}},
+				})
+			}
 		case "input_json_delta":
-			if st.cur != nil {
-				st.cur.json += fmt.Sprint(d["partial_json"])
+			if acc := st.blocks[idx]; acc != nil {
+				acc.json += strFromAny(d["partial_json"])
 			}
 		}
 	case "content_block_stop":
-		if st.cur != nil {
-			st.finishTool()
+		idx := intFromAny(ev["index"])
+		if st.blocks[idx] != nil {
+			st.finishTool(idx)
 		}
 	case "message_delta":
 		if d, ok := ev["delta"].(map[string]any); ok {
-			switch fmt.Sprint(d["stop_reason"]) {
+			switch strFromAny(d["stop_reason"]) {
 			case "end_turn":
 				st.stop, st.stopSet = schema.StopEndTurn, true
 			case "tool_use":
@@ -215,22 +244,27 @@ func (st *anthropicStream) handle(payload string) bool {
 
 func (st *anthropicStream) emitUsage() {
 	u := st.usage
-	u.Cost = u.ComputeCost(st.p.price)
+	u.Cost = u.ComputeCost(st.price)
 	sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "usage", Usage: &u})
 }
 
-func (st *anthropicStream) finishTool() {
-	acc := st.cur
-	st.cur = nil
+func (st *anthropicStream) finishTool(idx int) {
+	acc := st.blocks[idx]
+	if acc == nil {
+		return
+	}
+	delete(st.blocks, idx)
 	ev := schema.AiEvent{Type: "tool_call", CallID: acc.id, Tool: acc.name}
 	raw := strings.TrimSpace(acc.json)
-	var args any
-	if err := json.Unmarshal([]byte(raw), &args); err != nil {
-		ev.InvalidArgs = acc.json
-	} else if raw == "" {
+	if raw == "" {
 		ev.Args = map[string]any{}
 	} else {
-		ev.Args = args
+		var args any
+		if err := json.Unmarshal([]byte(raw), &args); err != nil {
+			ev.InvalidArgs = acc.json
+		} else {
+			ev.Args = args
+		}
 	}
 	sendEvent(st.ctx, st.ch, ev)
 }
@@ -283,15 +317,17 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 		body["tools"] = tools
 	}
 
-	if thinking && req.ThinkingBudget > 0 {
+	if thinking && req.ThinkingBudget > 0 && maxTokens > 1024 {
 		budget := req.ThinkingBudget
 		if budget >= maxTokens {
 			budget = maxTokens - 1024
-			if budget < 1024 {
-				budget = 1024
-			}
 		}
-		body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+		if budget < 1024 {
+			budget = 1024
+		}
+		if budget < maxTokens {
+			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
+		}
 	}
 
 	// Messages.
@@ -309,6 +345,14 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 					continue
 				}
 				blocks = append(blocks, map[string]any{"type": "text", "text": part.Text})
+			case schema.PartReasoning:
+				if sig := anthropicSig(part.ExtraContent); sig != "" && part.Text != "" {
+					blocks = append(blocks, map[string]any{
+						"type":      "thinking",
+						"thinking":  part.Text,
+						"signature": sig,
+					})
+				}
 			case schema.PartToolCall:
 				blocks = append(blocks, map[string]any{
 					"type":  "tool_use",
@@ -360,4 +404,17 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 	body["messages"] = wireMsgs
 
 	return json.Marshal(body)
+}
+
+func anthropicSig(ec any) string {
+	m, ok := ec.(map[string]any)
+	if !ok {
+		return ""
+	}
+	a, ok := m["anthropic"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	s, _ := a["signature"].(string)
+	return s
 }

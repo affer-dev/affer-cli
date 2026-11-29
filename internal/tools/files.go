@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,17 +19,29 @@ const (
 // lastReadMtimes guards edit against stale reads (path → mtime ns, per Context).
 // It's stored on the Context instance so one session sees its own reads.
 func (c *Context) noteRead(path string, mtime int64) {
+	if c == nil {
+		return
+	}
+	key := filepath.Clean(path)
+	c.mtimesMu.Lock()
+	defer c.mtimesMu.Unlock()
 	if c.mtimes == nil {
 		c.mtimes = map[string]int64{}
 	}
-	c.mtimes[path] = mtime
+	c.mtimes[key] = mtime
 }
 
 func (c *Context) lastReadMtime(path string) (int64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	key := filepath.Clean(path)
+	c.mtimesMu.Lock()
+	defer c.mtimesMu.Unlock()
 	if c.mtimes == nil {
 		return 0, false
 	}
-	v, ok := c.mtimes[path]
+	v, ok := c.mtimes[key]
 	return v, ok
 }
 
@@ -58,11 +71,18 @@ func registerRead(r *Registry) {
 		if err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
+		if kind := imageKind(data); kind != "" {
+			return Result{IsErr: true, Output: fmt.Sprintf("%s appears to be a binary %s image (%d bytes); refusing to render as text", p, kind, len(data))}
+		}
 		if !utf8.Valid(data) || isBinary(data) {
 			return Result{IsErr: true, Output: fmt.Sprintf("%s appears to be binary (%d bytes); refusing to render", p, len(data))}
 		}
 		if len(data) > maxReadBytes {
-			data = data[:maxReadBytes]
+			n := maxReadBytes
+			for n > 0 && !utf8.RuneStart(data[n]) {
+				n--
+			}
+			data = data[:n]
 		}
 		text := strings.ReplaceAll(string(data), "\r\n", "\n")
 		lines := strings.Split(text, "\n")
@@ -85,13 +105,28 @@ func registerRead(r *Registry) {
 		for i := offset - 1; i < end; i++ {
 			line := lines[i]
 			if len(line) > maxLineChars {
-				line = line[:maxLineChars] + "…[line truncated]"
+				line = utf8Prefix(line, maxLineChars) + "…[line truncated]"
 			}
 			fmt.Fprintf(&b, "%6d\t%s\n", i+1, line)
 		}
 		ctx.noteRead(p, info.ModTime().UnixNano())
 		return Result{Output: b.String()}
 	})
+}
+
+func imageKind(data []byte) string {
+	switch {
+	case bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
+		return "PNG"
+	case bytes.HasPrefix(data, []byte{0xff, 0xd8, 0xff}):
+		return "JPEG"
+	case bytes.HasPrefix(data, []byte("GIF87a")), bytes.HasPrefix(data, []byte("GIF89a")):
+		return "GIF"
+	case len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
+		return "WebP"
+	default:
+		return ""
+	}
 }
 
 func isBinary(data []byte) bool {
@@ -107,9 +142,27 @@ func isBinary(data []byte) bool {
 	return false
 }
 
+func prefixRunes(s string, count int) string {
+	if count <= 0 || s == "" {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if n == count {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
 func similarFiles(p string) string {
 	dir := filepath.Dir(p)
 	base := filepath.Base(p)
+	prefix := prefixRunes(base, 3)
+	if prefix == "" {
+		return ""
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return ""
@@ -117,7 +170,7 @@ func similarFiles(p string) string {
 	var names []string
 	for _, e := range entries {
 		n := e.Name()
-		if strings.Contains(strings.ToLower(n), strings.ToLower(base[:min(len(base), 3)])) {
+		if strings.Contains(strings.ToLower(n), strings.ToLower(prefix)) {
 			names = append(names, n)
 		}
 	}
@@ -162,6 +215,11 @@ func detectCRLF(content string) bool {
 	return strings.Contains(content, "\r\n")
 }
 
+// normalizeCRLF converts LF line endings in s to CRLF.
+func normalizeCRLF(s string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
+}
+
 // preserveCRLF converts LF edits back to CRLF when the original was CRLF.
 func preserveCRLF(original, edited string) string {
 	if detectCRLF(original) && !detectCRLF(edited) {
@@ -196,14 +254,16 @@ func registerEdit(r *Registry) {
 		}
 		orig := string(disk)
 
-		// Stale-read guard: file must have been read/written this session with
-		// an mtime not newer than what we saw.
+		// Stale-read guard: existing files must have been read/written this session
+		// with an mtime matching what we last observed.
 		if disk != nil {
 			if info, err := os.Stat(p); err == nil {
-				if seen, ok := ctx.lastReadMtime(p); ok {
-					if info.ModTime().UnixNano() != seen {
-						return Result{IsErr: true, Output: "stale read: file changed on disk since last read; read it again before editing"}
-					}
+				seen, ok := ctx.lastReadMtime(p)
+				if !ok {
+					return Result{IsErr: true, Output: "file has not been read in this session; read it before editing"}
+				}
+				if info.ModTime().UnixNano() != seen {
+					return Result{IsErr: true, Output: "stale read: file changed on disk since last read; read it again before editing"}
 				}
 			}
 		}
@@ -215,10 +275,16 @@ func registerEdit(r *Registry) {
 			}
 			updated = newText
 		} else {
-			// match tolerating LF-vs-CRLF: normalize the needle to the file's endings
+			// Match tolerating LF-vs-CRLF and convert replacement per edit.
 			needle := oldText
-			if detectCRLF(orig) && !detectCRLF(needle) {
-				needle = strings.ReplaceAll(oldText, "\n", "\r\n")
+			repl := newText
+			if detectCRLF(orig) {
+				if !detectCRLF(needle) {
+					needle = normalizeCRLF(oldText)
+				}
+				if !detectCRLF(repl) {
+					repl = normalizeCRLF(newText)
+				}
 			}
 			count := strings.Count(orig, needle)
 			if count == 0 {
@@ -228,11 +294,10 @@ func registerEdit(r *Registry) {
 				return Result{IsErr: true, Output: fmt.Sprintf("oldText matches %d times; pass replaceAll to replace every occurrence", count)}
 			}
 			if replaceAll {
-				updated = strings.ReplaceAll(orig, needle, newText)
+				updated = strings.ReplaceAll(orig, needle, repl)
 			} else {
-				updated = strings.Replace(orig, needle, newText, 1)
+				updated = strings.Replace(orig, needle, repl, 1)
 			}
-			updated = preserveCRLF(orig, updated)
 		}
 
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

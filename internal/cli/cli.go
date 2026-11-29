@@ -18,7 +18,7 @@ const (
 )
 
 // Version is the released affer version.
-const Version = "0.2.0"
+const Version = "0.0.1"
 
 // IO holds the streams Main writes to; injectable for tests.
 type IO struct {
@@ -77,23 +77,31 @@ func New(io IO, args []string) *CLI {
 	return &CLI{IO: io, Env: Env{}, Args: args}
 }
 
-const usageText = `affer 0.2.0 — coding agent CLI
+const usageText = `affer 0.0.1 — coding agent CLI
 
 Usage: affer <command> [flags]
 
 Commands:
-  tui        interactive terminal UI (bare "affer" also starts it)
-  run        one-shot agent run (accepts piped stdin)
-  serve      HTTP API server (NDJSON /run endpoint)
-  sessions   list/show/fork/delete sessions
-  models     list models from the catalog
-  mcp        list/add/remove MCP servers; serve-proxy a stdio server
-  auth       login/logout/status for provider API keys
-  config     get/set/list configuration
-  doctor     environment health checks
-  upgrade    check for a newer release
-  completion bash/zsh/fish completion scripts
-  version    print the version
+  tui              interactive terminal UI (bare "affer" also starts it)
+  run              one-shot agent run (accepts piped stdin)
+  resume           resume an existing session (by ID or name, or --last)
+  fork             fork a session into a new session (optionally --before-turn)
+  archive          archive a session (moves rollout to archived_sessions/)
+  unarchive        restore an archived session
+  delete           delete a session (--force)
+  queue            enqueue follow-up prompts for a session (--resume to drain)
+  migrate-rollouts convert legacy SQLite sessions to rollout JSONL + projection
+  serve            HTTP API server (NDJSON /run endpoint)
+  sessions         list/show/fork/archive/unarchive/pin/unpin/delete/rename/revert/turns/items/queue/backfill/migrate sessions
+  rsi              harvest failures, inspect SIM, and manage Tier-1 harness specs
+  models           list models from the catalog
+  mcp              list/add/remove MCP servers; serve-proxy a stdio server
+  auth             login/logout/status for provider API keys
+  config           get/set/list configuration
+  doctor           environment health checks
+  upgrade          check for a newer release
+  completion       bash/zsh/fish completion scripts
+  version          print the version
 
 Global flags:
   --config <path>   extra affer.json layer
@@ -172,8 +180,17 @@ func (c *CLI) Run() int {
 
 	cmd, rest := positional[0], positional[1:]
 	if c.helpOnly {
-		fmt.Fprint(c.out(), usageText)
+		c.printSubcommandHelp(cmd)
 		return ExitOK
+	}
+	for _, a := range rest {
+		if a == "--" {
+			break
+		}
+		if a == "--help" || a == "-h" {
+			c.printSubcommandHelp(cmd)
+			return ExitOK
+		}
 	}
 	switch cmd {
 	case "run":
@@ -182,6 +199,22 @@ func (c *CLI) Run() int {
 		return c.cmdTUI(rest)
 	case "sessions":
 		return c.cmdSessions(rest)
+	case "rsi":
+		return c.cmdRSI(rest)
+	case "resume":
+		return c.cmdResume(rest)
+	case "fork":
+		return c.cmdFork(rest)
+	case "archive":
+		return c.cmdArchive(rest)
+	case "unarchive":
+		return c.cmdUnarchive(rest)
+	case "delete":
+		return c.cmdDeleteSession(rest)
+	case "queue":
+		return c.cmdQueue(rest)
+	case "migrate-rollouts":
+		return c.cmdMigrateRollouts(rest)
 	case "models":
 		return c.cmdModels(rest)
 	case "mcp":
@@ -204,6 +237,52 @@ func (c *CLI) Run() int {
 	default:
 		fmt.Fprintf(c.err(), "affer: unknown command %q\n\n%s", cmd, usageText)
 		return ExitUsage
+	}
+}
+
+// printSubcommandHelp prints targeted help for a subcommand (or global usage).
+func (c *CLI) printSubcommandHelp(cmd string) {
+	switch cmd {
+	case "run":
+		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --allowed-tools, --disallowed-tools, --add-dir, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
+	case "tui":
+		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral]\n")
+	case "resume":
+		fmt.Fprint(c.out(), "usage: affer resume [<id|name>] [--last] [--all] [--archived] [-p <prompt>] [--model <m>] [--json]\n")
+	case "fork":
+		fmt.Fprint(c.out(), "usage: affer fork [<id|name>] [--last] [--before-turn <turn_id>] [--name <title>] [-p <prompt>] [--open] [--json]\n")
+	case "archive":
+		fmt.Fprint(c.out(), "usage: affer archive <id|name> [--json]\n")
+	case "unarchive":
+		fmt.Fprint(c.out(), "usage: affer unarchive <id|name> [--json]\n")
+	case "delete":
+		fmt.Fprint(c.out(), "usage: affer delete <id|name> --force [--json]\n")
+	case "queue":
+		fmt.Fprint(c.out(), "usage: affer queue --thread <id|name> [--message <text>] [--mode followup|steer] [--resume] [--list] [--clear] [--json]\n")
+	case "migrate-rollouts":
+		fmt.Fprint(c.out(), "usage: affer migrate-rollouts [--apply] [--thread <id>] [--json]\n")
+	case "sessions":
+		fmt.Fprint(c.out(), "usage: affer sessions [list|show|fork|archive|unarchive|pin|unpin|delete|rename|revert|turns|items|queue|backfill|migrate] [flags]\n")
+	case "rsi":
+		fmt.Fprint(c.out(), "usage: affer rsi <harvest|status|show|mark|harness|eval|propose|proposals|apply|rollback|loop> [--all] [--archived] [--class <c>] [--model <m>] [--status <s>] [--limit <n>] [--ledger <path>] [--sim <id>] [--max-files <n>] [--max-added-bytes <n>] [--iterations <n>] [--include-proposed] [--harvest] [--category <c>] [--case <id>] [--compare-default] [--from-sim] [--dry-run] [--no-verify] [--no-record] [--no-fail] [--keep-sim] [--global] [--force] [--json]\n")
+	case "models":
+		fmt.Fprint(c.out(), "usage: affer models [--provider <name>] [--all] [--json] [--refresh]\n")
+	case "mcp":
+		fmt.Fprint(c.out(), "usage: affer mcp <list|add|remove|get|serve-proxy> [flags]\n")
+	case "auth":
+		fmt.Fprint(c.out(), "usage: affer auth <login|logout|status|list> [provider] [key]\n")
+	case "config":
+		fmt.Fprint(c.out(), "usage: affer config <list|show|get|set|schema> [...]\n")
+	case "doctor":
+		fmt.Fprint(c.out(), "usage: affer doctor [--json]\n")
+	case "serve":
+		fmt.Fprint(c.out(), "usage: affer serve [--port 3457]\n")
+	case "upgrade":
+		fmt.Fprint(c.out(), "usage: affer upgrade [--check]\n")
+	case "completion":
+		fmt.Fprint(c.out(), "usage: affer completion <bash|zsh|fish>\n")
+	default:
+		fmt.Fprint(c.out(), usageText)
 	}
 }
 

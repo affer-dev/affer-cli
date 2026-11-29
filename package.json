@@ -1,0 +1,42 @@
+{
+  "name": "@affer-dev/cli",
+  "version": "0.0.1",
+  "description": "affer coding agent CLI and interactive terminal UI",
+  "type": "module",
+  "bin": {
+    "affer": "bin/affer.js"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "bin/affer.js",
+    "dist/",
+    "README.md"
+  ],
+  "scripts": {
+    "build:npm": "node scripts/build-npm.mjs",
+    "prepublishOnly": "node scripts/build-npm.mjs"
+  },
+  "keywords": [
+    "ai",
+    "agent",
+    "cli",
+    "coding-assistant",
+    "tui",
+    "mcp"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "win32",
+    "linux",
+    "darwin"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "license": "MIT"
+}

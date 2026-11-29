@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -101,8 +102,10 @@ func TestTokenFileIsGenerated0600(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := fi.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("token file mode = %o, want 600", perm)
+	if runtime.GOOS != "windows" {
+		if perm := fi.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("token file mode = %o, want 600", perm)
+		}
 	}
 	// Reloading returns the same token (no regeneration).
 	tok2, err := s.loadToken()
@@ -228,6 +231,34 @@ func TestConstantTimeBearerCompare(t *testing.T) {
 	s.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("prefix token status = %d, want 401", rec.Code)
+	}
+}
+
+func TestMethodAndPermissionRequired(t *testing.T) {
+	ag := &fakeAgent{events: []schema.AgentEvent{{Type: "complete", Reason: schema.CompletePermissionDenied}}}
+	s, tok := newTestServer(t, ag, nil, "/proj")
+
+	// POST to /sessions -> 405
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /sessions status = %d, want 405", rec.Code)
+	}
+
+	// CompletePermissionDenied before headers -> 403 permission_required
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/run", strings.NewReader(`{"session_id":"s1","prompt":"write"}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("permission_required status = %d, want 403", rec.Code)
+	}
+	var body map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["error"] != "permission_required" || body["session_id"] != "s1" {
+		t.Fatalf("body = %v", body)
 	}
 }
 

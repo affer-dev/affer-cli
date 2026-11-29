@@ -2,6 +2,7 @@ package gates
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,7 +45,11 @@ func TestGate8BOMConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "affer.json")
 	dataDir := filepath.Join(dir, "bomdata")
-	content := "{\n  \"model\": \"anthropic/claude-test\",\n  \"data\": {\"directory\": \"" + dataDir + "\"}\n}\n"
+	quotedDir, err := json.Marshal(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := "{\n  \"model\": \"anthropic/claude-test\",\n  \"data\": {\"directory\": " + string(quotedDir) + "}\n}\n"
 	if err := os.WriteFile(path, append([]byte("\xEF\xBB\xBF"), content...), 0o644); err != nil {
 		t.Fatal(err)
 	}

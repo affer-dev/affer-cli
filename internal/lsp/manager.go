@@ -3,7 +3,6 @@ package lsp
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -13,7 +12,6 @@ import (
 type Manager struct {
 	mu    sync.Mutex
 	conns map[string]*Conn
-	diags map[string]map[string][]Diagnostic // serverName -> relPath -> diagnostics
 	root  string
 }
 
@@ -25,26 +23,27 @@ func NewManager(root string) *Manager {
 // StartAll connects every configured server concurrently.
 func (m *Manager) StartAll(ctx context.Context, cfgs []ServerConfig) map[string]error {
 	var wg sync.WaitGroup
-	var mu sync.Mutex
+	m.mu.Lock()
 	if m.conns == nil {
 		m.conns = map[string]*Conn{}
 	}
-	if m.diags == nil {
-		m.diags = map[string]map[string][]Diagnostic{}
-	}
+	m.mu.Unlock()
+	var errMu sync.Mutex
 	errs := map[string]error{}
 	for _, cfg := range cfgs {
 		wg.Add(1)
 		go func(cfg ServerConfig) {
 			defer wg.Done()
 			conn, err := StartWithRoot(ctx, cfg, m.root)
-			mu.Lock()
-			defer mu.Unlock()
 			if err != nil {
+				errMu.Lock()
 				errs[cfg.Name] = err
-			} else {
-				m.conns[cfg.Name] = conn
+				errMu.Unlock()
+				return
 			}
+			m.mu.Lock()
+			m.conns[cfg.Name] = conn
+			m.mu.Unlock()
 		}(cfg)
 	}
 	wg.Wait()
@@ -143,14 +142,15 @@ func (m *Manager) GetDiagnostics(path string) string {
 	total := 0
 
 	// file_diagnostics for the requested path (if any)
+	fileTotal := 0
 	if path != "" {
 		rel := NormalizeToRel(m.root, path)
 		if entries, ok := byPath[rel]; ok {
 			for _, e := range entries {
 				fmt.Fprintf(&b, "<file_diagnostics>\n<path>%s</path>\n<severity>%s</severity>\n<text>%s</text>\n</file_diagnostics>\n",
-					e.path, severityName(e.severity), xmlEscape(e.text))
+					xmlEscape(e.path), severityName(e.severity), xmlEscape(e.text))
 			}
-			total += len(entries)
+			fileTotal = len(entries)
 		}
 	}
 
@@ -164,9 +164,13 @@ func (m *Manager) GetDiagnostics(path string) string {
 		}
 	}
 	b.WriteString("</project_diagnostics>\n")
-	total = 0
-	for _, p := range allPaths {
-		total += len(byPath[p])
+	if path == "" {
+		total = 0
+		for _, p := range allPaths {
+			total += len(byPath[p])
+		}
+	} else {
+		total = fileTotal
 	}
 
 	fmt.Fprintf(&b, "<diagnostic_summary>%d diagnostic(s)%s</diagnostic_summary>\n",
@@ -199,15 +203,4 @@ func severityName(s int) string {
 func xmlEscape(s string) string {
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
 	return r.Replace(s)
-}
-
-// relFor returns the relative path of an absolute path under root.
-func relFor(root, path string) string {
-	if root == "" {
-		return path
-	}
-	if rel, err := filepath.Rel(root, path); err == nil {
-		return rel
-	}
-	return path
 }

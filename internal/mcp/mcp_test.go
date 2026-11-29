@@ -7,12 +7,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func pythonBinary() string {
+	for _, candidate := range []string{"python", "python3", "py"} {
+		if p, err := exec.LookPath(candidate); err == nil {
+			if !strings.Contains(strings.ToLower(filepath.ToSlash(p)), "/microsoft/windowsapps/") {
+				return p
+			}
+		}
+	}
+	return "python3"
+}
 
 // fakeMCPBinary wraps mockmcp.Serve as a stdio server script.
 func fakeMCPBinary(t *testing.T) string {
@@ -67,7 +79,7 @@ func TestStdioRoundTrip(t *testing.T) {
 	py := stdioServerFixture(t)
 	conn, err := Connect(context.Background(), ServerConfig{
 		Name: "mock", Transport: "stdio",
-		Command: "python3", Args: []string{py},
+		Command: pythonBinary(), Args: []string{py},
 	})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -95,7 +107,7 @@ func TestStdioRoundTrip(t *testing.T) {
 func TestCloseRejectsPending(t *testing.T) {
 	py := stdioServerFixture(t)
 	conn, err := Connect(context.Background(), ServerConfig{
-		Name: "mock", Transport: "stdio", Command: "python3", Args: []string{py},
+		Name: "mock", Transport: "stdio", Command: pythonBinary(), Args: []string{py},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -196,8 +208,8 @@ func TestConnectAllBudget(t *testing.T) {
 	c := NewClient()
 	start := time.Now()
 	errs := c.ConnectAll(context.Background(), []ServerConfig{
-		{Name: "a", Transport: "stdio", Command: "python3", Args: []string{py}},
-		{Name: "b", Transport: "stdio", Command: "python3", Args: []string{py}},
+		{Name: "a", Transport: "stdio", Command: pythonBinary(), Args: []string{py}},
+		{Name: "b", Transport: "stdio", Command: pythonBinary(), Args: []string{py}},
 	}, 5*time.Second)
 	elapsed := time.Since(start)
 	if len(errs) != 0 {
@@ -232,4 +244,53 @@ func truncateForTest() string {
 		text = text[:maxTruncate*2/3] + "\n[... truncated ...]\n" + text[len(text)-maxTruncate/3:]
 	}
 	return text
+}
+
+func TestHTTPTransportPromptsDiscoveryAndGet(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     int64          `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{"prompts": map[string]any{}}}
+		case "tools/list":
+			result = map[string]any{"tools": []any{}}
+		case "prompts/list":
+			result = map[string]any{"prompts": []any{map[string]any{
+				"name":        "summarize",
+				"description": "Summarize topic",
+				"arguments":   []any{map[string]any{"name": "topic", "required": true}},
+			}}}
+		case "prompts/get":
+			args, _ := req.Params["arguments"].(map[string]any)
+			topic, _ := args["topic"].(string)
+			result = map[string]any{"messages": []any{
+				map[string]any{"role": "user", "content": map[string]any{"type": "text", "text": "Summarize: " + topic}},
+			}}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+	}))
+	defer srv.Close()
+
+	client := NewClient()
+	errs := client.ConnectAll(context.Background(), []ServerConfig{{Name: "docs", Transport: "http", URL: srv.URL}}, 2*time.Second)
+	if len(errs) != 0 {
+		t.Fatalf("connect errors: %v", errs)
+	}
+	defer client.Close()
+
+	prompts := client.Prompts()
+	if len(prompts) != 1 || prompts[0].Server != "docs" || prompts[0].Name != "summarize" {
+		t.Fatalf("unexpected prompts: %+v", prompts)
+	}
+	txt, err := client.GetPrompt(context.Background(), "docs", "summarize", map[string]string{"topic": "auth"})
+	if err != nil || txt != "Summarize: auth" {
+		t.Fatalf("GetPrompt got %q err=%v", txt, err)
+	}
 }

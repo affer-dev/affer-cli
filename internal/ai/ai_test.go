@@ -896,3 +896,262 @@ func mustChat(t *testing.T, p Provider, req ChatRequest) chan schema.AiEvent {
 	}
 	return ch
 }
+
+func TestTier2Fixes(t *testing.T) {
+	// Gemini preset omits baseURL -> defaults cleanly; /openai routes to openai-compatible.
+	if _, err := NewProvider(ProviderConfig{Type: "gemini", Name: "g"}); err != nil {
+		t.Fatalf("gemini without baseURL should default: %v", err)
+	}
+	if _, err := NewProvider(ProviderConfig{Type: "anthropic", BaseURL: "ftp://example.com"}); err == nil {
+		t.Fatal("expected invalid scheme error")
+	}
+	gOpenAI, err := NewProvider(ProviderConfig{Type: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := gOpenAI.(*openaiProvider); !ok {
+		t.Fatalf("expected gemini /openai to route to openaiProvider, got %T", gOpenAI)
+	}
+
+	// SSE rejects "data foo" (space instead of colon) and enforces event limit.
+	sr := newSSEReader(strings.NewReader("data invalid\n\ndata: ok\n\n"))
+	d, err := sr.Next()
+	if err != nil || d != "ok" {
+		t.Fatalf("sse Next = %q err=%v", d, err)
+	}
+
+	// normalizeMessages checks adjacency (only answers in immediately following user msg).
+	msgs := []schema.Message{
+		{ID: "a1", Role: schema.RoleAssistant, Parts: []schema.Part{{ID: "c1", Type: schema.PartToolCall, CallID: "c1", Tool: "read"}}},
+		{ID: "a2", Role: schema.RoleAssistant, Parts: []schema.Part{{ID: "c2", Type: schema.PartToolCall, CallID: "c2", Tool: "read"}}},
+		{ID: "u1", Role: schema.RoleUser, Parts: []schema.Part{{ID: "r2", Type: schema.PartToolResult, CallID: "c2", Output: "ok"}}},
+	}
+	norm := normalizeMessages(msgs)
+	if len(norm) != 4 || norm[1].Role != schema.RoleUser || norm[1].Parts[0].CallID != "c1" {
+		t.Fatalf("normalizeMessages adjacency failed: %+v", norm)
+	}
+
+	// capReplay preserves valid UTF-8.
+	utf8Heavy := strings.Repeat("😀", 5000)
+	capped := capReplay(utf8Heavy)
+	for i, r := range capped {
+		if r == '\uFFFD' {
+			t.Fatalf("capReplay split UTF-8 rune at %d", i)
+		}
+	}
+
+	// OpenAI skips trailing empty user message after tool results and sets CacheRead.
+	mockO := mockapi.MockOpenAI(mockapi.Scenario{Responses: []mockapi.Response{{
+		Events: []string{
+			`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+			`{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40}}}`,
+			`[DONE]`,
+		},
+	}}})
+	defer mockO.Close()
+	po, _ := NewProvider(cfgFor(mockO.URL, "openai-compatible"))
+	evs := collect(mustChat(t, po, ChatRequest{
+		Model: "m-1",
+		Messages: []schema.Message{
+			{ID: "a", Role: schema.RoleAssistant, Parts: []schema.Part{{ID: "tc", Type: schema.PartToolCall, CallID: "c1", Tool: "f"}}},
+			{ID: "u", Role: schema.RoleUser, Parts: []schema.Part{{ID: "tr", Type: schema.PartToolResult, CallID: "c1", Tool: "f", Output: "ok"}}},
+		},
+	}))
+	if u := usageOf(evs); u == nil || u.CacheRead != 40 || u.Input != 60 {
+		t.Fatalf("openai usage = %+v", u)
+	}
+	var reqBody struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	json.Unmarshal(mockO.LastBody(), &reqBody)
+	lastMsg := reqBody.Messages[len(reqBody.Messages)-1]
+	if lastMsg["role"] != "tool" {
+		t.Fatalf("spurious message after tool role: %+v", reqBody.Messages)
+	}
+
+	// Auth header counts as credential in precheck.
+	pHdr, err := NewProvider(ProviderConfig{
+		Type: "anthropic", BaseURL: "https://api.anthropic.com",
+		Headers: map[string]string{"x-api-key": "from-hdr"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, errEv := pHdr.(*anthropicProvider).precheck(chatReq(), schema.ModelPrice{}); errEv != nil {
+		t.Fatalf("auth header rejected by precheck: %+v", errEv)
+	}
+}
+
+func TestQuotaExhaustedAndLongRetryDelayFailFast(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		retryAfter string
+		body       string
+		wantSubstr string
+	}{
+		{
+			name:   "gemini daily free tier with long retryDelay",
+			status: 429,
+			body: `{
+  "error": {
+    "code": 429,
+    "message": "You exceeded your current quota. Please retry in 14h54m38s.",
+    "status": "RESOURCE_EXHAUSTED",
+    "details": [
+      {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier","quotaValue":"20"}]},
+      {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"53678s"}
+    ]
+  }
+}`,
+			wantSubstr: "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+		},
+		{
+			name:   "gemini zero quota limit",
+			status: 429,
+			body: `{
+  "error": {
+    "code": 429,
+    "message": "Quota exceeded for metric: limit: 0",
+    "status": "RESOURCE_EXHAUSTED",
+    "details": [{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaValue":"0"}]}]
+  }
+}`,
+			wantSubstr: `"quotaValue":"0"`,
+		},
+		{
+			name:       "openai insufficient_quota",
+			status:     429,
+			body:       `{"error":{"message":"You exceeded your current quota","type":"insufficient_quota"}}`,
+			wantSubstr: "insufficient_quota",
+		},
+		{
+			name:       "long Retry-After header",
+			status:     429,
+			retryAfter: "3600",
+			body:       `{"error":{"message":"rate limit"}}`,
+			wantSubstr: "rate limit",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := mockapi.MockGemini(mockapi.Scenario{Responses: []mockapi.Response{
+				{Status: tc.status, RetryAfter: tc.retryAfter, Body: tc.body},
+				{Events: []string{`{"candidates":[{"content":{"parts":[{"text":"should not retry"}]},"finishReason":"STOP"}]}`}},
+			}})
+			defer mock.Close()
+
+			p, _ := NewProvider(cfgFor(mock.URL, "gemini"))
+			start := time.Now()
+			evs := collect(mustChat(t, p, chatReq()))
+			elapsed := time.Since(start)
+			if elapsed > 2*time.Second {
+				t.Fatalf("expected immediate fail-fast, took %v", elapsed)
+			}
+			if mock.Count() != 1 {
+				t.Fatalf("attempts = %d, want 1 (no retries for non-transient/long-delay 429)", mock.Count())
+			}
+			if len(evs) == 0 || evs[0].Type != "error" || evs[0].Status != 429 || !strings.Contains(evs[0].Message, tc.wantSubstr) {
+				t.Fatalf("events = %+v, want 429 error containing %q", evs, tc.wantSubstr)
+			}
+		})
+	}
+}
+
+func TestRetryInvokesOnRetryCallback(t *testing.T) {
+	oldBase := retryBaseDelay
+	retryBaseDelay = 10 * time.Millisecond
+	defer func() { retryBaseDelay = oldBase }()
+
+	sc := mockapi.Scenario{Responses: []mockapi.Response{
+		{Status: 503, Body: `{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}`},
+		{Events: []string{`{"candidates":[{"content":{"parts":[{"text":"recovered"}]},"finishReason":"STOP"}]}`}},
+	}}
+	mock := mockapi.MockGemini(sc)
+	defer mock.Close()
+
+	var retries []RetryInfo
+	req := chatReq()
+	req.OnRetry = func(info RetryInfo) {
+		retries = append(retries, info)
+	}
+	p, _ := NewProvider(cfgFor(mock.URL, "gemini"))
+	evs := collect(mustChat(t, p, req))
+	if got := textDeltas(evs); got != "recovered" {
+		t.Fatalf("text = %q, want recovered", got)
+	}
+	if len(retries) != 1 || retries[0].Attempt != 1 || retries[0].StatusCode != 503 || retries[0].Wait <= 0 || retries[0].Reason == "" {
+		t.Fatalf("retries = %+v", retries)
+	}
+}
+
+func TestGeminiInStreamErrorAndBlockReason(t *testing.T) {
+	mockErr := mockapi.MockGemini(mockapi.Scenario{Responses: []mockapi.Response{{
+		Events: []string{`{"error":{"code":500,"message":"stream backend error","status":"INTERNAL"}}`},
+	}}})
+	defer mockErr.Close()
+	p, _ := NewProvider(cfgFor(mockErr.URL, "gemini"))
+	evs := collect(mustChat(t, p, chatReq()))
+	if len(evs) == 0 || evs[0].Type != "error" || !strings.Contains(evs[0].Message, "stream backend error") {
+		t.Fatalf("in-stream error not surfaced: %+v", evs)
+	}
+
+	mockBlk := mockapi.MockGemini(mockapi.Scenario{Responses: []mockapi.Response{{
+		Events: []string{`{"promptFeedback":{"blockReason":"SAFETY"}}`},
+	}}})
+	defer mockBlk.Close()
+	p2, _ := NewProvider(cfgFor(mockBlk.URL, "gemini"))
+	evs2 := collect(mustChat(t, p2, chatReq()))
+	if len(evs2) == 0 || evs2[0].Type != "error" || !strings.Contains(evs2[0].Message, "prompt blocked: SAFETY") {
+		t.Fatalf("blockReason not surfaced: %+v", evs2)
+	}
+}
+
+func TestOpenAISplitsConcatenatedToolCallObjectsAndReusedIndexWithoutID(t *testing.T) {
+	// 1. Reused index without new ID once prior call JSON object is complete.
+	sc1 := mockapi.Scenario{Responses: []mockapi.Response{{
+		Events: []string{
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"ls","arguments":"{\"path\":\"a\"}"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":"}}]}}]}`,
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"b\"}"}}]}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`[DONE]`,
+		},
+	}}}
+	mock1 := mockapi.MockOpenAI(sc1)
+	defer mock1.Close()
+	p1, _ := NewProvider(cfgFor(mock1.URL, "openai-compatible"))
+	evs1 := collect(mustChat(t, p1, chatReq()))
+	var calls1 []schema.AiEvent
+	for _, ev := range evs1 {
+		if ev.Type == "tool_call" {
+			calls1 = append(calls1, ev)
+		}
+	}
+	if len(calls1) != 2 || calls1[0].Tool != "ls" || calls1[1].Tool != "read" || calls1[0].InvalidArgs != "" || calls1[1].InvalidArgs != "" {
+		t.Fatalf("expected clean split across reused index: %+v", calls1)
+	}
+
+	// 2. Single stream containing concatenated JSON objects inside one accumulator.
+	sc2 := mockapi.Scenario{Responses: []mockapi.Response{{
+		Events: []string{
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_concat","function":{"name":"read","arguments":"{\"path\":\"package.json\"}{\"path\":\"README.md\",\"limit\":120}"}}]}}]}`,
+			`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`[DONE]`,
+		},
+	}}}
+	mock2 := mockapi.MockOpenAI(sc2)
+	defer mock2.Close()
+	p2, _ := NewProvider(cfgFor(mock2.URL, "openai-compatible"))
+	evs2 := collect(mustChat(t, p2, chatReq()))
+	var calls2 []schema.AiEvent
+	for _, ev := range evs2 {
+		if ev.Type == "tool_call" {
+			calls2 = append(calls2, ev)
+		}
+	}
+	if len(calls2) != 2 || calls2[0].CallID == calls2[1].CallID || calls2[0].InvalidArgs != "" || calls2[1].InvalidArgs != "" {
+		t.Fatalf("expected single-chunk concatenated objects to split into 2 distinct tool calls: %+v", calls2)
+	}
+}

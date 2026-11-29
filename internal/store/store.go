@@ -21,17 +21,30 @@ type Store struct {
 // Open opens (creating if necessary) the database at dbPath, applies
 // pragmas and runs embedded migrations in order.
 func Open(dbPath string) (*Store, error) {
-	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, fmt.Errorf("store: create db dir: %w", err)
+	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
+		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("store: create db dir: %w", err)
+			}
 		}
 	}
-	dsn := "file:" + dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	for _, pragma := range []string{
+		`PRAGMA busy_timeout = 5000`,
+		`PRAGMA journal_mode = WAL`,
+		`PRAGMA foreign_keys = ON`,
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("store: %s: %w", pragma, err)
+		}
+	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		db.Close()
@@ -103,24 +116,54 @@ func execMigration(tx *sql.Tx, script string) error {
 	return nil
 }
 
-// splitStatements splits a SQL script on semicolons outside quotes.
+// splitStatements splits a SQL script on semicolons outside quotes and -- comments.
 func splitStatements(script string) []string {
 	var out []string
 	var cur strings.Builder
 	inString := false
-	for _, r := range script {
-		switch {
-		case r == '\'':
-			inString = !inString
-			cur.WriteRune(r)
-		case r == ';' && !inString:
-			out = append(out, strings.TrimSpace(cur.String()))
+	inComment := false
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if inString {
+			cur.WriteByte(c)
+			if c == '\'' {
+				if i+1 < len(script) && script[i+1] == '\'' {
+					cur.WriteByte('\'')
+					i++
+				} else {
+					inString = false
+				}
+			}
+			continue
+		}
+		if c == '-' && i+1 < len(script) && script[i+1] == '-' {
+			inComment = true
+			i++
+			continue
+		}
+		switch c {
+		case '\'':
+			inString = true
+			cur.WriteByte(c)
+		case ';':
+			if s := strings.TrimSpace(cur.String()); s != "" {
+				out = append(out, s)
+			}
 			cur.Reset()
 		default:
-			cur.WriteRune(r)
+			cur.WriteByte(c)
 		}
 	}
-	out = append(out, strings.TrimSpace(cur.String()))
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		out = append(out, s)
+	}
 	return out
 }
 
@@ -129,7 +172,7 @@ var migrations = []migration{
 	{
 		name: "0001_init",
 		sql: `
-CREATE TABLE sessions(
+CREATE TABLE IF NOT EXISTS sessions(
 	id TEXT PRIMARY KEY,
 	parent_id TEXT,
 	title TEXT,
@@ -137,25 +180,25 @@ CREATE TABLE sessions(
 	time_created INTEGER NOT NULL,
 	time_updated INTEGER NOT NULL
 );
-CREATE INDEX sessions_project ON sessions(project_dir, time_updated);
-CREATE TABLE messages(
+CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project_dir, time_updated);
+CREATE TABLE IF NOT EXISTS messages(
 	id TEXT PRIMARY KEY,
-	session_id TEXT NOT NULL,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
 	role TEXT NOT NULL,
 	time_created INTEGER NOT NULL
 );
-CREATE INDEX messages_session ON messages(session_id);
-CREATE TABLE parts(
+CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id);
+CREATE TABLE IF NOT EXISTS parts(
 	id TEXT PRIMARY KEY,
 	message_id TEXT NOT NULL,
-	session_id TEXT NOT NULL,
+	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
 	type TEXT NOT NULL,
 	call_id TEXT,
 	data TEXT NOT NULL,
 	time_created INTEGER NOT NULL
 );
-CREATE INDEX parts_session ON parts(session_id);
-CREATE INDEX parts_message ON parts(message_id);
+CREATE INDEX IF NOT EXISTS parts_session ON parts(session_id);
+CREATE INDEX IF NOT EXISTS parts_message ON parts(message_id);
 `,
 	},
 	{
@@ -170,8 +213,8 @@ ALTER TABLE sessions ADD COLUMN cache_read_tokens INTEGER DEFAULT 0;
 ALTER TABLE sessions ADD COLUMN cost REAL DEFAULT 0.0;
 ALTER TABLE sessions ADD COLUMN finished_at INTEGER;
 ALTER TABLE sessions ADD COLUMN todos_json TEXT;
-CREATE INDEX sessions_parent ON sessions(parent_session_id);
-CREATE TABLE files(
+CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent_session_id);
+CREATE TABLE IF NOT EXISTS files(
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
 	path TEXT NOT NULL,
@@ -180,13 +223,19 @@ CREATE TABLE files(
 	time_created INTEGER NOT NULL,
 	UNIQUE(path, session_id, version)
 );
-CREATE INDEX files_session ON files(session_id, path);
+CREATE INDEX IF NOT EXISTS files_session ON files(session_id, path);
 `,
 	},
 	{
 		name: "0003_last_input_tokens",
 		sql: `
 ALTER TABLE sessions ADD COLUMN last_input_tokens INTEGER DEFAULT 0;
+`,
+	},
+	{
+		name: "0004_files_message_id",
+		sql: `
+ALTER TABLE files ADD COLUMN message_id TEXT;
 `,
 	},
 }

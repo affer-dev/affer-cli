@@ -1,6 +1,8 @@
 package checkpoint
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,6 +42,7 @@ func SnapshotAfter(st *store.Store, sessionID, messageID, path string) (*schema.
 }
 
 func snapshot(st *store.Store, sessionID, messageID, path string) (*schema.Snapshot, error) {
+	path = filepath.Clean(path)
 	content, exists, err := readFileIfExists(path)
 	if err != nil {
 		return nil, err
@@ -53,7 +56,7 @@ func snapshot(st *store.Store, sessionID, messageID, path string) (*schema.Snaps
 	// Dedupe: same content + same existence as the latest snapshot.
 	if len(existing) > 0 {
 		last := existing[len(existing)-1]
-		lastAbsent := last.Version == VersionInitialAbsent
+		lastAbsent := strings.HasSuffix(last.Version, ":absent")
 		if lastAbsent {
 			if !exists {
 				return nil, nil // both absent: skip
@@ -89,11 +92,15 @@ func nextVersion(existing []schema.Snapshot, exists bool) string {
 	// Count explicit numbered versions.
 	n := 0
 	for _, s := range existing {
-		if strings.HasPrefix(s.Version, "v") {
-			if i, err := strconv.Atoi(strings.TrimPrefix(s.Version, "v")); err == nil && i > n {
+		ver := strings.TrimSuffix(s.Version, ":absent")
+		if strings.HasPrefix(ver, "v") {
+			if i, err := strconv.Atoi(strings.TrimPrefix(ver, "v")); err == nil && i > n {
 				n = i
 			}
 		}
+	}
+	if !exists {
+		return fmt.Sprintf("v%d:absent", n+1)
 	}
 	return fmt.Sprintf("v%d", n+1)
 }
@@ -134,6 +141,27 @@ func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, session
 		if !found {
 			return fmt.Errorf("checkpoint: unknown checkpoint %s", checkpointID)
 		}
+	} else if cutoffMessageID != "" {
+		if msgs, herr := st.History(sessionID, true); herr == nil {
+			afterCutoff := map[string]bool{}
+			past := false
+			for _, m := range msgs {
+				if past {
+					afterCutoff[m.ID] = true
+				}
+				if m.ID == cutoffMessageID {
+					past = true
+				}
+			}
+			if past {
+				for i, s := range snaps {
+					if s.MessageID != "" && afterCutoff[s.MessageID] {
+						cutoffIdx = i
+						break
+					}
+				}
+			}
+		}
 	}
 	cutoffMsg := cutoffMessageID
 
@@ -146,6 +174,9 @@ func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, session
 		}
 	}
 	if doConv {
+		if cutoffMsg == "" && checkpointID != "" && cutoffIdx < len(snaps) && snaps[cutoffIdx].MessageID != "" {
+			cutoffMsg = snaps[cutoffIdx].MessageID
+		}
 		if cutoffMsg == "" {
 			return fmt.Errorf("checkpoint: conversation rewind requires a message cutoff")
 		}
@@ -183,8 +214,8 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 	// Overlay snapshots before the cutoff, chronological last-wins.
 	for i := 0; i < cutoffIdx && i < len(snaps); i++ {
 		s := snaps[i]
-		if s.Version == VersionInitialAbsent {
-			// Seed already carries the correct "delete" target.
+		if strings.HasSuffix(s.Version, ":absent") {
+			targets[s.Path] = snapshotTarget{exists: false}
 			continue
 		}
 		targets[s.Path] = snapshotTarget{exists: true, content: s.Content}
@@ -195,7 +226,10 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 		if !t.exists {
 			if _, err := os.Lstat(full); err == nil {
 				if err := os.Remove(full); err != nil {
-					return fmt.Errorf("checkpoint: delete %s: %w", full, err)
+					_ = os.Chmod(full, 0o644)
+					if err2 := os.Remove(full); err2 != nil {
+						return fmt.Errorf("checkpoint: delete %s: %w", full, err2)
+					}
 				}
 			}
 			continue
@@ -207,7 +241,10 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 			return fmt.Errorf("checkpoint: mkdir %s: %w", filepath.Dir(full), err)
 		}
 		if err := os.WriteFile(full, []byte(t.content), 0o644); err != nil {
-			return fmt.Errorf("checkpoint: write %s: %w", full, err)
+			_ = os.Chmod(full, 0o644)
+			if err2 := os.WriteFile(full, []byte(t.content), 0o644); err2 != nil {
+				return fmt.Errorf("checkpoint: write %s: %w", full, err2)
+			}
 		}
 	}
 	return nil
@@ -237,11 +274,8 @@ func readFileIfExists(path string) (string, bool, error) {
 }
 
 func shortPath(p string) string {
-	p = strings.ReplaceAll(p, string(os.PathSeparator), "_")
-	if len(p) > 32 {
-		p = p[len(p)-32:]
-	}
-	return p
+	sum := sha256.Sum256([]byte(filepath.ToSlash(filepath.Clean(p))))
+	return hex.EncodeToString(sum[:6])
 }
 
 func nowMillis() int64 {

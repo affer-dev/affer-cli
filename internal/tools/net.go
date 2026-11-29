@@ -16,7 +16,7 @@ const (
 	fetchMaxBytes = 5 * 1024 * 1024
 	fetchCacheTTL = 15 * time.Minute
 	fetchCacheMax = 64
-	fetchUA       = "affer/0.2.0"
+	fetchUA       = "affer/0.0.1"
 )
 
 // fetchCache is a tiny LRU with TTL.
@@ -34,41 +34,62 @@ type fetchEntry struct {
 
 var fetchLRU = &fetchCache{entries: map[string]fetchEntry{}}
 
+func (c *fetchCache) removeOrderKeyLocked(key string) {
+	for i, k := range c.order {
+		if k == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			return
+		}
+	}
+}
+
+func (c *fetchCache) sweepExpiredLocked() {
+	kept := c.order[:0]
+	for _, k := range c.order {
+		e, ok := c.entries[k]
+		if !ok || time.Since(e.stamp) > fetchCacheTTL {
+			delete(c.entries, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	c.order = kept
+}
+
 func (c *fetchCache) get(key string) (string, string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
 	if !ok || time.Since(e.stamp) > fetchCacheTTL {
 		delete(c.entries, key)
+		c.removeOrderKeyLocked(key)
 		return "", "", false
 	}
+	c.removeOrderKeyLocked(key)
+	c.order = append(c.order, key)
 	return e.body, e.mime, true
 }
 
 func (c *fetchCache) put(key, body, mime string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sweepExpiredLocked()
+	c.removeOrderKeyLocked(key)
 	c.entries[key] = fetchEntry{body: body, mime: mime, stamp: time.Now()}
 	c.order = append(c.order, key)
-	if len(c.entries) > fetchCacheMax {
-		for _, k := range c.order {
-			if len(c.entries) <= fetchCacheMax {
-				break
-			}
-			delete(c.entries, k)
-		}
-		c.order = c.order[:0]
-		for k := range c.entries {
-			c.order = append(c.order, k)
-		}
+	for len(c.entries) > fetchCacheMax && len(c.order) > 0 {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, oldest)
 	}
 }
 
 var (
-	reScriptStyle = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
-	reComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reTag         = regexp.MustCompile(`(?s)<[^>]+>`)
-	reSpaces      = regexp.MustCompile(`\n{3,}`)
+	reScriptStyle   = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
+	reComment       = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reTag           = regexp.MustCompile(`(?s)<[^>]+>`)
+	reSpaces        = regexp.MustCompile(`\n{3,}`)
+	reMarkdownPunct = regexp.MustCompile(`[*_#>\[\]()]`)
 )
 
 // htmlToMarkdown does a lightweight HTML→Markdown conversion.
@@ -144,7 +165,12 @@ func registerFetch(r *Registry) {
 		}
 		req.Header.Set("User-Agent", fetchUA)
 		req.Header.Set("Accept", "text/html,application/json,text/plain,*/*")
-		client := &http.Client{}
+		client := &http.Client{
+			Timeout: timeout,
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: timeout,
+			},
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return Result{IsErr: true, Output: err.Error()}
@@ -158,18 +184,18 @@ func registerFetch(r *Registry) {
 		if err != nil {
 			return Result{IsErr: true, Output: "read error: " + err.Error()}
 		}
+		body := string(data)
 		truncatedNote := ""
 		if len(data) > fetchMaxBytes {
-			data = data[:fetchMaxBytes]
+			body = utf8Prefix(body, fetchMaxBytes)
 			truncatedNote = "\n[content truncated at 5MB]"
 		}
-		body := string(data)
 		switch format {
 		case "html":
 			// raw
 		case "text":
 			body = htmlToMarkdown(body)
-			body = strings.TrimSpace(regexp.MustCompile(`[*_#>\[\]()`).ReplaceAllString(body, ""))
+			body = strings.TrimSpace(reMarkdownPunct.ReplaceAllString(body, ""))
 		default: // markdown
 			if strings.Contains(resp.Header.Get("Content-Type"), "html") {
 				body = htmlToMarkdown(body)

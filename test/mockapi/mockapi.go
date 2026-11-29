@@ -4,6 +4,7 @@
 package mockapi
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -63,9 +64,9 @@ func newMock(proto string, sc Scenario) *Mock {
 	idx := 0
 	var mu sync.Mutex
 	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body := make([]byte, r.ContentLength)
-		if r.ContentLength > 0 {
-			readFull(r, body)
+		var body []byte
+		if r.Body != nil {
+			body, _ = io.ReadAll(r.Body)
 		}
 		m.mu.Lock()
 		m.bodies = append(m.bodies, body)
@@ -105,17 +106,6 @@ func newMock(proto string, sc Scenario) *Mock {
 		}
 	}))
 	return m
-}
-
-func readFull(r *http.Request, buf []byte) {
-	off := 0
-	for off < len(buf) {
-		n, err := r.Body.Read(buf[off:])
-		off += n
-		if err != nil {
-			return
-		}
-	}
 }
 
 // MockAnthropic starts a mock anthropic server.

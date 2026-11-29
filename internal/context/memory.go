@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // DefaultContextPaths are checked at the project root.
@@ -64,27 +65,32 @@ func Load(opts Options) ([]MemoryFile, error) {
 	}
 	// 2. parents up to .git root
 	if opts.Root != "" {
-		var parents []string
-		dir := filepath.Dir(opts.Root)
-		for {
-			parents = append(parents, dir)
-			if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-				break
+		rootAbs, err := filepath.Abs(opts.Root)
+		if err == nil {
+			if _, gerr := os.Stat(filepath.Join(rootAbs, ".git")); gerr != nil {
+				var parents []string
+				dir := filepath.Dir(rootAbs)
+				for dir != rootAbs {
+					parents = append(parents, dir)
+					if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+						break
+					}
+					next := filepath.Dir(dir)
+					if next == dir {
+						break
+					}
+					dir = next
+				}
+				// closest-first ordering is more useful; reverse so root-most first
+				for i := len(parents) - 1; i >= 0; i-- {
+					add(filepath.Join(parents[i], "AFFER.md"), "parent")
+					add(filepath.Join(parents[i], "CLAUDE.md"), "parent")
+				}
 			}
-			next := filepath.Dir(dir)
-			if next == dir {
-				break
+			// 3. project root
+			for _, p := range paths {
+				add(filepath.Join(rootAbs, p), "project")
 			}
-			dir = next
-		}
-		// closest-first ordering is more useful; reverse so root-most first
-		for i := len(parents) - 1; i >= 0; i-- {
-			add(filepath.Join(parents[i], "AFFER.md"), "parent")
-			add(filepath.Join(parents[i], "CLAUDE.md"), "parent")
-		}
-		// 3. project root
-		for _, p := range paths {
-			add(filepath.Join(opts.Root, p), "project")
 		}
 	}
 	// 4. additional dirs
@@ -98,17 +104,30 @@ func Load(opts Options) ([]MemoryFile, error) {
 // between the project root and the file.
 func LoadSubtree(root, touchedPath string) []MemoryFile {
 	var out []MemoryFile
-	dir := filepath.Dir(touchedPath)
-	rootAbs, _ := filepath.Abs(root)
+	if root == "" || touchedPath == "" {
+		return out
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return out
+	}
+	target := touchedPath
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(rootAbs, target)
+	}
+	dir, err := filepath.Abs(filepath.Dir(target))
+	if err != nil {
+		return out
+	}
 	for {
-		dirAbs, _ := filepath.Abs(dir)
-		if !strings.HasPrefix(dirAbs, rootAbs) || dirAbs == rootAbs {
+		if !isWithinBoundary(rootAbs, dir) || sameResolvedPath(dir, rootAbs) {
 			break
 		}
 		for _, name := range []string{"AFFER.md", "CLAUDE.md"} {
 			p := filepath.Join(dir, name)
 			if data, err := os.ReadFile(p); err == nil {
-				out = append(out, MemoryFile{Path: p, Content: string(data), Source: "subtree"})
+				expanded, _ := ExpandImports(string(data), dir, 5)
+				out = append(out, MemoryFile{Path: p, Content: expanded, Source: "subtree"})
 			}
 		}
 		next := filepath.Dir(dir)
@@ -122,16 +141,47 @@ func LoadSubtree(root, touchedPath string) []MemoryFile {
 	return out
 }
 
-// isWithinBoundary guards @import against path escapes.
+func sameResolvedPath(a, b string) bool {
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if ra, err := filepath.EvalSymlinks(ca); err == nil {
+		ca = ra
+	}
+	if rb, err := filepath.EvalSymlinks(cb); err == nil {
+		cb = rb
+	}
+	return ca == cb
+}
+
+// resolveThroughExistingSymlinks resolves symlinks on the longest existing
+// ancestor so non-existent targets inside symlinked dirs still fail boundary checks.
+func resolveThroughExistingSymlinks(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return p
+	}
+	cur := abs
+	var tail []string
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				r = filepath.Join(r, tail[i])
+			}
+			return r
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// isWithinBoundary guards @import against path escapes (including symlinks and Unix root paths).
 func isWithinBoundary(baseDir, target string) bool {
-	baseAbs, err := filepath.Abs(baseDir)
-	if err != nil {
-		return false
-	}
-	targetAbs, err := filepath.Abs(target)
-	if err != nil {
-		return false
-	}
+	baseAbs := resolveThroughExistingSymlinks(baseDir)
+	targetAbs := resolveThroughExistingSymlinks(target)
 	rel, err := filepath.Rel(baseAbs, targetAbs)
 	if err != nil {
 		return false
@@ -151,7 +201,9 @@ func ExpandImports(content, baseDir string, maxDepth int) (string, error) {
 		if strings.HasPrefix(trimmed, "@") && !strings.Contains(trimmed, " ") {
 			target := strings.TrimPrefix(trimmed, "@")
 			full := target
-			if !filepath.IsAbs(target) {
+			if strings.HasPrefix(target, "/") || strings.HasPrefix(target, `\`) {
+				full, _ = filepath.Abs(target)
+			} else if !filepath.IsAbs(target) {
 				full = filepath.Join(baseDir, target)
 			}
 			if !isWithinBoundary(baseDir, full) {
@@ -204,6 +256,9 @@ func Render(files []MemoryFile, tokenBudget int) string {
 		if b.Len()+len(section) > maxChars {
 			remaining := maxChars - b.Len()
 			if remaining > 200 {
+				for remaining > 0 && !utf8.RuneStart(section[remaining]) {
+					remaining--
+				}
 				b.WriteString(section[:remaining] + "\n[... memory truncated at budget ...]\n")
 			}
 			break

@@ -9,9 +9,19 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
 )
+
+// RetryInfo describes one scheduled retry attempt after a transient failure.
+type RetryInfo struct {
+	Attempt     int
+	MaxAttempts int
+	StatusCode  int
+	Wait        time.Duration
+	Reason      string
+}
 
 // ChatRequest is a single chat completion request. Model is a bare model
 // id (no provider prefix).
@@ -22,6 +32,8 @@ type ChatRequest struct {
 	System         string
 	MaxTokens      int
 	ThinkingBudget int
+	OnRetry        func(RetryInfo)
+	OnStatus       func(string)
 }
 
 // ToolDef describes a callable tool exposed to the model.
@@ -76,13 +88,21 @@ func ParseModelRef(ref string) (providerName, modelID string) {
 
 // NewProvider builds a Provider from cfg. Unknown types yield an error.
 func NewProvider(cfg ProviderConfig) (Provider, error) {
+	if cfg.BaseURL == "" && cfg.Type == "gemini" {
+		cfg.BaseURL = Presets["gemini"].BaseURL
+	}
 	if cfg.BaseURL == "" {
 		return nil, fmt.Errorf("ai: provider %q: baseURL is required", cfg.Name)
 	}
-	if u, err := url.Parse(cfg.BaseURL); err != nil || u.Host == "" {
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, fmt.Errorf("ai: provider %q: invalid baseURL %q", cfg.Name, cfg.BaseURL)
 	}
-	switch cfg.Type {
+	typ := cfg.Type
+	if typ == "gemini" && strings.HasSuffix(strings.TrimSuffix(u.Path, "/"), "/openai") {
+		typ = "openai-compatible"
+	}
+	switch typ {
 	case "anthropic":
 		return newAnthropicProvider(cfg), nil
 	case "openai-compatible":
@@ -94,11 +114,9 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 	}
 }
 
-// baseProvider carries state shared by all adapters.
+// baseProvider carries immutable configuration shared across concurrent Chat calls.
 type baseProvider struct {
-	cfg   ProviderConfig
-	price schema.ModelPrice
-	model string
+	cfg ProviderConfig
 }
 
 func (b *baseProvider) Close() error { return nil }

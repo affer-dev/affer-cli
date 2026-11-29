@@ -1,6 +1,10 @@
 package tui
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/affer-dev/affer/internal/commands"
+)
 
 // InputKind classifies submitted user input.
 type InputKind int
@@ -19,6 +23,8 @@ type ParsedInput struct {
 	Name string
 	// Args is everything after the command name.
 	Args string
+	// Tokens contains quote-aware tokenized arguments for slash commands.
+	Tokens []string
 	// Text is the raw prompt text (prompt/multiline kinds).
 	Text string
 }
@@ -38,7 +44,11 @@ func ParseInput(raw string) ParsedInput {
 			name, args = rest[:i], strings.TrimSpace(rest[i+1:])
 		}
 		name = strings.ToLower(name)
-		return ParsedInput{Kind: InputSlash, Name: name, Args: args, Text: trimmed}
+		var tokens []string
+		if args != "" {
+			tokens = commands.SplitArgs(args)
+		}
+		return ParsedInput{Kind: InputSlash, Name: name, Args: args, Tokens: tokens, Text: trimmed}
 	}
 	if strings.Contains(s, "\n") {
 		return ParsedInput{Kind: InputMultiline, Text: s}

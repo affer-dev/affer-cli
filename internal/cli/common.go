@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/modelselect"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/store"
 )
 
 // loadConfig builds the effective config honoring --config/--data-dir.
@@ -27,6 +30,56 @@ func (c *CLI) loadConfig() (*config.Config, error) {
 // dbPath returns the session database path for cfg, creating the dir.
 func dbPath(cfg *config.Config) string {
 	return paths.DefaultDBPath(cfg.Data.Directory)
+}
+
+func (c *CLI) effectiveDataDir(cfg *config.Config) string {
+	if c.DataDir != "" {
+		return c.DataDir
+	}
+	if cfg != nil && cfg.Data.Directory != "" {
+		return cfg.Data.Directory
+	}
+	return paths.DataDir()
+}
+
+func (c *CLI) recentSessionModels(cfg *config.Config, st *store.Store) []string {
+	if st == nil {
+		dbFile := filepath.Join(c.effectiveDataDir(cfg), "state.db")
+		if _, err := os.Stat(dbFile); err != nil {
+			return nil
+		}
+		opened, err := store.Open(dbFile)
+		if err != nil {
+			return nil
+		}
+		defer opened.Close()
+		st = opened
+	}
+	sessList, err := st.ListSessionsWithFilter(store.ListSessionsFilter{AllProjects: true, Limit: 15, SortBy: "updated"})
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(sessList))
+	for _, s := range sessList {
+		if s.Model != "" {
+			out = append(out, s.Model)
+		}
+	}
+	return out
+}
+
+func (c *CLI) resolveModel(cfg *config.Config, explicit string, st *store.Store) string {
+	dataDir := c.effectiveDataDir(cfg)
+	var sessModels []string
+	if strings.TrimSpace(explicit) == "" && (cfg == nil || cfg.Model.IsZero()) {
+		sessModels = c.recentSessionModels(cfg, st)
+	}
+	return modelselect.ResolveInitial(modelselect.ResolveOptions{
+		ExplicitModel: explicit,
+		Cfg:           cfg,
+		DataDir:       dataDir,
+		SessionModels: sessModels,
+	})
 }
 
 // aiProviderConfig maps a config provider entry to an ai.ProviderConfig.
@@ -145,10 +198,20 @@ func projectDir() string {
 type aiPrice = schema.ModelPrice
 
 // resolveVia resolves any model ref against cfg, falling back to the
-// primary provider's credentials for empty refs.
+// connected/recent model for empty refs.
 func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelPrice, error) {
 	if modelRef == "" {
-		modelRef = cfg.Model.String()
+		dataDir := ""
+		if cfg != nil {
+			dataDir = cfg.Data.Directory
+		}
+		if dataDir == "" {
+			dataDir = paths.DataDir()
+		}
+		modelRef = modelselect.ResolveInitial(modelselect.ResolveOptions{Cfg: cfg, DataDir: dataDir})
+	}
+	if modelRef == "" {
+		return nil, schema.ModelPrice{}, fmt.Errorf("no model configured and no connected provider found; set \"model\" in affer.json or run `affer auth login <provider>`")
 	}
 	providerName, _ := ai.ParseModelRef(modelRef)
 	auth, _ := config.LoadAuth(paths.AuthPath())

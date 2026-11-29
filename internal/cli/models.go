@@ -1,11 +1,9 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -50,16 +48,25 @@ func (c *CLI) cmdModels(args []string) int {
 		return ExitError
 	}
 	if provider == "" {
-		provider = cfg.Model.Provider
+		if active := c.resolveModel(cfg, "", nil); active != "" {
+			provider, _ = ai.ParseModelRef(active)
+		}
 	}
-	if provider == "" {
-		fmt.Fprintln(c.err(), "affer models: no provider configured; use --provider")
-		return ExitUsage
+	if provider == "" && !all {
+		fmt.Fprintln(c.out(), "no connected providers or configured model (use --provider, --all, or `affer auth login <provider>`)")
+		return ExitOK
 	}
 
 	catalog := ai.LoadCatalog(cfg.Data.Directory)
 	if catalog == nil {
 		catalog = map[string]schema.ModelPrice{}
+	}
+	if all {
+		for k, v := range ai.AllBuiltinCatalog() {
+			if _, ok := catalog[k]; !ok {
+				catalog[k] = v
+			}
+		}
 	}
 	if refresh || len(catalog) == 0 {
 		fetched := c.fetchCatalog(cfg, provider)
@@ -68,7 +75,7 @@ func (c *CLI) cmdModels(args []string) int {
 		}
 		// Always include the builtin preset entries so `affer models`
 		// works offline; the fetch result is merged on top.
-		for k, v := range builtinCatalog(provider) {
+		for k, v := range ai.BuiltinCatalog(provider) {
 			if _, ok := catalog[k]; !ok {
 				catalog[k] = v
 			}
@@ -77,14 +84,15 @@ func (c *CLI) cmdModels(args []string) int {
 	}
 
 	var keys []string
-	for k := range catalog {
-		if strings.HasPrefix(k, provider+"/") {
-			keys = append(keys, k)
-		}
-	}
 	if all {
 		for k := range catalog {
 			keys = append(keys, k)
+		}
+	} else {
+		for k := range catalog {
+			if strings.HasPrefix(k, provider+"/") {
+				keys = append(keys, k)
+			}
 		}
 	}
 	sort.Strings(keys)
@@ -118,72 +126,12 @@ func (c *CLI) fetchCatalog(cfg *config.Config, provider string) map[string]schem
 		provCfg = cfg.Providers[provider]
 	}
 	aiCfg := aiProviderConfig(provider, provCfg)
-	if aiCfg.BaseURL == "" {
-		return nil
-	}
 	if !aiCfg.NoAuth && aiCfg.APIKey == "" {
 		if rr := config.ResolveKey(provider, cfg, auth, paths.AuthPath()); rr.Key != "" {
 			aiCfg.APIKey = rr.Key
 		}
 	}
-	url := strings.TrimSuffix(aiCfg.BaseURL, "/") + "/models"
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return nil
-	}
-	if aiCfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+aiCfg.APIKey)
-	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	var body struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
-		return nil
-	}
-	out := map[string]schema.ModelPrice{}
-	for _, m := range body.Data {
-		if m.ID == "" {
-			continue
-		}
-		out[provider+"/"+m.ID] = schema.ModelPrice{ContextWindow: 128000, DefaultMaxTokens: 4096}
-	}
-	return out
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return ai.FetchCatalog(ctx, aiCfg)
 }
-
-// builtinCatalog returns preset model entries for a provider.
-func builtinCatalog(provider string) map[string]schema.ModelPrice {
-	out := map[string]schema.ModelPrice{}
-	if _, ok := ai.Presets[provider]; ok {
-		switch provider {
-		case "anthropic":
-			out["anthropic/claude-sonnet-5-5"] = schema.ModelPrice{
-				Input: 3, Output: 15, ContextWindow: 200000, DefaultMaxTokens: 8192,
-				CanReason: true, SupportsAttachments: true,
-			}
-		case "openai":
-			out["openai/gpt-4o"] = schema.ModelPrice{
-				Input: 2.5, Output: 10, ContextWindow: 128000, DefaultMaxTokens: 4096,
-				CanReason: false, SupportsAttachments: true,
-			}
-		case "groq":
-			out["groq/openai/gpt-oss-20b"] = schema.ModelPrice{
-				Input: 0.1, Output: 0.5, ContextWindow: 131072, DefaultMaxTokens: 8192,
-			}
-		}
-	}
-	return out
-}
-
-var _ = time.Now
-var _ = os.Getenv

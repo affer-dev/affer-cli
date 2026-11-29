@@ -12,17 +12,24 @@ import (
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/checkpoint"
 	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/compact"
 	"github.com/affer-dev/affer/internal/config"
 	afercontext "github.com/affer-dev/affer/internal/context"
+	"github.com/affer-dev/affer/internal/eventbus"
+	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
+	"github.com/affer-dev/affer/internal/lsp"
+	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/skills"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/subagents"
 	"github.com/affer-dev/affer/internal/tools"
+	"github.com/google/uuid"
 )
 
 // Options carries everything the CLI wiring passes to RunInteractive.
@@ -39,6 +46,8 @@ type Options struct {
 	// PipedMode runs headless (stdin not a TTY): run the initial prompt
 	// or piped stdin and print the stream instead of starting Bubble Tea.
 	PipedMode bool
+	// Ephemeral skips disk rollout persistence and cleans up session state on exit.
+	Ephemeral bool
 }
 
 // App is the live TUI application state; it implements Controller.
@@ -51,32 +60,52 @@ type App struct {
 	sessionID string
 	Root      string
 	Custom    []commands.Command
+	Skills    []skills.Skill
+	Harness   *harness.Spec
 
 	permEngine *permissions.Engine
+	dataDir    string
+	bus        *eventbus.Bus
+	mcpClient  *mcp.Client
+	lspMgr     *lsp.Manager
+	catalogMu  sync.RWMutex
+	catalog    map[string]schema.ModelPrice
 
 	// Input is the current input buffer (TUI).
 	Input string
 
-	mu           sync.Mutex
-	cancel       context.CancelFunc
-	running      bool
-	exitReq      bool
-	themeName    string
-	sessionTitle string
-	modelRef     string
-	cost         float64
-	inTok        int64
-	outTok       int64
-	cacheTok     int64
-	mcpNames     []string
-	resolveProv  func(modelRef string) (ai.Provider, schema.ModelPrice, error)
+	mu              sync.Mutex
+	cancel          context.CancelFunc
+	running         bool
+	exitReq         bool
+	ephemeral       bool
+	sessionDeferred bool
+	rawMode         bool
+	hideThinking  bool
+	vimMode       bool
+	headless      bool
+	queuedCount   int
+	pendingSubmit string
+	pendingModal  string
+	pendingEditor bool
+	themeName     string
+	sessionTitle  string
+	modelRef      string
+	cost          float64
+	inTok         int64
+	outTok        int64
+	cacheTok      int64
+	mcpNames      []string
+	resolveProv   func(modelRef string) (ai.Provider, schema.ModelPrice, error)
 
 	// submitAsync, when set (by the Bubble Tea model), routes prompt
 	// submission through the event loop; nil runs synchronously.
 	submitAsync func(text string)
 
 	// UI request channel: permission prompts and ask-tool questions.
-	reqCh chan uiRequest
+	reqCh     chan uiRequest
+	closedCh  chan struct{}
+	closeOnce sync.Once
 }
 
 // uiRequest is a blocking question from the agent/tools to the UI.
@@ -94,15 +123,9 @@ type uiReply struct {
 	abort  bool
 }
 
-// newID generates a prefixed pseudo-unique id (time-based, mirrors the
-// agent's internal scheme).
+// newID generates a prefixed unique id.
 func newID(prefix string) string {
-	var rnd [8]byte
-	n := time.Now().UnixNano()
-	for i := range rnd {
-		rnd[i] = "0123456789abcdef"[byte(n>>(uint(i)*4))&0xf]
-	}
-	return fmt.Sprintf("%s_%x_%d", prefix, rnd, n)
+	return prefix + "_" + uuid.NewString()
 }
 
 // NewApp builds the full runtime stack (store, agent, permissions,
@@ -141,54 +164,110 @@ func NewApp(opts Options) (*App, error) {
 		VM:        NewViewModel(),
 		sessionID: opts.SessionID,
 		Root:      root,
+		dataDir:   dataDir,
+		catalog:   ai.LoadCatalog(dataDir),
+		bus:       eventbus.NewBus(),
 		themeName: cfg.TUI.Theme,
-		modelRef:  cfg.Model.String(),
+		modelRef:  pickInitialModel(cfg, dataDir, st),
+		ephemeral: opts.Ephemeral,
 		reqCh:     make(chan uiRequest, 8),
+		closedCh:  make(chan struct{}),
+	}
+	if len(app.catalog) == 0 {
+		app.catalog = ai.AllBuiltinCatalog()
 	}
 	app.Theme = GetTheme(app.themeName)
 	if app.themeName == "" {
 		app.themeName = config.DefaultTheme
 	}
-	app.resolveProv = app.providerResolver(paths.DataDir())
+	app.resolveProv = app.providerResolver(dataDir)
 
 	if app.sessionID == "" {
-		app.sessionID = newID("sess")
+		app.sessionID = store.NewUUIDv7()
+	} else if resolved, rerr := st.ResolveSession(app.sessionID, root, true); rerr == nil {
+		app.sessionID = resolved.ID
+		if resolved.Archived {
+			_, _ = st.UnarchiveSession(resolved.ID)
+		}
 	}
-	now := time.Now().UnixMilli()
+	var loadedSess *schema.Session
 	if sess, err := st.GetSession(app.sessionID); err == nil {
-		app.modelRef = sess.Model
+		loadedSess = sess
+		if sess.Model != "" {
+			app.modelRef = sess.Model
+		}
 		app.inTok, app.outTok, app.cacheTok = sess.PromptTokens, sess.CompletionTokens, sess.CacheReadTokens
 		app.cost = sess.Cost
 		app.sessionTitle = sess.Title
-	} else {
-		if _, err := st.CreateSession(&schema.Session{
-			ID: app.sessionID, ProjectDir: root, Model: app.modelRef,
-			TimeCreated: now, TimeUpdated: now,
-		}); err != nil {
-			st.Close()
-			return nil, err
+		if msgs, herr := st.History(app.sessionID, false); herr == nil && len(msgs) > 0 {
+			app.VM = buildViewModelFromHistory(msgs)
+			app.VM.InputTokens = sess.PromptTokens
+			app.VM.OutputTokens = sess.CompletionTokens
+			app.VM.CacheTokens = sess.CacheReadTokens
 		}
+	} else {
+		// Defer creating the session row until the user actually starts a
+		// conversation with a model (prevents saving empty unused sessions).
+		app.sessionDeferred = true
 	}
 
 	app.setupPermissions()
+	if loadedSess != nil {
+		app.restoreSessionPermissions(loadedSess)
+	}
 
 	summarizerModel := cfg.SmallModel.String()
 	if a, ok := cfg.Agents["summarizer"]; ok && !a.Model.IsZero() {
 		summarizerModel = a.Model.String()
+	} else if sp, _ := ai.ParseModelRef(summarizerModel); !app.HasProviderAuth(sp) {
+		summarizerModel = app.modelRef
 	}
 	titleModel := cfg.SmallModel.String()
 	if a, ok := cfg.Agents["title"]; ok && !a.Model.IsZero() {
 		titleModel = a.Model.String()
+	} else if tp, _ := ai.ParseModelRef(titleModel); !app.HasProviderAuth(tp) {
+		titleModel = ""
 	}
 
 	registry := tools.NewRegistry()
+	if len(cfg.MCPServers) > 0 {
+		app.mcpClient = connectTUIMCP(cfg, registry)
+	}
+	if len(cfg.LSP) > 0 {
+		app.lspMgr = startTUILSP(root, cfg)
+	}
 
+	var diagFn func(string) (string, error)
+	var lspWriteFn func(string)
+	if app.lspMgr != nil {
+		mgr := app.lspMgr
+		diagFn = func(p string) (string, error) {
+			return mgr.GetDiagnostics(p), nil
+		}
+		lspWriteFn = func(p string) {
+			uri := lsp.PathToURI(p)
+			if b, err := os.ReadFile(p); err == nil {
+				mgr.DidOpenAll(uri, "", string(b))
+				mgr.DidChangeAll(uri, string(b))
+				mgr.DidSaveAll(uri)
+			}
+		}
+	}
+	onWriteFn := func(p string) {
+		_, _ = checkpoint.SnapshotAfter(st, app.sessionID, "", p)
+		if lspWriteFn != nil {
+			lspWriteFn(p)
+		}
+	}
+
+	app.Harness = harness.LoadForProject(root)
 	aopts := agent.Options{
 		Model:             app.modelRef,
 		TitleModel:        titleModel,
-		System:            "You are affer, a coding assistant running in the user's terminal.",
+		HarnessLoader:     app.loadHarness,
 		ProjectDir:        root,
 		Store:             st,
+		Bus:               app.bus,
 		Perm:              app.permEngine,
 		Registry:          registry,
 		ResolveProvider:   app.resolveProv,
@@ -199,22 +278,126 @@ func NewApp(opts Options) (*App, error) {
 		AutoCompact:       cfg.AutoCompact,
 		Ask:               app.askFn(),
 		AskPermission:     app.askPermissionFn(),
+		Diagnostics:       diagFn,
+		OnFileWrite:       onWriteFn,
 		Task:              app.taskFn(registry),
+		TaskWithParent:    app.taskFnWithParent(registry),
 	}
 	app.Agent = agent.New(aopts)
 	app.Custom = commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
+	app.Skills = skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(root, ".affer", "skills"))
 	app.mcpNames = listMCPServers(cfg)
+	app.refreshQueuedCount()
 	return app, nil
 }
 
-// Close releases the store.
-func (a *App) Close() { a.Store.Close() }
+// Close releases the store, MCP clients, LSP servers, and bus.
+func (a *App) Close() {
+	a.closeOnce.Do(func() {
+		if a.closedCh != nil {
+			close(a.closedCh)
+		}
+		a.Interrupt()
+		if a.mcpClient != nil {
+			a.mcpClient.Close()
+		}
+		if a.lspMgr != nil {
+			a.lspMgr.Close()
+		}
+		if a.bus != nil {
+			a.bus.Close()
+		}
+		if a.Store != nil {
+			if a.ephemeral && a.sessionID != "" {
+				_ = a.Store.DeleteEphemeralSession(a.sessionID)
+			}
+			a.Store.Close()
+		}
+	})
+}
+
+func connectTUIMCP(cfg *config.Config, registry *tools.Registry) *mcp.Client {
+	cfgs := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
+	for _, name := range listMCPServers(cfg) {
+		sc := cfg.MCPServers[name]
+		if sc == nil {
+			continue
+		}
+		mc := mcp.ServerConfig{Name: name}
+		if sc.Command != "" {
+			mc.Transport = "stdio"
+			mc.Command = sc.Command
+			mc.Args = sc.Args
+			mc.Env = sc.Env
+		} else {
+			mc.Transport = "http"
+			mc.URL = sc.URL
+		}
+		cfgs = append(cfgs, mc)
+	}
+	if len(cfgs) == 0 {
+		return nil
+	}
+	c := mcp.NewClient()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c.ConnectAll(ctx, cfgs, 0)
+	for _, t := range c.Tools() {
+		mt := t
+		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(_ *tools.Context, args map[string]any) tools.Result {
+			cctx, cc := context.WithTimeout(context.Background(), 300*time.Second)
+			defer cc()
+			out, err := c.CallTool(cctx, mt.Name, args)
+			if err != nil {
+				return tools.Result{IsErr: true, Output: err.Error()}
+			}
+			return tools.Result{Output: out}
+		})
+	}
+	return c
+}
+
+func startTUILSP(root string, cfg *config.Config) *lsp.Manager {
+	names := make([]string, 0, len(cfg.LSP))
+	for k := range cfg.LSP {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	var cfgs []lsp.ServerConfig
+	for _, name := range names {
+		m := cfg.LSP[name]
+		cmdStr, _ := m["command"].(string)
+		if cmdStr == "" {
+			continue
+		}
+		var args []string
+		if rawArgs, ok := m["args"].([]any); ok {
+			for _, a := range rawArgs {
+				if s, ok := a.(string); ok {
+					args = append(args, s)
+				}
+			}
+		}
+		cfgs = append(cfgs, lsp.ServerConfig{Name: name, Command: cmdStr, Args: args})
+	}
+	if len(cfgs) == 0 {
+		return nil
+	}
+	mgr := lsp.NewManager(root)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mgr.StartAll(ctx, cfgs)
+	return mgr
+}
 
 // --- provider resolver ---
 
 func (a *App) providerResolver(dataDir string) func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
 	catalog := ai.LoadCatalog(dataDir)
 	return func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
+		if strings.TrimSpace(modelRef) == "" {
+			return nil, schema.ModelPrice{}, fmt.Errorf("no model connected; run /connect or /model to choose a connected model")
+		}
 		provName, modelID := ai.ParseModelRef(modelRef)
 		if modelID == "" {
 			return nil, schema.ModelPrice{}, fmt.Errorf("invalid model ref %q", modelRef)
@@ -296,11 +479,11 @@ func (a *App) makeSummarizer(modelRef string) compact.Summarizer {
 // --- permissions ---
 
 func (a *App) setupPermissions() {
-	pc := a.Cfg.Permissions
-	mode := permissions.ModeDefault
-	if pc.DefaultMode != "" {
-		mode = permissions.Mode(pc.DefaultMode)
+	var pc config.PermissionsConfig
+	if a.Cfg != nil {
+		pc = a.Cfg.Permissions
 	}
+	mode := pickInitialPermMode(a.Cfg, a.dataDir)
 	toolModes := map[string]permissions.Mode{}
 	for t, m := range pc.Modes {
 		toolModes[t] = permissions.Mode(m)
@@ -317,15 +500,69 @@ func (a *App) setupPermissions() {
 	}
 }
 
+func (a *App) ensurePermEngineLocked() {
+	if a.permEngine != nil {
+		return
+	}
+	a.setupPermissions()
+}
+
+func (a *App) restoreSessionPermissions(sess *schema.Session) {
+	mode := pickInitialPermMode(a.Cfg, a.dataDir)
+	var allowed []string
+	if sess != nil {
+		if sess.PermissionMode != "" && isValidPermMode(sess.PermissionMode) {
+			mode = permissions.NormalizeMode(permissions.Mode(sess.PermissionMode))
+		}
+		allowed = sess.SessionAllowedTools
+	}
+	a.mu.Lock()
+	a.ensurePermEngineLocked()
+	a.permEngine.SetMode(mode)
+	a.permEngine.SetSessionAllowed(allowed)
+	a.mu.Unlock()
+}
+
+func (a *App) persistSessionPermissions() {
+	if a.Store == nil || a.isSessionDeferred() {
+		return
+	}
+	a.mu.Lock()
+	sid := a.sessionID
+	mode := string(permissions.ModeDefault)
+	var allowed []string
+	if a.permEngine != nil {
+		mode = string(a.permEngine.Mode())
+		allowed = a.permEngine.SessionAllowedList()
+	}
+	a.mu.Unlock()
+	if sid != "" {
+		_ = a.Store.SetSessionPermissions(sid, mode, allowed)
+	}
+}
+
 func (a *App) askPermissionFn() func(permissions.ToolCall, string) (permissions.Tier, error) {
 	return func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
 		reply := make(chan uiReply, 1)
-		a.reqCh <- uiRequest{kind: "permission", call: call, preview: preview, reply: reply}
-		r := <-reply
-		if r.tier == permissions.TierAllowSession {
-			a.permEngine.Session.Allowed[call.Tool] = true
+		select {
+		case a.reqCh <- uiRequest{kind: "permission", call: call, preview: preview, reply: reply}:
+		case <-a.closedCh:
+			return permissions.TierDeny, fmt.Errorf("app closed")
 		}
-		return r.tier, nil
+		select {
+		case r := <-reply:
+			if r.tier == permissions.TierAllowSession {
+				a.mu.Lock()
+				if a.permEngine != nil {
+					a.permEngine.AddSessionAllow(call.Tool)
+				}
+				a.mu.Unlock()
+				a.persistSessionPermissions()
+			}
+			return r.tier, nil
+		case <-a.closedCh:
+			return permissions.TierDeny, fmt.Errorf("app closed")
+		}
 	}
 }
 
@@ -334,12 +571,20 @@ func (a *App) askFn() func([]tools.AskQuestion) ([]tools.AskAnswer, error) {
 		out := make([]tools.AskAnswer, 0, len(questions))
 		for _, q := range questions {
 			reply := make(chan uiReply, 1)
-			a.reqCh <- uiRequest{kind: "ask", question: q, reply: reply}
-			r := <-reply
-			if r.abort {
-				return out, nil
+			select {
+			case a.reqCh <- uiRequest{kind: "ask", question: q, reply: reply}:
+			case <-a.closedCh:
+				return out, fmt.Errorf("app closed")
 			}
-			out = append(out, tools.AskAnswer{Answer: r.answer})
+			select {
+			case r := <-reply:
+				if r.abort {
+					return out, nil
+				}
+				out = append(out, tools.AskAnswer{Answer: r.answer})
+			case <-a.closedCh:
+				return out, fmt.Errorf("app closed")
+			}
 		}
 		return out, nil
 	}
@@ -403,7 +648,14 @@ func listMCPServers(cfg *config.Config) []string {
 // --- subagent task spawning ---
 
 func (a *App) taskFn(registry *tools.Registry) func(description, prompt, agentName string) (string, error) {
+	fn := a.taskFnWithParent(registry)
 	return func(description, prompt, agentName string) (string, error) {
+		return fn("", "", description, prompt, agentName)
+	}
+}
+
+func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
 		def, ok := subagents.Get(paths.GlobalConfigDir(), filepath.Join(a.Root, ".affer", "agents"), agentName)
 		if !ok {
 			b := subagents.Builtin()
@@ -416,6 +668,7 @@ func (a *App) taskFn(registry *tools.Registry) func(description, prompt, agentNa
 		child := agent.New(agent.Options{
 			Model:               model,
 			System:              def.System,
+			HarnessLoader:       a.loadHarness,
 			ProjectDir:          a.Root,
 			Store:               a.Store,
 			Perm:                a.permEngine,
@@ -425,23 +678,84 @@ func (a *App) taskFn(registry *tools.Registry) func(description, prompt, agentNa
 			IsSubagent:          true,
 			SessionAllowedTools: def.Tools,
 		})
-		sessID := newID("sess")
+		sessID := store.NewUUIDv7()
 		now := time.Now().UnixMilli()
+		rootID := sessID
+		depth := 0
+		if parentSessionID != "" {
+			rootID = parentSessionID
+			depth = 1
+			if parent, perr := a.Store.GetSession(parentSessionID); perr == nil {
+				if parent.SessionID != "" {
+					rootID = parent.SessionID
+				}
+				depth = parent.AgentDepth + 1
+			}
+		}
 		if _, err := a.Store.CreateSession(&schema.Session{
-			ID: sessID, ProjectDir: a.Root, Model: model,
-			TimeCreated: now, TimeUpdated: now,
+			ID:              sessID,
+			ParentID:        parentSessionID,
+			ParentSessionID: rootID,
+			SessionID:       rootID,
+			Title:           description,
+			ProjectDir:      a.Root,
+			Model:           model,
+			Source:          "subagent",
+			Originator:      "affer-tui",
+			HistoryMode:     "paginated",
+			AgentRole:       agentName,
+			AgentNickname:   description,
+			AgentDepth:          depth,
+			HarnessVersion:      a.harnessVersion(),
+			TimeCreated:         now,
+			TimeUpdated:     now,
+			RecencyAt:       now,
 		}); err != nil {
 			return "", err
+		}
+		if parentSessionID != "" {
+			_ = a.Store.UpsertSpawnEdge(&schema.SpawnEdge{
+				ParentSessionID: parentSessionID,
+				ParentTurnID:    parentTurnID,
+				ChildSessionID:  sessID,
+				AgentRole:       agentName,
+				AgentNickname:   description,
+				Depth:           depth,
+				Status:          "running",
+				CreatedAt:       now,
+			})
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		ch, err := child.RunSession(ctx, sessID, prompt, nil)
 		if err != nil {
+			if parentSessionID != "" {
+				_ = a.Store.UpsertSpawnEdge(&schema.SpawnEdge{
+					ParentSessionID: parentSessionID,
+					ParentTurnID:    parentTurnID,
+					ChildSessionID:  sessID,
+					AgentRole:       agentName,
+					AgentNickname:   description,
+					Depth:           depth,
+					Status:          "failed",
+				})
+			}
 			return "", err
 		}
 		var events []schema.AgentEvent
 		for ev := range ch {
 			events = append(events, ev)
+		}
+		if parentSessionID != "" {
+			_ = a.Store.UpsertSpawnEdge(&schema.SpawnEdge{
+				ParentSessionID: parentSessionID,
+				ParentTurnID:    parentTurnID,
+				ChildSessionID:  sessID,
+				AgentRole:       agentName,
+				AgentNickname:   description,
+				Depth:           depth,
+				Status:          "completed",
+			})
 		}
 		return Stitch(events).LatestAssistantText(), nil
 	}
@@ -449,21 +763,78 @@ func (a *App) taskFn(registry *tools.Registry) func(description, prompt, agentNa
 
 // --- generation lifecycle ---
 
+func (a *App) isSessionDeferred() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sessionDeferred
+}
+
+// ensureSessionPersisted materializes a deferred startup / /new session in the
+// store right before starting a conversation turn.
+func (a *App) ensureSessionPersisted() (createdNow bool, err error) {
+	if a.Store == nil {
+		return false, nil
+	}
+	a.mu.Lock()
+	if !a.sessionDeferred {
+		a.mu.Unlock()
+		return false, nil
+	}
+	sid := a.sessionID
+	if sid == "" {
+		sid = store.NewUUIDv7()
+		a.sessionID = sid
+	}
+	root := a.Root
+	modelRef := a.modelRef
+	title := a.sessionTitle
+	eph := a.ephemeral
+	permMode := string(permissions.ModeDefault)
+	var allowedTools []string
+	if a.permEngine != nil {
+		permMode = string(a.permEngine.Mode())
+		allowedTools = a.permEngine.SessionAllowedList()
+	}
+	a.mu.Unlock()
+
+	now := time.Now().UnixMilli()
+	if _, err := a.Store.CreateSession(&schema.Session{
+		ID: sid, SessionID: sid, Title: title, ProjectDir: root, Model: modelRef,
+		PermissionMode: permMode, SessionAllowedTools: allowedTools,
+		HarnessVersion: a.harnessVersion(),
+		Source: "tui", Originator: "affer-tui", HistoryMode: "paginated", Ephemeral: eph,
+		TimeCreated: now, TimeUpdated: now, RecencyAt: now,
+	}); err != nil {
+		return false, err
+	}
+	a.mu.Lock()
+	a.sessionDeferred = false
+	a.mu.Unlock()
+	return true, nil
+}
+
 // SubmitPrompt sends a user prompt to the agent. The returned channel
 // streams events (usage already recorded); it closes when the run ends.
 // Returns (nil, false) if a generation is already running.
 func (a *App) SubmitPrompt(text string) (<-chan schema.AgentEvent, bool) {
+	createdNow, perr := a.ensureSessionPersisted()
+	if perr != nil {
+		a.Print("session save failed: " + perr.Error())
+		return nil, false
+	}
+
 	a.mu.Lock()
 	if a.running {
 		a.mu.Unlock()
 		return nil, false
 	}
 	a.running = true
+	sid := a.sessionID
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.mu.Unlock()
 
-	rawCh, err := a.Agent.RunSession(ctx, a.sessionID, text, nil)
+	rawCh, err := a.Agent.RunSession(ctx, sid, text, nil)
 	if err != nil {
 		a.mu.Lock()
 		a.running = false
@@ -473,28 +844,70 @@ func (a *App) SubmitPrompt(text string) (<-chan schema.AgentEvent, bool) {
 	}
 	out := make(chan schema.AgentEvent, 256)
 	go func() {
-		defer cancel()
 		defer close(out)
-		for ev := range rawCh {
-			a.recordUsage(ev)
-			out <- ev
+		curCh := rawCh
+		curCtx := ctx
+		curCancel := cancel
+		for {
+			for ev := range curCh {
+				a.recordUsage(ev)
+				out <- ev
+			}
+			aborted := curCtx.Err() != nil
+			curCancel()
+			if aborted || a.Store == nil {
+				break
+			}
+			qi, qerr := a.Store.PopQueuedItem(sid)
+			if qerr != nil || qi == nil {
+				break
+			}
+			a.refreshQueuedCount()
+			out <- schema.AgentEvent{Type: "notice", SessionID: sid, Message: "running queued prompt: " + previewLine(qi.Prompt, 80)}
+			curCtx, curCancel = context.WithCancel(context.Background())
+			a.mu.Lock()
+			a.cancel = curCancel
+			a.mu.Unlock()
+			nextCh, nerr := a.Agent.RunSession(curCtx, sid, qi.Prompt, nil)
+			if nerr != nil {
+				curCancel()
+				out <- schema.AgentEvent{Type: "error", SessionID: sid, Message: "queued run failed: " + nerr.Error()}
+				break
+			}
+			_ = a.Store.MarkQueuedDone(qi.ID)
+			a.refreshQueuedCount()
+			curCh = nextCh
+		}
+		if createdNow && a.Store != nil {
+			if has, herr := a.Store.HasMessages(sid); herr == nil && !has {
+				_ = a.Store.DeleteSession(sid)
+				a.mu.Lock()
+				if a.sessionID == sid {
+					a.sessionDeferred = true
+				}
+				a.mu.Unlock()
+			}
 		}
 		a.mu.Lock()
 		a.running = false
+		a.cancel = nil
 		a.mu.Unlock()
+		a.refreshQueuedCount()
 	}()
 	return out, true
 }
 
-// recordUsage accumulates cost/tokens and persists to the session.
+// recordUsage accumulates cost/tokens and persists to the session without opening providers.
 func (a *App) recordUsage(ev schema.AgentEvent) {
 	if ev.Type != "round_end" || ev.Usage == nil {
 		return
 	}
-	_, price, err := a.resolveProv(a.modelRef)
-	if err != nil {
-		price = schema.ModelPrice{}
-	}
+	a.mu.Lock()
+	ref := a.modelRef
+	a.mu.Unlock()
+	a.catalogMu.RLock()
+	price := a.catalog[ref]
+	a.catalogMu.RUnlock()
 	cost := ev.Usage.ComputeCost(price)
 	a.mu.Lock()
 	a.inTok += int64(ev.Usage.Input)
@@ -523,7 +936,7 @@ func (a *App) IsRunning() bool {
 
 // --- Controller impl ---
 
-func (a *App) Print(msg string) { a.VM.Notice = msg }
+func (a *App) Print(msg string) { a.VM.AddNotice(msg) }
 
 func (a *App) Submit(text string) {
 	if a.submitAsync != nil {
@@ -543,12 +956,21 @@ func (a *App) Submit(text string) {
 
 func (a *App) ClearMessages()          { a.VM = NewViewModel() }
 func (a *App) Exit()                   { a.exitReq = true }
+func (a *App) OpenModal(kind string)   { a.pendingModal = kind }
+func (a *App) IsHeadless() bool        { return a.headless }
+func (a *App) OpenEditor()             { a.pendingEditor = true }
 func (a *App) NotImplemented(n string) { a.Print("/" + n + ": not implemented yet") }
 func (a *App) SessionID() string       { return a.sessionID }
 
 func (a *App) SetSessionTitle(title string) {
-	a.Store.SetTitle(a.sessionID, title, time.Now().UnixMilli())
+	a.mu.Lock()
 	a.sessionTitle = title
+	deferred := a.sessionDeferred
+	sid := a.sessionID
+	a.mu.Unlock()
+	if !deferred && a.Store != nil {
+		a.Store.SetTitle(sid, title, time.Now().UnixMilli())
+	}
 }
 
 func (a *App) SessionTitle() string { return a.sessionTitle }
@@ -566,19 +988,85 @@ func (a *App) SetTheme(name string) bool {
 	return false
 }
 
-func (a *App) ModelRef() string { return a.modelRef }
+func normalizePermMode(m string) string {
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case "acceptedits", "accept-edits":
+		return string(permissions.ModeAcceptEdits)
+	case "plan":
+		return string(permissions.ModePlan)
+	case "bypasspermissions", "bypass-permissions":
+		return string(permissions.ModeBypass)
+	case "default", "":
+		return string(permissions.ModeDefault)
+	default:
+		return m
+	}
+}
 
-// PermMode returns the active permissions mode ("" → default).
+func (a *App) ModelRef() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.modelRef
+}
+
+// PermMode returns the active permissions mode ("default", "acceptEdits", "plan", "bypassPermissions").
 func (a *App) PermMode() string {
-	if a.permEngine == nil {
+	a.mu.Lock()
+	eng := a.permEngine
+	a.mu.Unlock()
+	if eng == nil {
 		return string(permissions.ModeDefault)
 	}
-	return string(a.permEngine.Cfg.Mode)
+	return normalizePermMode(string(eng.Mode()))
+}
+
+// SetPermMode switches the active permissions mode.
+func (a *App) SetPermMode(mode string) bool {
+	norm := normalizePermMode(mode)
+	switch permissions.Mode(norm) {
+	case permissions.ModeDefault, permissions.ModeAcceptEdits, permissions.ModePlan, permissions.ModeBypass:
+	default:
+		return false
+	}
+	a.mu.Lock()
+	if a.permEngine != nil {
+		a.permEngine.SetMode(permissions.Mode(norm))
+	}
+	a.mu.Unlock()
+	a.recordPermMode(norm)
+	a.persistSessionPermissions()
+	return true
+}
+
+// CyclePermMode advances default -> acceptEdits -> plan -> bypassPermissions -> default.
+func (a *App) CyclePermMode() string {
+	cur := a.PermMode()
+	order := []permissions.Mode{
+		permissions.ModeDefault,
+		permissions.ModeAcceptEdits,
+		permissions.ModePlan,
+		permissions.ModeBypass,
+	}
+	next := order[0]
+	for i, m := range order {
+		if string(m) == cur {
+			next = order[(i+1)%len(order)]
+			break
+		}
+	}
+	a.SetPermMode(string(next))
+	return string(next)
 }
 
 func (a *App) SetModel(ref string) {
+	a.mu.Lock()
 	a.modelRef = ref
-	a.Store.SetSessionMeta(a.sessionID, "", ref, "", 0)
+	a.mu.Unlock()
+	if a.Agent != nil {
+		a.Agent.SetModel(ref)
+	}
+	_ = a.Store.SetSessionModel(a.sessionID, ref)
+	a.recordModelChoice(ref)
 }
 
 func (a *App) CostAndTokens() (float64, int64, int64, int64) {
@@ -588,18 +1076,68 @@ func (a *App) CostAndTokens() (float64, int64, int64, int64) {
 }
 
 func (a *App) ListSessions() []SessionInfo {
-	ss, err := a.Store.ListSessions(a.Root, 20, false)
+	return a.ListSessionsScoped(false)
+}
+
+// ListSessionsScoped returns conversation sessions for the current project or across all projects.
+func (a *App) ListSessionsScoped(allProjects bool) []SessionInfo {
+	if a.Store == nil {
+		return nil
+	}
+	ss, err := a.Store.ListConversationSessions(a.Root, 50, allProjects)
 	if err != nil {
 		return nil
 	}
 	out := make([]SessionInfo, 0, len(ss))
 	for _, s := range ss {
-		out = append(out, SessionInfo{ID: s.ID, Title: s.Title})
+		out = append(out, SessionInfo{
+			ID:               s.ID,
+			Title:            s.Title,
+			FirstUserMessage: s.FirstUserMessage,
+			Preview:          s.Preview,
+			ProjectDir:       s.ProjectDir,
+			TimeCreated:      s.TimeCreated,
+			TimeUpdated:      s.TimeUpdated,
+			RecencyAt:        s.RecencyAt,
+			IsPinned:         s.IsPinned,
+			Model:            s.Model,
+		})
 	}
 	return out
 }
 
-// NewSession creates a fresh session and switches the app to it.
+// RenameSession updates a session's title in the store.
+func (a *App) RenameSession(id, title string) error {
+	if err := a.Store.SetTitle(id, title, time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	if id == a.sessionID {
+		a.sessionTitle = title
+	}
+	return nil
+}
+
+// DeleteSessionByID removes a session from the store; if the active session
+// is deleted, it switches to the most recent remaining session or creates a new one.
+func (a *App) DeleteSessionByID(id string) error {
+	if id == a.sessionID && a.IsRunning() {
+		return fmt.Errorf("cannot delete active session while response is running")
+	}
+	if err := a.Store.DeleteSession(id); err != nil {
+		return err
+	}
+	if id == a.sessionID {
+		remaining := a.ListSessions()
+		if len(remaining) > 0 {
+			return a.ResumeSession(remaining[0].ID)
+		}
+		a.NewSession()
+	}
+	return nil
+}
+
+// NewSession opens a fresh deferred session; it is only persisted once the
+// user starts a conversation.
 func (a *App) NewSession() {
 	a.mu.Lock()
 	if a.running {
@@ -607,33 +1145,44 @@ func (a *App) NewSession() {
 		a.Print("cannot start a new session while generation is running")
 		return
 	}
-	a.mu.Unlock()
-	sid := newID("sess")
-	now := time.Now().UnixMilli()
-	if _, err := a.Store.CreateSession(&schema.Session{
-		ID: sid, ProjectDir: a.Root, TimeCreated: now, TimeUpdated: now,
-	}); err != nil {
-		a.Print("new session failed: " + err.Error())
-		return
-	}
+	sid := store.NewUUIDv7()
 	a.sessionID = sid
 	a.sessionTitle = ""
+	a.ephemeral = false
+	a.sessionDeferred = true
+	a.inTok = 0
+	a.outTok = 0
+	a.cacheTok = 0
+	a.cost = 0
+	a.queuedCount = 0
+	modelRef := a.modelRef
+	if a.permEngine != nil {
+		a.permEngine.SetSessionAllowed(nil)
+	}
+	a.mu.Unlock()
+	if a.Agent != nil && modelRef != "" {
+		a.Agent.SetModel(modelRef)
+	}
 	a.VM = NewViewModel()
 	a.Print("new session " + sid)
 }
 
 func (a *App) ForkSession() error {
+	if a.isSessionDeferred() {
+		return fmt.Errorf("no conversation to fork yet — send a prompt first")
+	}
 	base := ""
 	if s, err := a.Store.GetSession(a.sessionID); err == nil {
 		base = s.Title
 	}
 	title := store.SuggestForkTitle(base)
-	newSID := newID("sess")
+	newSID := store.NewUUIDv7()
 	if err := a.Store.ForkSession(a.sessionID, newSID, title); err != nil {
 		return err
 	}
 	a.sessionID = newSID
 	a.sessionTitle = title
+	a.ephemeral = false
 	a.Print("forked to " + newSID)
 	return nil
 }
@@ -669,6 +1218,8 @@ func (a *App) CompactSession() error {
 	summarizerModel := a.Cfg.SmallModel.String()
 	if ag, ok := a.Cfg.Agents["summarizer"]; ok && !ag.Model.IsZero() {
 		summarizerModel = ag.Model.String()
+	} else if sp, _ := ai.ParseModelRef(summarizerModel); !a.HasProviderAuth(sp) {
+		summarizerModel = a.modelRef
 	}
 	_, err = compact.Compact(context.Background(), compact.Options{
 		Store: a.Store, SessionID: a.sessionID, ContextWindow: price.ContextWindow,
@@ -677,7 +1228,16 @@ func (a *App) CompactSession() error {
 	return err
 }
 
-func (a *App) ToolNames() []string { return tools.NewRegistry().Names() }
+func (a *App) ToolNames() []string {
+	names := tools.NewRegistry().Names()
+	if a.mcpClient != nil {
+		for _, mt := range a.mcpClient.Tools() {
+			names = append(names, mt.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
 
 func (a *App) SubagentNames() []string {
 	defs := subagents.LoadAll(paths.GlobalConfigDir(), filepath.Join(a.Root, ".affer", "agents"))
@@ -711,7 +1271,138 @@ func (a *App) LSPServerNames() []string {
 
 func (a *App) ConfigSummary() string {
 	return fmt.Sprintf("model %s  theme %s  autoCompact %v  data %s",
-		a.modelRef, a.themeName, a.Cfg.AutoCompact, paths.DefaultDBPath(paths.DataDir()))
+		a.modelRef, a.themeName, a.Cfg.AutoCompact, paths.DefaultDBPath(a.dataDir))
+}
+
+func (a *App) ToggleRawMode() bool {
+	a.mu.Lock()
+	a.rawMode = !a.rawMode
+	v := a.rawMode
+	a.mu.Unlock()
+	return v
+}
+
+func (a *App) IsRawMode() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.rawMode
+}
+
+func (a *App) ToggleThinkingHidden() bool {
+	a.mu.Lock()
+	a.hideThinking = !a.hideThinking
+	v := a.hideThinking
+	a.mu.Unlock()
+	return v
+}
+
+func (a *App) IsThinkingHidden() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.hideThinking
+}
+
+func (a *App) PermissionsSummary() string {
+	if a.permEngine == nil {
+		return "mode: default"
+	}
+	allowed := a.permEngine.SessionAllowedList()
+	summary := fmt.Sprintf("mode: %s (%s)\nallow: %d rules  ask: %d rules  deny: %d rules  addDirs: %d",
+		a.PermMode(), ModeLabel(a.PermMode()),
+		len(a.permEngine.Cfg.Rules.Allow), len(a.permEngine.Cfg.Rules.Ask), len(a.permEngine.Cfg.Rules.Deny),
+		len(a.permEngine.Cfg.AdditionalDirs))
+	if len(allowed) > 0 {
+		summary += "\nsessionAllow: " + strings.Join(allowed, ", ")
+	}
+	return summary
+}
+
+func (a *App) ContextSummary() string {
+	a.catalogMu.RLock()
+	cw := a.catalog[a.modelRef].ContextWindow
+	a.catalogMu.RUnlock()
+	return fmt.Sprintf("model: %s  contextWindow: %d\n%s", a.modelRef, cw, a.MemorySummary())
+}
+
+func (a *App) loadHarness() *harness.Spec {
+	spec := harness.LoadForProject(a.Root)
+	a.mu.Lock()
+	a.Harness = spec
+	a.mu.Unlock()
+	return spec
+}
+
+func (a *App) harnessVersion() string {
+	if spec := a.loadHarness(); spec != nil {
+		return spec.Version
+	}
+	return ""
+}
+
+func (a *App) AgentSummary() string {
+	subs := a.SubagentNames()
+	ver := a.harnessVersion()
+	if ver == "" {
+		ver = "-"
+	}
+	return fmt.Sprintf("model: %s  mode: %s  harness: %s\nsubagents: %s", a.modelRef, a.PermMode(), ver, strings.Join(subs, ", "))
+}
+
+func (a *App) StatusSummary() string {
+	cost, in, out, cache := a.CostAndTokens()
+	ver := a.harnessVersion()
+	if ver != "" {
+		return fmt.Sprintf("session %s  model %s  mode %s  harness %s  cost $%.4f  tokens in=%d out=%d cache=%d",
+			a.sessionID, a.modelRef, a.PermMode(), ver, cost, in, out, cache)
+	}
+	return fmt.Sprintf("session %s  model %s  mode %s  cost $%.4f  tokens in=%d out=%d cache=%d",
+		a.sessionID, a.modelRef, a.PermMode(), cost, in, out, cache)
+}
+
+func (a *App) TodosSummary() string {
+	sess, err := a.Store.GetSession(a.sessionID)
+	if err != nil || strings.TrimSpace(sess.TodosJSON) == "" {
+		return "no todos recorded"
+	}
+	return "todos: " + sess.TodosJSON
+}
+
+func (a *App) ModelListSummary() string {
+	active := a.modelRef
+	if active == "" {
+		active = "(none)"
+	}
+	choices := a.ConnectedCatalogModels()
+	if len(choices) == 0 {
+		return "active model: " + active + "\nno connected providers (run /connect to add an API key)"
+	}
+	var keys []string
+	for _, mc := range choices {
+		keys = append(keys, mc.Ref)
+	}
+	return "active: " + active + "\ncatalog (connected):\n  " + strings.Join(keys, "\n  ")
+}
+
+func (a *App) AddDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fmt.Errorf("directory required")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(abs)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("not a directory: %s", dir)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.Cfg.Permissions.AdditionalDirectories = append(a.Cfg.Permissions.AdditionalDirectories, abs)
+	if a.permEngine != nil {
+		a.permEngine.AddAdditionalDir(abs)
+	}
+	return nil
 }
 
 func (a *App) MemorySummary() string {
@@ -735,12 +1426,244 @@ func (a *App) CustomCommands() []string {
 	return names
 }
 
-func (a *App) RunCustomCommand(name, args string) (string, bool) {
-	cmd, ok := commands.Find(a.Custom, name)
+func (a *App) CustomCommandDefs() []commands.Command {
+	return append([]commands.Command(nil), a.Custom...)
+}
+
+func (a *App) LoadedSkills() []skills.Skill {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]skills.Skill(nil), a.Skills...)
+}
+
+func (a *App) RunSkill(name, args string) (string, bool) {
+	sk, ok := skills.Find(a.LoadedSkills(), name)
 	if !ok {
 		return "", false
 	}
-	out, err := commands.Expand(cmd, commands.ExpandOptions{ProjectRoot: a.Root, Args: args})
+	var b strings.Builder
+	fmt.Fprintf(&b, "Apply skill %q", sk.Name)
+	if sk.Path != "" {
+		fmt.Fprintf(&b, " (%s)", sk.Path)
+	}
+	b.WriteString(":\n\n")
+	b.WriteString(sk.Body)
+	if strings.TrimSpace(args) != "" {
+		b.WriteString("\n\nTask:\n")
+		b.WriteString(strings.TrimSpace(args))
+	}
+	return b.String(), true
+}
+
+func (a *App) MCPPrompts() []mcp.Prompt {
+	if a.mcpClient == nil {
+		return nil
+	}
+	return a.mcpClient.Prompts()
+}
+
+func (a *App) RunMCPPrompt(fullName, args string) (string, error) {
+	if a.mcpClient == nil {
+		return "", fmt.Errorf("no MCP client connected")
+	}
+	toks := commands.SplitArgs(args)
+	for _, p := range a.mcpClient.Prompts() {
+		cand := sanitizeMCPToken(p.Server) + ":" + sanitizeMCPToken(p.Name)
+		if !strings.EqualFold(cand, fullName) {
+			continue
+		}
+		kv := map[string]string{}
+		for i, aDef := range p.Arguments {
+			if i < len(toks) {
+				kv[aDef.Name] = toks[i]
+			}
+		}
+		return a.mcpClient.GetPrompt(context.Background(), p.Server, p.Name, kv)
+	}
+	return "", fmt.Errorf("MCP prompt not found: %s", fullName)
+}
+
+func (a *App) ReloadExtensions() (int, int, int) {
+	customs := commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(a.Root, ".affer", "commands"))
+	sks := skills.Load(filepath.Join(paths.GlobalConfigDir(), "skills"), filepath.Join(a.Root, ".affer", "skills"))
+	mems, _ := a.memoryLoader()(a.Root)
+	a.mu.Lock()
+	a.Custom = customs
+	a.Skills = sks
+	a.mu.Unlock()
+	return len(customs), len(sks), len(mems)
+}
+
+func (a *App) ValidateModelRef(ref string) (string, string, bool) {
+	q := strings.TrimSpace(ref)
+	if q == "" {
+		return "", "usage: /model <provider/id>", false
+	}
+	choices := a.CatalogModels()
+	// Exact catalog match
+	for _, mc := range choices {
+		if strings.EqualFold(mc.Ref, q) {
+			if !mc.Connected {
+				return mc.Ref, "provider " + mc.Provider + " has no API key — run /connect", true
+			}
+			return mc.Ref, "", true
+		}
+	}
+	// Bare model ID matching a unique catalog model
+	if !strings.Contains(q, "/") {
+		var matches []ModelChoice
+		for _, mc := range choices {
+			if strings.EqualFold(mc.ModelID, q) {
+				matches = append(matches, mc)
+			}
+		}
+		if len(matches) == 1 {
+			hint := ""
+			if !matches[0].Connected {
+				hint = "provider " + matches[0].Provider + " has no API key — run /connect"
+			}
+			return matches[0].Ref, hint, true
+		}
+		if len(matches) > 1 {
+			var refs []string
+			for _, m := range matches {
+				refs = append(refs, m.Ref)
+			}
+			return "", "ambiguous model ID; specify one of: " + strings.Join(refs, ", "), false
+		}
+		return "", fmt.Sprintf("invalid model %q (want <provider>/<model>; run /models to browse)", q), false
+	}
+	prov, id := ai.ParseModelRef(q)
+	if prov == "" || id == "" {
+		return "", fmt.Sprintf("invalid model %q (want <provider>/<model>)", q), false
+	}
+	knownProv := prov == "test"
+	if _, ok := ai.Presets[prov]; ok {
+		knownProv = true
+	}
+	if a.Cfg != nil {
+		if _, ok := a.Cfg.Providers[prov]; ok {
+			knownProv = true
+		}
+	}
+	if !knownProv {
+		best := ""
+		bestDist := 999
+		for name := range ai.Presets {
+			if d := editDistance(strings.ToLower(prov), strings.ToLower(name)); d < bestDist {
+				bestDist = d
+				best = name
+			}
+		}
+		if best != "" && bestDist <= 3 {
+			return "", fmt.Sprintf("unknown provider %q (did you mean %s? run /models to browse)", prov, best), false
+		}
+		return "", fmt.Sprintf("unknown provider %q (run /models to browse available providers)", prov), false
+	}
+	if !a.HasProviderAuth(prov) {
+		return q, "provider " + prov + " has no API key — run /connect", true
+	}
+	return q, "", true
+}
+
+func (a *App) ModelChoicesFiltered(filter string) string {
+	q := strings.ToLower(strings.TrimSpace(filter))
+	choices := a.ConnectedCatalogModels()
+	if len(choices) == 0 {
+		return "no connected providers (run /connect to add an API key)"
+	}
+	var rows []string
+	for _, mc := range choices {
+		if q != "" {
+			if _, ok := FuzzyMatchScore(q, mc.Ref, mc.Provider, mc.ModelID); !ok {
+				continue
+			}
+		}
+		mark := "✓"
+		if mc.Active {
+			mark = "●"
+		}
+		rows = append(rows, fmt.Sprintf("  %s %s (%s)", mark, mc.Ref, formatModelBadge(mc)))
+		if len(rows) >= 24 {
+			break
+		}
+	}
+	if len(rows) == 0 {
+		return "no connected models match " + fmt.Sprintf("%q", filter)
+	}
+	return fmt.Sprintf("models matching %q (active: %s):\n%s", filter, a.ModelRef(), strings.Join(rows, "\n"))
+}
+
+func (a *App) ModelChoicesForComplete(_ string) []ArgCandidate {
+	choices := a.ConnectedCatalogModels()
+	out := make([]ArgCandidate, 0, len(choices))
+	for _, mc := range choices {
+		badge := formatModelBadge(mc)
+		if mc.Active {
+			badge = "active · " + badge
+		}
+		out = append(out, ArgCandidate{
+			Value: mc.Ref,
+			Desc:  badge,
+			Badge: mc.Provider,
+		})
+	}
+	return out
+}
+
+func (a *App) SessionCandidates(includeArchived bool) []ArgCandidate {
+	if a.Store == nil {
+		return nil
+	}
+	var (
+		ss  []*schema.Session
+		err error
+	)
+	if includeArchived {
+		ss, err = a.Store.ListSessions(a.Root, 50, true)
+	} else {
+		ss, err = a.Store.ListConversationSessions(a.Root, 50, false)
+	}
+	if err != nil {
+		return nil
+	}
+	out := make([]ArgCandidate, 0, len(ss))
+	for _, s := range ss {
+		if includeArchived && !s.Archived {
+			continue
+		}
+		title := nonEmptyOr(s.Title, nonEmptyOr(s.FirstUserMessage, nonEmptyOr(s.Preview, "(untitled)")))
+		out = append(out, ArgCandidate{Value: s.ID, Desc: truncate(title, 52), Badge: s.Model})
+	}
+	return out
+}
+
+func (a *App) confirmCustomShell(shellCmd string) bool {
+	if a.permEngine == nil {
+		return false
+	}
+	// Evaluate non-interactively (AskFn=nil) so rules, bashAllow, and
+	// bypassPermissions authorize safely without blocking the Bubble Tea UI loop.
+	res := a.permEngine.EvaluateNonInteractive(permissions.ToolCall{
+		Tool: "bash",
+		Args: map[string]any{"command": shellCmd},
+	}, shellCmd)
+	return res.Tier >= permissions.TierAllowOnce
+}
+
+func (a *App) RunCustomCommand(name, args string) (string, bool) {
+	a.mu.Lock()
+	customs := append([]commands.Command(nil), a.Custom...)
+	a.mu.Unlock()
+	cmd, ok := commands.Find(customs, name)
+	if !ok {
+		return "", false
+	}
+	out, err := commands.Expand(cmd, commands.ExpandOptions{
+		ProjectRoot:  a.Root,
+		Args:         args,
+		ConfirmShell: a.confirmCustomShell,
+	})
 	if err != nil {
 		return "command expansion failed: " + err.Error(), true
 	}

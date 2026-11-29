@@ -355,3 +355,161 @@ func TestListSessions(t *testing.T) {
 		t.Fatalf("all: %v", got)
 	}
 }
+
+func TestTier1StoreEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	specialPath := filepath.Join(dir, "db #1?.sqlite")
+	st, err := Open(specialPath)
+	if err != nil {
+		t.Fatalf("open special path: %v", err)
+	}
+	defer st.Close()
+
+	// Nullable title scan + targeted metadata updates.
+	if _, err := st.DB().Exec(`INSERT INTO sessions(id, title, project_dir, time_created, time_updated) VALUES('snull', NULL, '/p', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	sn, err := st.GetSession("snull")
+	if err != nil || sn.Title != "" {
+		t.Fatalf("GetSession nullable title: %+v err=%v", sn, err)
+	}
+
+	// ForkSession remaps part JSON ID and DeleteMessagesAfter clears deleted summary_message_id.
+	st.CreateSession(mkSession("orig"))
+	m1 := &schema.Message{ID: "om1", SessionID: "orig", Role: schema.RoleUser, TimeCreated: 1, Parts: []schema.Part{schema.NewTextPart("op1", "hi")}}
+	m2 := &schema.Message{ID: "om2", SessionID: "orig", Role: schema.RoleAssistant, TimeCreated: 2, Parts: []schema.Part{schema.NewTextPart("op2", "summary")}}
+	st.AppendMessage(m1)
+	st.AppendMessage(m2)
+	st.SetSessionSummary("orig", "om2")
+	if err := st.ForkSession("orig", "fk", "Orig (fork)"); err != nil {
+		t.Fatal(err)
+	}
+	fh, err := st.History("fk", true)
+	if err != nil || len(fh) != 2 || fh[0].Parts[0].ID != "op1_fork_fk" {
+		t.Fatalf("forked part ID not remapped: %+v err=%v", fh, err)
+	}
+	if err := st.DeleteMessagesAfter("orig", "om1"); err != nil {
+		t.Fatal(err)
+	}
+	origAfter, _ := st.GetSession("orig")
+	if origAfter.SummaryMessageID != "" {
+		t.Fatalf("dangling summary_message_id after truncate: %q", origAfter.SummaryMessageID)
+	}
+
+	// RepairTrailingToolCalls with same timestamp across two sessions does not collide.
+	for _, sid := range []string{"r1", "r2"} {
+		st.CreateSession(mkSession(sid))
+		st.AppendMessage(&schema.Message{
+			ID: "a-" + sid, SessionID: sid, Role: schema.RoleAssistant, TimeCreated: 10,
+			Parts: []schema.Part{{ID: "tc-" + sid, Type: schema.PartToolCall, CallID: "c1", Tool: "read", Time: 10}},
+		})
+		if err := st.RepairTrailingToolCalls(sid, 12345); err != nil {
+			t.Fatalf("repair %s: %v", sid, err)
+		}
+	}
+
+	// Snapshot MessageID roundtrip + SuggestForkTitle edge cases.
+	if err := st.SnapshotInsert(&schema.Snapshot{ID: "snapm", SessionID: "r1", MessageID: "msg-99", Path: "a.go", Content: "hi", Version: "initial", TimeCreated: 1}); err != nil {
+		t.Fatal(err)
+	}
+	sg, err := st.SnapshotGet("snapm")
+	if err != nil || sg.MessageID != "msg-99" {
+		t.Fatalf("SnapshotGet messageID: %+v err=%v", sg, err)
+	}
+	if got := SuggestForkTitle("Foo (fork x-2)"); got != "Foo (fork x-2) (fork)" {
+		t.Errorf("SuggestForkTitle negative: %q", got)
+	}
+}
+
+func TestSessionPermissionsPersistenceAndFork(t *testing.T) {
+	st := openTest(t)
+	s := mkSession("perm-src")
+	s.PermissionMode = "bypassPermissions"
+	s.SessionAllowedTools = []string{"Write", "bash", "Bash"}
+	if _, err := st.CreateSession(s); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetSession("perm-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PermissionMode != "bypassPermissions" {
+		t.Fatalf("PermissionMode = %q, want bypassPermissions", got.PermissionMode)
+	}
+	if len(got.SessionAllowedTools) != 2 || got.SessionAllowedTools[0] != "bash" || got.SessionAllowedTools[1] != "write" {
+		t.Fatalf("SessionAllowedTools = %v, want [bash write]", got.SessionAllowedTools)
+	}
+
+	if err := st.SetSessionPermissions("perm-src", "acceptEdits", []string{"bash"}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := st.GetSession("perm-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.PermissionMode != "acceptEdits" || len(updated.SessionAllowedTools) != 1 || updated.SessionAllowedTools[0] != "bash" {
+		t.Fatalf("SetSessionPermissions mismatch: mode=%q allowed=%v", updated.PermissionMode, updated.SessionAllowedTools)
+	}
+
+	if err := st.ForkSession("perm-src", "perm-fork", "Fork"); err != nil {
+		t.Fatal(err)
+	}
+	forked, err := st.GetSession("perm-fork")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forked.PermissionMode != "acceptEdits" || len(forked.SessionAllowedTools) != 1 || forked.SessionAllowedTools[0] != "bash" {
+		t.Fatalf("ForkSession did not preserve permissions: mode=%q allowed=%v", forked.PermissionMode, forked.SessionAllowedTools)
+	}
+}
+
+func TestHarnessVersionPersistenceTurnsAndFork(t *testing.T) {
+	st := openTest(t)
+	s := mkSession("hrn-src")
+	s.HarnessVersion = "hrn_111111222222"
+	if _, err := st.CreateSession(s); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.GetSession("hrn-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HarnessVersion != "hrn_111111222222" {
+		t.Fatalf("session HarnessVersion = %q, want hrn_111111222222", got.HarnessVersion)
+	}
+
+	if err := st.BeginTurnWithContext("hrn-src", TurnOptions{
+		TurnID:         "t1",
+		UserInput:      "hello",
+		Model:          "gemini/gemini-2.5-flash",
+		Cwd:            got.ProjectDir,
+		HarnessVersion: "hrn_abcdef123456",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	turns, err := st.ListTurns("hrn-src", 10, 0)
+	if err != nil || len(turns.Turns) != 1 {
+		t.Fatalf("ListTurns err=%v len=%v", err, turns)
+	}
+	if turns.Turns[0].HarnessVersion != "hrn_abcdef123456" {
+		t.Fatalf("turn HarnessVersion = %q, want hrn_abcdef123456", turns.Turns[0].HarnessVersion)
+	}
+	updated, err := st.GetSession("hrn-src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.HarnessVersion != "hrn_abcdef123456" {
+		t.Fatalf("updated session HarnessVersion = %q, want hrn_abcdef123456", updated.HarnessVersion)
+	}
+
+	if err := st.ForkSession("hrn-src", "hrn-fork", "Fork"); err != nil {
+		t.Fatal(err)
+	}
+	forked, err := st.GetSession("hrn-fork")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forked.HarnessVersion != "hrn_abcdef123456" {
+		t.Fatalf("ForkSession did not preserve HarnessVersion: %q", forked.HarnessVersion)
+	}
+}

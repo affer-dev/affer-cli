@@ -92,3 +92,28 @@ func TestForbiddenKeys(t *testing.T) {
 		t.Error("model wrongly rejected")
 	}
 }
+
+func TestJSONCEdgeCases(t *testing.T) {
+	// Surrogate pair decoding (\uD83D\uDE00 -> U+1F600)
+	n, err := ParseJSONC(`{"emoji":"\uD83D\uDE00"}`)
+	if err != nil {
+		t.Fatalf("surrogate pair parse: %v", err)
+	}
+	if got := n.Props["emoji"].Str; got != "😀" {
+		t.Errorf("emoji = %q, want 😀", got)
+	}
+
+	// Unterminated block comment, invalid numbers, unescaped control chars must error.
+	bad := []string{
+		`{"a": 1} /* open`,
+		`{"a": 01}`,
+		`{"a": 1.}`,
+		`{"a": 1e}`,
+		"{\"a\": \"line\nbreak\"}",
+	}
+	for _, s := range bad {
+		if _, err := ParseJSONC(s); err == nil {
+			t.Errorf("expected error for %q", s)
+		}
+	}
+}

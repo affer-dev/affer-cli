@@ -26,7 +26,12 @@ func (c *CLI) cmdUpgrade(args []string) int {
 		fmt.Fprintln(c.err(), "affer upgrade: unable to determine the latest release (offline?)")
 		return ExitError
 	}
-	if semverCompare(latest, Version) <= 0 {
+	cmp := semverCompare(latest, Version)
+	if cmp == -2 {
+		fmt.Fprintf(c.err(), "affer upgrade: unable to compare versions (%q vs %q)\n", latest, Version)
+		return ExitError
+	}
+	if cmp <= 0 {
 		fmt.Fprintf(c.out(), "affer %s is up to date (latest %s)\n", Version, latest)
 		return ExitOK
 	}

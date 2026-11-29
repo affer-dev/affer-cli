@@ -2,9 +2,11 @@
 package permissions
 
 import (
-	"fmt"
-	"regexp"
+	"net/url"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/bmatcuk/doublestar/v4"
 
@@ -20,6 +22,26 @@ const (
 	ModeAcceptEdits     Mode = "acceptEdits"
 	ModeBypass          Mode = "bypassPermissions"
 )
+
+// NormalizeMode canonicalizes user-facing permission mode aliases.
+func NormalizeMode(m Mode) Mode {
+	return normalizeMode(m)
+}
+
+func normalizeMode(m Mode) Mode {
+	switch strings.ToLower(strings.TrimSpace(string(m))) {
+	case "accept-edits", "acceptedits":
+		return ModeAcceptEdits
+	case "bypass-permissions", "bypasspermissions":
+		return ModeBypass
+	case "plan":
+		return ModePlan
+	case "default", "":
+		return ModeDefault
+	default:
+		return m
+	}
+}
 
 // Persistence tier for an allow decision.
 type Tier int
@@ -71,10 +93,99 @@ type Session struct {
 
 // Engine evaluates permission requests in strict priority order.
 type Engine struct {
+	mu      sync.RWMutex
 	Cfg     Config
 	Session *Session
 	// AskFn prompts the user; nil means non-interactive (deny).
 	AskFn func(call ToolCall, preview string) (Tier, error)
+}
+
+// Mode returns the canonical active permission mode.
+func (e *Engine) Mode() Mode {
+	if e == nil {
+		return ModeDefault
+	}
+	e.mu.RLock()
+	m := normalizeMode(e.Cfg.Mode)
+	e.mu.RUnlock()
+	return m
+}
+
+// SetMode updates the engine's permission mode safely.
+func (e *Engine) SetMode(m Mode) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.Cfg.Mode = normalizeMode(m)
+	e.mu.Unlock()
+}
+
+// IsPlanMode reports whether the engine is currently in read-only plan mode.
+func (e *Engine) IsPlanMode() bool {
+	return e.Mode() == ModePlan
+}
+
+// AddSessionAllow records a tool as allowed for the remainder of the session.
+func (e *Engine) AddSessionAllow(tool string) {
+	if e == nil || strings.TrimSpace(tool) == "" {
+		return
+	}
+	e.mu.Lock()
+	if e.Session == nil {
+		e.Session = &Session{Allowed: map[string]bool{}}
+	}
+	e.Session.AddSessionAllow(tool)
+	e.mu.Unlock()
+}
+
+// SetSessionAllowed replaces the engine's session-scoped tool allow set.
+func (e *Engine) SetSessionAllowed(allowed []string) {
+	if e == nil {
+		return
+	}
+	next := make(map[string]bool, len(allowed))
+	for _, t := range allowed {
+		if k := strings.ToLower(strings.TrimSpace(t)); k != "" {
+			next[k] = true
+		}
+	}
+	e.mu.Lock()
+	if e.Session == nil {
+		e.Session = &Session{}
+	}
+	e.Session.Allowed = next
+	e.mu.Unlock()
+}
+
+// SessionAllowedList returns the sorted list of tools explicitly allowed for this session.
+func (e *Engine) SessionAllowedList() []string {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.Session == nil || len(e.Session.Allowed) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(e.Session.Allowed))
+	for k, v := range e.Session.Allowed {
+		if v && k != "" {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AddAdditionalDir appends a directory to AdditionalDirs under lock.
+func (e *Engine) AddAdditionalDir(absDir string) {
+	if e == nil || absDir == "" {
+		return
+	}
+	e.mu.Lock()
+	e.Cfg.AdditionalDirs = append(e.Cfg.AdditionalDirs, absDir)
+	e.mu.Unlock()
 }
 
 var aliasMap = map[string]string{
@@ -97,11 +208,6 @@ func parseRule(rule string) (tool, spec string) {
 	if a, ok := aliasMap[tool]; ok {
 		tool = a
 	}
-	if strings.HasPrefix(tool, "mcp__") {
-		// mcp__server prefix matching is case-sensitive in name but rule lower
-		tool = rule[:len(rule)] // preserve original for prefix matching
-		tool = strings.ToLower(rule)
-	}
 	return tool, spec
 }
 
@@ -122,34 +228,91 @@ func matchRule(ruleTool, ruleSpec string, call ToolCall) (applies bool, specMatc
 	return false, false
 }
 
+func hasBashChain(cmd string) bool {
+	var inS, inD bool
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		switch {
+		case c == '\'' && !inD:
+			inS = !inS
+		case c == '"' && !inS:
+			inD = !inD
+		case c == '\\' && !inS:
+			i++
+		case (c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r') && !inS && !inD:
+			return true
+		}
+	}
+	return false
+}
+
+func bashPrefixMatches(prefix, cmd string) bool {
+	prefix = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(prefix, ":*"), "*"))
+	if prefix == "" {
+		return false
+	}
+	cmdTrim := strings.TrimSpace(cmd)
+	if hasBashChain(cmdTrim) {
+		return false
+	}
+	pLow := strings.ToLower(prefix)
+	cLow := strings.ToLower(cmdTrim)
+	if cLow == pLow {
+		return true
+	}
+	return len(cLow) > len(pLow) && strings.HasPrefix(cLow, pLow) && isSpaceOrTab(rune(cLow[len(pLow)]))
+}
+
+func patchPathsForCall(call ToolCall) []string {
+	if len(call.PatchPaths) > 0 {
+		return call.PatchPaths
+	}
+	txt := argStr(call.Args, "patch_text")
+	if txt == "" {
+		txt = argStr(call.Args, "patch")
+	}
+	if txt == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(txt, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		for _, pfx := range []string{"*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "} {
+			if strings.HasPrefix(line, pfx) {
+				add(strings.TrimPrefix(line, pfx))
+				break
+			}
+		}
+	}
+	return out
+}
+
 func specMatches(tool, spec string, call ToolCall) bool {
 	switch {
 	case tool == "bash" || tool == "run_shell":
-		// Bash(prefix:*) enforces a word boundary.
-		prefix := strings.TrimSuffix(spec, ":*")
-		prefix = strings.TrimSpace(strings.TrimSuffix(prefix, "*"))
-		prefix = strings.TrimSpace(prefix)
-		cmd, _ := call.Args["command"].(string)
-		cmdLower := strings.ToLower(strings.TrimSpace(cmd))
-		if cmdLower == strings.ToLower(prefix) {
-			return true
-		}
-		return len(cmdLower) > len(prefix) &&
-			strings.HasPrefix(cmdLower, strings.ToLower(prefix)) &&
-			isSpaceOrTab(rune(cmdLower[len(prefix)]))
+		// Bash(prefix:*) enforces a word boundary and rejects chained commands.
+		return bashPrefixMatches(spec, argStr(call.Args, "command"))
 	case tool == "patch":
 		// any path matching for deny/ask; caller decides allow semantics
 		g := spec
-		for _, p := range call.PatchPaths {
+		for _, p := range patchPathsForCall(call) {
 			if globMatch(g, p) {
 				return true
 			}
 		}
 		return false
 	case tool == "fetch":
-		domain := strings.TrimPrefix(spec, "domain:")
+		domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(spec, "domain:"), "."))
 		u := argStr(call.Args, "url")
-		if u == "" {
+		if u == "" || domain == "" {
 			return false
 		}
 		host := extractHost(u)
@@ -175,7 +338,9 @@ func globMatch(pattern, path string) bool {
 	if pattern == "" || path == "" {
 		return false
 	}
-	ok, _ := matchesDoublestar(pattern, path)
+	p := strings.TrimPrefix(filepath.ToSlash(pattern), "./")
+	t := strings.TrimPrefix(filepath.ToSlash(path), "./")
+	ok, _ := matchesDoublestar(p, t)
 	return ok
 }
 
@@ -185,22 +350,49 @@ func matchesDoublestar(pattern, path string) (bool, error) {
 }
 
 func extractHost(u string) string {
-	s := strings.TrimPrefix(u, "http://")
-	s = strings.TrimPrefix(s, "https://")
-	if i := strings.Index(s, "/"); i >= 0 {
-		s = s[:i]
+	raw := strings.TrimSpace(u)
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
 	}
-	return strings.ToLower(s)
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 }
 
 // Evaluate runs the engine for one call.
 func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
+	return e.evaluate(call, preview, true)
+}
+
+// EvaluateNonInteractive evaluates call without prompting via AskFn.
+func (e *Engine) EvaluateNonInteractive(call ToolCall, preview string) Decision {
+	return e.evaluate(call, preview, false)
+}
+
+func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) Decision {
+	e.mu.RLock()
+	mode := normalizeMode(e.Cfg.Mode)
+	rules := e.Cfg.Rules
+	bashAllow := e.Cfg.BashAllow
+	toolModes := e.Cfg.ToolModes
+	sessionAllowed := false
+	if e.Session != nil {
+		sessionAllowed = e.Session.Allowed[strings.ToLower(call.Tool)]
+	}
+	askFn := e.AskFn
+	e.mu.RUnlock()
+	if !allowAsk {
+		askFn = nil
+	}
+
 	// 1. bypass
-	if e.Cfg.Mode == ModeBypass {
+	if mode == ModeBypass {
 		return Decision{Tier: TierAllowUser, Reason: "bypassPermissions mode"}
 	}
 	// 2. plan mode: only read-only tools
-	if e.Cfg.Mode == ModePlan {
+	if mode == ModePlan {
 		if readOnly(call.Tool) {
 			return Decision{Tier: TierAllowSession, Reason: "plan mode read-only"}
 		}
@@ -214,8 +406,8 @@ func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
 		tier  Tier
 		rules []string
 	}{
-		{TierDeny, e.Cfg.Rules.Deny},
-		{TierAsk, e.Cfg.Rules.Ask},
+		{TierDeny, rules.Deny},
+		{TierAsk, rules.Ask},
 	} {
 		for _, r := range tierRules.rules {
 			rt, rs := parseRule(r)
@@ -225,14 +417,17 @@ func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
 						return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
 					}
 					if !injection {
-						return Decision{Tier: TierAsk, Reason: "matched ask rule: " + r}
+						if askFn != nil {
+							return e.askInteractive(askFn, call, preview, "matched ask rule: "+r)
+						}
+						return Decision{Tier: TierAsk, Reason: "matched ask rule: "+r}
 					}
 				}
 			}
 		}
 	}
 	// allow rules: for patch, require ALL paths matched; injection bypasses allow
-	for _, r := range e.Cfg.Rules.Allow {
+	for _, r := range rules.Allow {
 		rt, rs := parseRule(r)
 		applies, matched := matchRule(rt, rs, call)
 		if !applies || (rs != "" && !matched) {
@@ -241,7 +436,7 @@ func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
 		if injection {
 			continue // injection forces a prompt, bypassing allow rules
 		}
-		if rt == "patch" && len(call.PatchPaths) > 0 {
+		if rt == "patch" && len(patchPathsForCall(call)) > 0 {
 			if allPatchPathsAllowed(r, call) {
 				return Decision{Tier: TierAllowOnce, Reason: "matched allow rule (all paths): " + r}
 			}
@@ -252,27 +447,23 @@ func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
 
 	// 4. injection forces interactive prompt or denial
 	if injection {
-		if e.AskFn == nil {
+		if askFn == nil {
 			return Decision{Tier: TierDeny, Reason: "shell injection detected and non-interactive"}
 		}
-		tier, err := e.AskFn(call, preview)
-		if err != nil {
-			return Decision{Tier: TierDeny, Reason: "ask failed: " + err.Error()}
-		}
-		return Decision{Tier: tier, Reason: "injection prompt"}
+		return e.askInteractive(askFn, call, preview, "injection prompt")
 	}
 
 	// 5. session allow set
-	if e.Session != nil && e.Session.Allowed[strings.ToLower(call.Tool)] {
+	if sessionAllowed {
 		return Decision{Tier: TierAllowSession, Reason: "session-allowed tool"}
 	}
 	// acceptEdits auto-allows safe editing tools
-	if e.Cfg.Mode == ModeAcceptEdits && acceptEditTool(call.Tool) {
+	if mode == ModeAcceptEdits && acceptEditTool(call.Tool) {
 		return Decision{Tier: TierAllowSession, Reason: "acceptEdits mode"}
 	}
 	// per-tool mode fallback
-	if m, ok := e.Cfg.ToolModes[strings.ToLower(call.Tool)]; ok {
-		switch m {
+	if m, ok := toolModes[strings.ToLower(call.Tool)]; ok {
+		switch normalizeMode(m) {
 		case ModeBypass, ModeAcceptEdits:
 			return Decision{Tier: TierAllowSession, Reason: "per-tool mode " + string(m)}
 		case ModePlan:
@@ -281,35 +472,47 @@ func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
 	}
 	// bashAllow patterns
 	if call.Tool == "bash" {
-		for _, pat := range e.Cfg.BashAllow {
-			prefix := strings.TrimSuffix(pat, ":*")
-			cmd := strings.ToLower(strings.TrimSpace(argStr(call.Args, "command")))
-			if cmd == strings.ToLower(prefix) || strings.HasPrefix(cmd, strings.ToLower(prefix)+" ") {
+		cmd := argStr(call.Args, "command")
+		for _, pat := range bashAllow {
+			if bashPrefixMatches(pat, cmd) {
 				return Decision{Tier: TierAllowSession, Reason: "bashAllow pattern " + pat}
 			}
 		}
 	}
 
 	// 6. interactive ask
-	if e.AskFn == nil {
+	if askFn == nil {
 		return Decision{Tier: TierDeny, Reason: "non-interactive: no AskFn"}
 	}
-	tier, err := e.AskFn(call, preview)
+	return e.askInteractive(askFn, call, preview, "user decision")
+}
+
+func (e *Engine) askInteractive(askFn func(call ToolCall, preview string) (Tier, error), call ToolCall, preview, reason string) Decision {
+	tier, err := askFn(call, preview)
 	if err != nil {
 		return Decision{Tier: TierDeny, Reason: "ask failed: " + err.Error()}
 	}
-	return Decision{Tier: tier, Reason: "user decision"}
+	if tier == TierAllowSession {
+		e.AddSessionAllow(call.Tool)
+	}
+	return Decision{Tier: tier, Reason: reason}
 }
 
 // allPatchPathsAllowed parses the rule's glob and requires EVERY patch path match.
 func allPatchPathsAllowed(rule string, call ToolCall) bool {
 	_, spec := parseRule(rule)
-	for _, p := range call.PatchPaths {
+	paths := patchPathsForCall(call)
+	for _, p := range paths {
 		if !globMatch(spec, p) {
 			return false
 		}
 	}
-	return len(call.PatchPaths) > 0
+	return len(paths) > 0
+}
+
+// IsReadOnly reports whether tool is permitted in read-only plan mode.
+func IsReadOnly(tool string) bool {
+	return readOnly(tool)
 }
 
 func readOnly(tool string) bool {
@@ -335,7 +538,3 @@ func (s *Session) AddSessionAllow(tool string) {
 	}
 	s.Allowed[strings.ToLower(tool)] = true
 }
-
-var reBoundarySpace = regexp.MustCompile(`\s`)
-
-var _ = fmt.Sprintf

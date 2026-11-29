@@ -27,6 +27,11 @@ func Save(path string, cfg *Config) error {
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
 	tmp, err := os.CreateTemp(dir, ".affer-*")
 	if err != nil {
 		return err
@@ -142,8 +147,12 @@ func offsetAt(src string, line, col int) (int, bool) {
 		return 0, false
 	}
 	runes := []rune(src)
+	i := 0
+	if len(runes) > 0 && runes[0] == '\uFEFF' {
+		i = 1
+	}
 	lineIdx, colIdx := 1, 1
-	for i := 0; i < len(runes); i++ {
+	for ; i < len(runes); i++ {
 		if lineIdx == line && colIdx == col {
 			return runeToByteIndex(runes, i), true
 		}
@@ -182,7 +191,7 @@ func valueEndOffset(src string, start int, kind schema.NodeKind) (int, bool) {
 	case schema.KindNumber, schema.KindBool, schema.KindNull:
 		for i < len(runes) {
 			c := runes[i]
-			if c == ',' || c == '}' || c == ']' || c == '\n' || c == '\r' || c == ' ' || c == '\t' {
+			if c == ',' || c == '}' || c == ']' || c == '/' || c == '\n' || c == '\r' || c == ' ' || c == '\t' {
 				return runeToByteIndex(runes, i), true
 			}
 			i++
@@ -262,12 +271,26 @@ func runeToByteIndex(runes []rune, idx int) int {
 // mutateNode sets segs to value inside the tree, creating missing
 // intermediate objects. Returns false when the path cannot resolve.
 func mutateNode(root *schema.Node, segs []string, value any) bool {
-	if root == nil || root.Kind != schema.KindObject {
+	if root == nil || (root.Kind != schema.KindObject && root.Kind != schema.KindArray) {
 		return false
 	}
 	n := root
 	for i, seg := range segs {
 		last := i == len(segs)-1
+		if n.Kind == schema.KindArray {
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= len(n.Items) {
+				return false
+			}
+			if last {
+				newNode := valueToNode(value)
+				newNode.Line, newNode.Col = n.Items[idx].Line, n.Items[idx].Col
+				n.Items[idx] = newNode
+				return true
+			}
+			n = n.Items[idx]
+			continue
+		}
 		if n.Kind != schema.KindObject {
 			return false
 		}

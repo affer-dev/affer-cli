@@ -141,16 +141,6 @@ func (v *validator) checkString(parent *schema.Node, key string, model bool) {
 	}
 }
 
-func (v *validator) checkNumber(parent *schema.Node, key, path string) {
-	n, ok := parent.Props[key]
-	if !ok {
-		return
-	}
-	if n.Kind != schema.KindNumber {
-		v.ve.add(v.file, v.keyNode(parent, key), path, "must be a number")
-	}
-}
-
 func (v *validator) checkBoolKey(parent *schema.Node, key string) {
 	n, ok := parent.Props[key]
 	if !ok {
@@ -193,25 +183,59 @@ func (v *validator) checkObject(parent *schema.Node, key, path string) *schema.N
 	return n
 }
 
+func (v *validator) checkPositiveNumber(parent *schema.Node, key, path string) {
+	n, ok := parent.Props[key]
+	if !ok {
+		return
+	}
+	if n.Kind != schema.KindNumber || n.Num <= 0 {
+		v.ve.add(v.file, v.keyNode(parent, key), path, "must be a positive number")
+	}
+}
+
+func (v *validator) rejectUnknown(obj *schema.Node, path string, allowed ...string) {
+	set := make(map[string]bool, len(allowed))
+	for _, k := range allowed {
+		set[k] = true
+	}
+	for _, k := range obj.Keys {
+		if !set[k] {
+			v.ve.add(v.file, v.keyNode(obj, k), path+"."+k, fmt.Sprintf("unknown key %q", k))
+		}
+	}
+}
+
 func (v *validator) checkAgents(root *schema.Node) {
 	n := v.checkObject(root, "agents", "$.agents")
 	if n == nil {
 		return
 	}
 	for _, name := range n.Keys {
-		a := v.checkObject(n, name, "$.agents."+name)
+		ap := "$.agents." + name
+		a := v.checkObject(n, name, ap)
 		if a == nil {
 			continue
 		}
-		if m, ok := a.Props["model"]; ok {
-			v.checkModelRef(a, "model", "$.agents."+name+".model")
-			_ = m
-		}
-		v.checkNumber(a, "maxTokens", "$.agents."+name+".maxTokens")
-		if e, ok := a.Props["reasoningEffort"]; ok && e.Kind != schema.KindString {
-			v.ve.add(v.file, v.keyNode(a, "reasoningEffort"), "$.agents."+name+".reasoningEffort", "must be a string")
+		v.rejectUnknown(a, ap, "model", "maxTokens", "reasoningEffort")
+		v.checkModelRef(a, "model", ap+".model")
+		v.checkPositiveNumber(a, "maxTokens", ap+".maxTokens")
+		if e, ok := a.Props["reasoningEffort"]; ok {
+			if e.Kind != schema.KindString {
+				v.ve.add(v.file, v.keyNode(a, "reasoningEffort"), ap+".reasoningEffort", "must be a string")
+			} else if !isValidReasoningEffort(e.Str) {
+				v.ve.add(v.file, v.keyNode(a, "reasoningEffort"), ap+".reasoningEffort",
+					fmt.Sprintf("reasoningEffort %q must be one of minimal, low, medium, high, xhigh, max", e.Str))
+			}
 		}
 	}
+}
+
+func isValidReasoningEffort(s string) bool {
+	switch s {
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
 }
 
 func (v *validator) checkProviders(root *schema.Node) {
@@ -220,33 +244,35 @@ func (v *validator) checkProviders(root *schema.Node) {
 		return
 	}
 	for _, name := range n.Keys {
-		p := v.checkObject(n, name, "$.providers."+name)
+		pp := "$.providers." + name
+		p := v.checkObject(n, name, pp)
 		if p == nil {
 			continue
 		}
+		v.rejectUnknown(p, pp, "type", "baseURL", "apiKey", "disabled", "models", "headers")
 		if t, ok := p.Props["type"]; ok {
 			if t.Kind != schema.KindString {
-				v.ve.add(v.file, v.keyNode(p, "type"), "$.providers."+name+".type", "must be a string")
+				v.ve.add(v.file, v.keyNode(p, "type"), pp+".type", "must be a string")
 			} else if !isProviderType(t.Str) {
-				v.ve.add(v.file, v.keyNode(p, "type"), "$.providers."+name+".type",
+				v.ve.add(v.file, v.keyNode(p, "type"), pp+".type",
 					fmt.Sprintf("provider type %q must be one of anthropic, openai-compatible, gemini", t.Str))
 			}
 		}
 		for _, k := range []string{"baseURL", "apiKey"} {
 			if s, ok := p.Props[k]; ok && s.Kind != schema.KindString {
-				v.ve.add(v.file, v.keyNode(p, k), "$.providers."+name+"."+k, "must be a string")
+				v.ve.add(v.file, v.keyNode(p, k), pp+"."+k, "must be a string")
 			}
 		}
 		if d, ok := p.Props["disabled"]; ok && d.Kind != schema.KindBool {
-			v.ve.add(v.file, v.keyNode(p, "disabled"), "$.providers."+name+".disabled", "must be a boolean")
+			v.ve.add(v.file, v.keyNode(p, "disabled"), pp+".disabled", "must be a boolean")
 		}
 		if m, ok := p.Props["models"]; ok {
-			v.checkStringsAt(m, "$.providers."+name+".models", v.keyNode(p, "models"))
+			v.checkStringsAt(m, pp+".models", v.keyNode(p, "models"))
 		}
-		if h := v.checkObject(p, "headers", "$.providers."+name+".headers"); h != nil {
+		if h := v.checkObject(p, "headers", pp+".headers"); h != nil {
 			for _, hk := range h.Keys {
 				if s := h.Props[hk]; s.Kind != schema.KindString {
-					v.ve.add(v.file, v.keyNode(h, hk), "$.providers."+name+".headers."+hk, "must be a string")
+					v.ve.add(v.file, v.keyNode(h, hk), pp+".headers."+hk, "must be a string")
 				}
 			}
 		}
@@ -267,10 +293,14 @@ func (v *validator) checkPermissions(root *schema.Node) {
 	if n == nil {
 		return
 	}
+	v.rejectUnknown(n, "$.permissions", "modes", "bashAllow", "additionalDirectories", "defaultMode", "rules")
 	if m := v.checkObject(n, "modes", "$.permissions.modes"); m != nil {
 		for _, mk := range m.Keys {
 			if s := m.Props[mk]; s.Kind != schema.KindString {
 				v.ve.add(v.file, v.keyNode(m, mk), "$.permissions.modes."+mk, "must be a string")
+			} else if s.Str != "allow" && s.Str != "ask" && s.Str != "deny" {
+				v.ve.add(v.file, v.keyNode(m, mk), "$.permissions.modes."+mk,
+					fmt.Sprintf("permission mode %q must be one of allow, ask, deny", s.Str))
 			}
 		}
 	}
@@ -280,8 +310,13 @@ func (v *validator) checkPermissions(root *schema.Node) {
 	if ad, ok := n.Props["additionalDirectories"]; ok {
 		v.checkStringsAt(ad, "$.permissions.additionalDirectories", v.keyNode(n, "additionalDirectories"))
 	}
-	if dm, ok := n.Props["defaultMode"]; ok && dm.Kind != schema.KindString {
-		v.ve.add(v.file, v.keyNode(n, "defaultMode"), "$.permissions.defaultMode", "must be a string")
+	if dm, ok := n.Props["defaultMode"]; ok {
+		if dm.Kind != schema.KindString {
+			v.ve.add(v.file, v.keyNode(n, "defaultMode"), "$.permissions.defaultMode", "must be a string")
+		} else if !isValidDefaultMode(dm.Str) {
+			v.ve.add(v.file, v.keyNode(n, "defaultMode"), "$.permissions.defaultMode",
+				fmt.Sprintf("defaultMode %q must be one of default, plan, acceptEdits, accept-edits, bypassPermissions, bypass-permissions", dm.Str))
+		}
 	}
 	r := v.checkObject(n, "rules", "$.permissions.rules")
 	if r == nil {
@@ -291,8 +326,18 @@ func (v *validator) checkPermissions(root *schema.Node) {
 		switch rk {
 		case "allow", "ask", "deny":
 			v.checkStringsAt(r.Props[rk], "$.permissions.rules."+rk, v.keyNode(r, rk))
+		default:
+			v.ve.add(v.file, v.keyNode(r, rk), "$.permissions.rules."+rk, fmt.Sprintf("unknown key %q", rk))
 		}
 	}
+}
+
+func isValidDefaultMode(s string) bool {
+	switch s {
+	case "default", "plan", "acceptEdits", "accept-edits", "bypassPermissions", "bypass-permissions":
+		return true
+	}
+	return false
 }
 
 func (v *validator) checkTUI(root *schema.Node) {
@@ -300,6 +345,7 @@ func (v *validator) checkTUI(root *schema.Node) {
 	if n == nil {
 		return
 	}
+	v.rejectUnknown(n, "$.tui", "theme")
 	if th, ok := n.Props["theme"]; ok {
 		if th.Kind != schema.KindString {
 			v.ve.add(v.file, v.keyNode(n, "theme"), "$.tui.theme", "must be a string")
@@ -324,6 +370,7 @@ func (v *validator) checkShell(root *schema.Node) {
 	if n == nil {
 		return
 	}
+	v.rejectUnknown(n, "$.shell", "path", "args")
 	if p, ok := n.Props["path"]; ok && p.Kind != schema.KindString {
 		v.ve.add(v.file, v.keyNode(n, "path"), "$.shell.path", "must be a string")
 	}
@@ -337,13 +384,14 @@ func (v *validator) checkBash(root *schema.Node) {
 	if n == nil {
 		return
 	}
+	v.rejectUnknown(n, "$.bash", "banned", "safeRead", "defaultTimeoutMs", "maxTimeoutMs")
 	for _, k := range []string{"banned", "safeRead"} {
 		if a, ok := n.Props[k]; ok {
 			v.checkStringsAt(a, "$.bash."+k, v.keyNode(n, k))
 		}
 	}
-	v.checkNumber(n, "defaultTimeoutMs", "$.bash.defaultTimeoutMs")
-	v.checkNumber(n, "maxTimeoutMs", "$.bash.maxTimeoutMs")
+	v.checkPositiveNumber(n, "defaultTimeoutMs", "$.bash.defaultTimeoutMs")
+	v.checkPositiveNumber(n, "maxTimeoutMs", "$.bash.maxTimeoutMs")
 }
 
 func (v *validator) checkMCP(root *schema.Node) {
@@ -395,6 +443,7 @@ func (v *validator) checkData(root *schema.Node) {
 	if n == nil {
 		return
 	}
+	v.rejectUnknown(n, "$.data", "directory")
 	if d, ok := n.Props["directory"]; ok && d.Kind != schema.KindString {
 		v.ve.add(v.file, v.keyNode(n, "directory"), "$.data.directory", "must be a string")
 	}
@@ -610,11 +659,14 @@ func nodeStrings(n *schema.Node) []string {
 // expandHeaders expands ${VAR} references in all provider headers.
 func expandHeaders(cfg *Config) {
 	for _, p := range cfg.Providers {
-		for k, v := range p.Headers {
-			if expanded := expandEnvVars(v, os.Getenv); expanded != v {
-				p.Headers[k] = expanded
-			}
+		if p == nil || len(p.Headers) == 0 {
+			continue
 		}
+		expandedMap := make(map[string]string, len(p.Headers))
+		for k, v := range p.Headers {
+			expandedMap[k] = expandEnvVars(v, os.Getenv)
+		}
+		p.Headers = expandedMap
 	}
 }
 

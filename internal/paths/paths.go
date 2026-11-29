@@ -2,6 +2,7 @@
 package paths
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,42 @@ func AuthPath() string { return filepath.Join(GlobalConfigDir(), "auth.json") }
 // ServerTokenPath is the local server bearer token path.
 func ServerTokenPath() string { return filepath.Join(GlobalConfigDir(), "server-token") }
 
+// GlobalHarnessDir returns ~/.config/affer/harness (respecting XDG_CONFIG_HOME).
+func GlobalHarnessDir() string { return filepath.Join(GlobalConfigDir(), "harness") }
+
+// ProjectHarnessDir returns <root>/.affer/harness.
+func ProjectHarnessDir(root string) string {
+	if strings.TrimSpace(root) == "" {
+		return filepath.Join(".affer", "harness")
+	}
+	return filepath.Join(root, ".affer", "harness")
+}
+
+// GlobalEvalDir returns ~/.config/affer/harness/evals.
+func GlobalEvalDir() string { return filepath.Join(GlobalHarnessDir(), "evals") }
+
+// ProjectEvalDir returns <root>/.affer/harness/evals.
+func ProjectEvalDir(root string) string { return filepath.Join(ProjectHarnessDir(root), "evals") }
+
+func simDataFile(dataDir, filename string) string {
+	if dataDir == "" {
+		dataDir = DataDir()
+	}
+	dir := filepath.Join(dataDir, "sim")
+	_ = os.MkdirAll(dir, 0o755)
+	return filepath.Join(dir, filename)
+}
+
+// SimEvalHistoryPath returns <dataDir>/sim/eval-history.jsonl, creating the parent directory.
+func SimEvalHistoryPath(dataDir string) string {
+	return simDataFile(dataDir, "eval-history.jsonl")
+}
+
+// SimProposalsPath returns <dataDir>/sim/proposals.jsonl, creating the parent directory.
+func SimProposalsPath(dataDir string) string {
+	return simDataFile(dataDir, "proposals.jsonl")
+}
+
 // DataDir returns the effective data directory: $AFFER_DATA_DIR wins,
 // then $XDG_DATA_HOME/affer, then ~/.local/share/affer.
 func DataDir() string {
@@ -39,7 +76,7 @@ func DataDir() string {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return ".local/share/affer"
+		return filepath.Join(".local", "share", "affer")
 	}
 	return filepath.Join(home, ".local", "share", "affer")
 }
@@ -53,14 +90,27 @@ func DefaultDBPath(dataDir string) string {
 	return filepath.Join(dataDir, "state.db")
 }
 
+// SimLedgerPath returns <dataDir>/sim/ledger.jsonl, creating the parent directory.
+func SimLedgerPath(dataDir string) string {
+	return simDataFile(dataDir, "ledger.jsonl")
+}
+
 // FindProjectRoot walks up from start until a .git or package.json
-// marker is found; falls back to start.
+// marker is found; falls back to the resolved start directory.
 func FindProjectRoot(start string) string {
-	dir, err := filepath.Abs(start)
-	if err != nil {
-		return start
+	if start == "" {
+		start = "."
 	}
+	orig, err := filepath.Abs(start)
+	if err != nil {
+		return filepath.Clean(start)
+	}
+	tempRoot := filepath.Clean(os.TempDir())
+	dir := orig
 	for {
+		if dir == tempRoot && orig != tempRoot {
+			return orig
+		}
 		for _, marker := range []string{".git", "package.json"} {
 			if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
 				return dir
@@ -68,23 +118,37 @@ func FindProjectRoot(start string) string {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return start
+			return orig
 		}
 		dir = parent
 	}
 }
 
 // FindProjectConfig returns the nearest affer.json walking up from start,
+// stopping at any .git/package.json project root boundary or os.TempDir(),
 // or "" when none exists.
 func FindProjectConfig(start string) string {
-	dir, err := filepath.Abs(start)
+	if start == "" {
+		start = "."
+	}
+	orig, err := filepath.Abs(start)
 	if err != nil {
 		return ""
 	}
+	tempRoot := filepath.Clean(os.TempDir())
+	dir := orig
 	for {
+		if dir == tempRoot && orig != tempRoot {
+			return ""
+		}
 		p := filepath.Join(dir, "affer.json")
 		if _, err := os.Stat(p); err == nil {
 			return p
+		}
+		for _, marker := range []string{".git", "package.json"} {
+			if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+				return ""
+			}
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -96,17 +160,24 @@ func FindProjectConfig(start string) string {
 
 // IsLocalHost reports whether host is a local endpoint (no API key required).
 func IsLocalHost(host string) bool {
-	h := strings.ToLower(host)
-	h = strings.TrimSuffix(h, ".")
-	if h == "localhost" || strings.HasSuffix(h, ".local") || !strings.Contains(h, ".") {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if bare, _, err := net.SplitHostPort(h); err == nil {
+		h = bare
+	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || strings.HasSuffix(h, ".local") {
 		return true
 	}
-	for _, p := range []string{"127.", "10.", "192.168.", "172.16.", "172.17.", "172.18.",
-		"172.19.", "172.20.", "172.21.", "172.22.", "172.23.", "172.24.", "172.25.",
-		"172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31."} {
-		if strings.HasPrefix(h, p) {
-			return true
-		}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate()
 	}
-	return false
+	return !strings.Contains(h, ".") && !strings.Contains(h, ":")
 }

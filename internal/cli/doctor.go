@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -111,11 +112,26 @@ func (c *CLI) cmdDoctor(args []string) int {
 
 	// Project root found.
 	root := paths.FindProjectRoot(".")
-	if wd, _ := os.Getwd(); root != "" && root != wd {
+	hasMarker := false
+	for _, m := range []string{".git", ".affer", "package.json", "go.mod"} {
+		if _, err := os.Stat(filepath.Join(root, m)); err == nil {
+			hasMarker = true
+			break
+		}
+	}
+	if root != "" && hasMarker {
 		emit("project-root", "PASS", root)
 	} else {
 		emit("project-root", "WARN", "no .git/package.json marker; using cwd")
 	}
+
+	// Runtime/tooling diagnostics.
+	if gitPath, err := exec.LookPath("git"); err == nil {
+		emit("git", "PASS", gitPath)
+	} else {
+		emit("git", "WARN", "git not found on PATH")
+	}
+	emit("runtime", "PASS", runtime.Version()+" "+runtime.GOOS+"/"+runtime.GOARCH)
 
 	// Data dir writable.
 	dataDir := ""
@@ -136,15 +152,18 @@ func (c *CLI) cmdDoctor(args []string) int {
 	}
 
 	failed := false
+	for _, r := range results {
+		if r.Status == "FAIL" {
+			failed = true
+			break
+		}
+	}
 	if asJSON {
 		data, _ := json.MarshalIndent(results, "", "  ")
 		fmt.Fprintln(c.out(), string(data))
 	} else {
 		for _, r := range results {
 			fmt.Fprintf(c.out(), "%-4s %-16s %s\n", r.Status, r.Name, r.Detail)
-			if r.Status == "FAIL" {
-				failed = true
-			}
 		}
 	}
 	if failed {

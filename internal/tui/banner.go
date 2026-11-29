@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // BannerInfo carries everything the welcome banner displays.
@@ -28,15 +29,22 @@ var bannerLogo = []string{
 // bannerTips is the right-hand column content.
 var bannerTips = []string{
 	"Ask affer to edit files or run commands",
-	"/help for all commands",
-	"Ctrl+C twice to quit",
+	"/help for commands & shortcuts",
+	"/session to switch, rename, or delete chats",
+	"Esc or Ctrl+C to interrupt · Ctrl+C ×2 to quit",
 }
 
-// RenderBanner renders the two-column rounded welcome box with the app
-// title embedded in the top border line. Pure: no terminal access.
+// RenderBanner renders the two-column rounded welcome card in the unified
+// affer model-selector surface theme. Pure: no terminal access.
 func RenderBanner(in BannerInfo, t Theme, width int) string {
 	if width < 40 {
 		width = 40
+	}
+
+	surfaceBg := t.surfaceBg()
+	bgStyle := lipgloss.NewStyle()
+	if !t.NoColor {
+		bgStyle = bgStyle.Background(surfaceBg)
 	}
 
 	// --- left column: welcome, logo, meta ---
@@ -49,38 +57,70 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 		meta = in.Model + " · " + in.Effort
 	}
 
-	// Fixed column widths: left ~46%, right the rest minus the single
-	// vertical separator column.
 	const gap = 1
 	leftW := (width - 4 - gap) * 9 / 16
 	rightW := width - 4 - gap - leftW
 
-	var leftLines []string
-	centered := func(s string, st lipgloss.Style) string {
-		return st.Copy().Width(leftW).Align(lipgloss.Center).Render(s)
+	centerCell := func(s string, st lipgloss.Style) string {
+		s = ansi.Truncate(s, leftW, "…")
+		w := ansi.StringWidth(s)
+		if w >= leftW {
+			return st.Render(s)
+		}
+		lpad := (leftW - w) / 2
+		rpad := leftW - w - lpad
+		return bgStyle.Render(strings.Repeat(" ", lpad)) + st.Render(s) + bgStyle.Render(strings.Repeat(" ", rpad))
 	}
-	leftLines = append(leftLines, centered(welcome, t.Text.Bold(true)))
-	leftLines = append(leftLines, "")
-	logoStyle := t.Accent.Copy().Width(leftW).Align(lipgloss.Center)
-	leftLines = append(leftLines, strings.Split(logoStyle.Render(strings.Join(bannerLogo, "\n")), "\n")...)
-	leftLines = append(leftLines, "")
+
+	welcomeStyle := t.Text.Copy()
+	if !t.NoColor {
+		welcomeStyle = welcomeStyle.Background(surfaceBg).Bold(true)
+	}
+	logoStyle := t.Accent.Copy()
+	if !t.NoColor {
+		logoStyle = logoStyle.Background(surfaceBg)
+	}
+	dimSurf := t.Dim.Copy()
+	if !t.NoColor {
+		dimSurf = dimSurf.Background(surfaceBg)
+	}
+	borderSurf := t.Border.Copy()
+	if !t.NoColor {
+		borderSurf = borderSurf.Background(surfaceBg)
+	}
+
+	var leftLines []string
+	leftLines = append(leftLines, centerCell(welcome, welcomeStyle))
+	leftLines = append(leftLines, bgStyle.Render(strings.Repeat(" ", leftW)))
+	for _, ll := range bannerLogo {
+		leftLines = append(leftLines, centerCell(ll, logoStyle))
+	}
+	leftLines = append(leftLines, bgStyle.Render(strings.Repeat(" ", leftW)))
 	if meta != "" {
-		leftLines = append(leftLines, centered(meta, t.Dim))
+		leftLines = append(leftLines, centerCell(meta, dimSurf))
 	}
 	if in.Cwd != "" {
-		leftLines = append(leftLines, centered(in.Cwd, t.Dim))
+		leftLines = append(leftLines, centerCell(in.Cwd, dimSurf))
 	}
 
 	// --- right column: tips ---
-	rightTitle := t.Accent.Render("Tips for getting started")
+	rightCell := func(s string, st lipgloss.Style) string {
+		avail := maxInt(1, rightW-1)
+		s = ansi.Truncate(s, avail, "…")
+		pad := maxInt(0, avail-ansi.StringWidth(s))
+		return bgStyle.Render(" ") + st.Render(s) + bgStyle.Render(strings.Repeat(" ", pad))
+	}
+	rightTitleStyle := t.ToolName.Copy()
+	if !t.NoColor {
+		rightTitleStyle = rightTitleStyle.Background(surfaceBg).Bold(true)
+	}
 	var rightLines []string
-	rightLines = append(rightLines, rightTitle)
+	rightLines = append(rightLines, rightCell("Tips for getting started", rightTitleStyle))
 	for i, tip := range bannerTips {
 		if i > 0 {
-			rightLines = append(rightLines, "")
+			rightLines = append(rightLines, bgStyle.Render(strings.Repeat(" ", rightW)))
 		}
-		tip = truncate(tip, rightW-2)
-		rightLines = append(rightLines, t.Dim.Render(tip))
+		rightLines = append(rightLines, rightCell(tip, dimSurf))
 	}
 
 	// Pad both columns to the same height.
@@ -89,32 +129,34 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 		h = len(rightLines)
 	}
 	for len(leftLines) < h {
-		leftLines = append(leftLines, strings.Repeat(" ", leftW))
+		leftLines = append(leftLines, bgStyle.Render(strings.Repeat(" ", leftW)))
 	}
 	for len(rightLines) < h {
-		rightLines = append(rightLines, strings.Repeat(" ", rightW))
+		rightLines = append(rightLines, bgStyle.Render(strings.Repeat(" ", rightW)))
 	}
 
-	sep := strings.TrimSuffix(strings.Repeat(t.Border.Render("│")+"\n", h), "\n")
-	leftBlock := lipgloss.NewStyle().Width(leftW).Render(strings.Join(leftLines, "\n"))
-	rightBlock := lipgloss.NewStyle().PaddingLeft(1).Width(rightW).Render(strings.Join(rightLines, "\n"))
-	body := lipgloss.JoinHorizontal(lipgloss.Top, leftBlock, sep, rightBlock)
-
-	// --- wrap with borders; title embedded in the top line ---
+	// --- wrap with rounded borders on the elevated card surface ---
 	title := in.AppName
 	if in.Version != "" {
 		title += " v" + in.Version
 	}
 	innerW := leftW + gap + rightW
-	dashes := maxInt(innerW-3-lipgloss.Width(title), 0)
-	top := t.Accent.Render("╭─ " + title + " " + strings.Repeat("─", dashes) + "╮")
-	bottom := t.Border.Render("╰" + strings.Repeat("─", innerW) + "╯")
+	dashes := maxInt(innerW+2-3-ansi.StringWidth(title), 0)
+
+	titleStyle := t.Accent.Copy()
+	if !t.NoColor {
+		titleStyle = titleStyle.Background(surfaceBg).Bold(true)
+	}
+	top := borderSurf.Render("╭─ ") + titleStyle.Render(title) + borderSurf.Render(" "+strings.Repeat("─", dashes)+"╮")
+	bottom := borderSurf.Render("╰" + strings.Repeat("─", innerW+2) + "╯")
+	side := borderSurf.Render("│")
+	sep := borderSurf.Render("│")
+	sp := bgStyle.Render(" ")
 
 	var b strings.Builder
 	b.WriteString(top + "\n")
-	side := t.Border.Render("│")
-	for _, line := range strings.Split(body, "\n") {
-		b.WriteString(side + " " + line + " " + side + "\n")
+	for i := 0; i < h; i++ {
+		b.WriteString(side + sp + leftLines[i] + sep + rightLines[i] + sp + side + "\n")
 	}
 	b.WriteString(bottom)
 	return b.String()

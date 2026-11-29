@@ -25,6 +25,9 @@ func checkPath(dotPath string) error {
 // indices (contextPaths.0) are supported, as are nested fields like
 // permissions.defaultMode and model.provider.
 func Get(cfg *Config, dotPath string) (any, bool) {
+	if cfg == nil {
+		return nil, false
+	}
 	if err := checkPath(dotPath); err != nil {
 		return nil, false
 	}
@@ -113,22 +116,97 @@ func structFieldByJSONTag(v reflect.Value, name string) (reflect.Value, bool) {
 // and structs as needed. It returns an error for forbidden keys or
 // paths that do not resolve to an assignable leaf.
 func Set(cfg *Config, dotPath string, value any) error {
+	if cfg == nil {
+		return fmt.Errorf("config is nil")
+	}
 	if err := checkPath(dotPath); err != nil {
 		return err
 	}
 	segs := strings.Split(dotPath, ".")
-	v := reflect.ValueOf(cfg).Elem()
+	return setRecursive(reflect.ValueOf(cfg).Elem(), segs, dotPath, value)
+}
 
-	// Walk to the parent container.
-	for i := 0; i < len(segs)-1; i++ {
-		next := navigateForSet(v, segs[i])
-		if !next.IsValid() {
-			return fmt.Errorf("cannot navigate %q at segment %q", dotPath, segs[i])
-		}
-		v = next
+func setRecursive(v reflect.Value, segs []string, dotPath string, value any) error {
+	if !v.IsValid() {
+		return fmt.Errorf("cannot set %q", dotPath)
 	}
-	leaf := segs[len(segs)-1]
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			if !v.CanSet() {
+				return fmt.Errorf("pointer at %q is not settable", dotPath)
+			}
+			v.Set(reflect.New(v.Type().Elem()))
+		}
+		return setRecursive(v.Elem(), segs, dotPath, value)
+	}
+	if len(segs) == 1 {
+		return setLeafValue(v, segs[0], dotPath, value)
+	}
+	seg := segs[0]
+	rest := segs[1:]
+	switch v.Kind() {
+	case reflect.Struct:
+		if v.Type() == modelRefType {
+			return fmt.Errorf("cannot navigate %q past model leaf segment %q", dotPath, seg)
+		}
+		f, ok := structFieldByJSONTag(v, seg)
+		if !ok {
+			return fmt.Errorf("cannot navigate %q at segment %q", dotPath, seg)
+		}
+		return setRecursive(f, rest, dotPath, value)
+	case reflect.Map:
+		if v.IsNil() {
+			if !v.CanSet() {
+				return fmt.Errorf("map at %q is not settable", dotPath)
+			}
+			v.Set(reflect.MakeMap(v.Type()))
+		}
+		key := reflect.ValueOf(seg).Convert(v.Type().Key())
+		et := v.Type().Elem()
+		existing := v.MapIndex(key)
+		if et.Kind() == reflect.Ptr {
+			var elemPtr reflect.Value
+			if existing.IsValid() && !existing.IsNil() {
+				elemPtr = existing
+			} else {
+				elemPtr = reflect.New(et.Elem())
+				v.SetMapIndex(key, elemPtr)
+			}
+			return setRecursive(elemPtr.Elem(), rest, dotPath, value)
+		}
+		if et.Kind() == reflect.Struct || et.Kind() == reflect.Map {
+			var copyVal reflect.Value
+			if existing.IsValid() {
+				if et.Kind() == reflect.Map {
+					if err := setRecursive(existing, rest, dotPath, value); err != nil {
+						return err
+					}
+					return nil
+				}
+				tmp := reflect.New(et)
+				tmp.Elem().Set(existing)
+				copyVal = tmp.Elem()
+			} else {
+				copyVal = reflect.New(et).Elem()
+			}
+			if err := setRecursive(copyVal, rest, dotPath, value); err != nil {
+				return err
+			}
+			v.SetMapIndex(key, copyVal)
+			return nil
+		}
+		return fmt.Errorf("cannot navigate %q at segment %q", dotPath, seg)
+	case reflect.Slice:
+		idx, err := strconv.Atoi(seg)
+		if err != nil || idx < 0 || idx >= v.Len() {
+			return fmt.Errorf("cannot navigate %q at segment %q", dotPath, seg)
+		}
+		return setRecursive(v.Index(idx), rest, dotPath, value)
+	}
+	return fmt.Errorf("cannot navigate %q at segment %q", dotPath, seg)
+}
 
+func setLeafValue(v reflect.Value, leaf, dotPath string, value any) error {
 	switch v.Kind() {
 	case reflect.Map:
 		if v.IsNil() {
@@ -137,21 +215,25 @@ func Set(cfg *Config, dotPath string, value any) error {
 			}
 			v.Set(reflect.MakeMap(v.Type()))
 		}
-		// Existing entry drill-in for nested structs behind map values.
-		if existing := v.MapIndex(reflect.ValueOf(leaf).Convert(v.Type().Key())); existing.IsValid() {
-			ev := existing
-			if ev.Kind() == reflect.Ptr && !ev.IsNil() && isStructWithLeaf(ev, leaf, dotPath, value) {
-				return nil
-			}
-		}
 		coerced, err := coerceValue(v.Type().Elem(), value)
 		if err != nil {
 			return fmt.Errorf("set %q: %v", dotPath, err)
 		}
 		v.SetMapIndex(reflect.ValueOf(leaf).Convert(v.Type().Key()), coerced)
 		return nil
+	case reflect.Slice:
+		idx, err := strconv.Atoi(leaf)
+		if err != nil || idx < 0 || idx >= v.Len() {
+			return fmt.Errorf("cannot set %q: invalid slice index %q", dotPath, leaf)
+		}
+		coerced, err := coerceValue(v.Type().Elem(), value)
+		if err != nil {
+			return fmt.Errorf("set %q: %v", dotPath, err)
+		}
+		v.Index(idx).Set(coerced)
+		return nil
 	case reflect.Struct:
-		if v.Type() == reflect.TypeOf(ModelRef{}) {
+		if v.Type() == modelRefType {
 			ref := v.Interface().(ModelRef)
 			if err := setModelRefLeaf(&ref, leaf, value); err != nil {
 				return fmt.Errorf("set %q: %v", dotPath, err)
@@ -166,87 +248,6 @@ func Set(cfg *Config, dotPath string, value any) error {
 		return setFieldValue(f, leaf, value, dotPath)
 	}
 	return fmt.Errorf("cannot set %q", dotPath)
-}
-
-// isStructWithLeaf handles map entries holding pointer-to-struct where
-// the final segment is a struct field (providers.foo.apiKey).
-func isStructWithLeaf(ev reflect.Value, leaf, dotPath string, value any) bool {
-	st := ev.Elem()
-	if st.Kind() != reflect.Struct {
-		return false
-	}
-	f, ok := structFieldByJSONTag(st, leaf)
-	if !ok {
-		return false
-	}
-	_ = setFieldValue(f, leaf, value, dotPath)
-	return true
-}
-
-func navigateForSet(v reflect.Value, seg string) reflect.Value {
-	if !v.IsValid() {
-		return v
-	}
-	switch v.Kind() {
-	case reflect.Struct:
-		if v.Type() == reflect.TypeOf(ModelRef{}) {
-			return navigateStep(v, seg)
-		}
-		f, ok := structFieldByJSONTag(v, seg)
-		if !ok {
-			return reflect.Value{}
-		}
-		// Allocate maps/struct pointers as we descend.
-		switch f.Kind() {
-		case reflect.Map:
-			if f.IsNil() {
-				f.Set(reflect.MakeMap(f.Type()))
-			}
-			return f
-		case reflect.Ptr:
-			if f.IsNil() {
-				f.Set(reflect.New(f.Type().Elem()))
-			}
-			return f.Elem()
-		}
-		return f
-	case reflect.Map:
-		if v.IsNil() {
-			v.Set(reflect.MakeMap(v.Type()))
-		}
-		key := reflect.ValueOf(seg).Convert(v.Type().Key())
-		if existing := v.MapIndex(key); existing.IsValid() {
-			if existing.Kind() == reflect.Ptr {
-				if existing.IsNil() {
-					existing.Set(reflect.New(existing.Type().Elem()))
-				}
-				return existing.Elem()
-			}
-			return existing
-		}
-		et := v.Type().Elem()
-		if et.Kind() == reflect.Ptr {
-			p := reflect.New(et.Elem())
-			v.SetMapIndex(key, p)
-			return p.Elem()
-		}
-		nv := reflect.New(et).Elem()
-		v.SetMapIndex(key, nv)
-		return reflect.Value{} // copies are not addressable
-
-	case reflect.Ptr:
-		if v.IsNil() {
-			v.Set(reflect.New(v.Type().Elem()))
-		}
-		return navigateForSet(v.Elem(), seg)
-	case reflect.Slice:
-		idx, err := strconv.Atoi(seg)
-		if err != nil || idx < 0 || idx >= v.Len() {
-			return reflect.Value{}
-		}
-		return v.Index(idx)
-	}
-	return reflect.Value{}
 }
 
 func setFieldValue(f reflect.Value, leaf string, value any, dotPath string) error {

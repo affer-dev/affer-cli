@@ -42,12 +42,28 @@ func TestGate6AgentLoopEndToEnd(t *testing.T) {
 
 	// Round 1: tool_use with args split across two input_json_delta
 	// chunks; Round 2: final text.
+	argJSONBytes, err := json.Marshal(map[string]any{"path": target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	argJSON := string(argJSONBytes)
+	splitAt := len(`{"path":`)
+	delta1, _ := json.Marshal(map[string]any{
+		"type":  "content_block_delta",
+		"index": 0,
+		"delta": map[string]any{"type": "input_json_delta", "partial_json": argJSON[:splitAt]},
+	})
+	delta2, _ := json.Marshal(map[string]any{
+		"type":  "content_block_delta",
+		"index": 0,
+		"delta": map[string]any{"type": "input_json_delta", "partial_json": argJSON[splitAt:]},
+	})
 	sc := mockapi.Scenario{Responses: []mockapi.Response{
 		{Events: []string{
 			`{"type":"message_start","message":{"usage":{"input_tokens":10}}}`,
 			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read"}}`,
-			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}`,
-			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"` + target + `\"}"}}`,
+			string(delta1),
+			string(delta2),
 			`{"type":"content_block_stop","index":0}`,
 			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}`,
 			`{"type":"message_stop"}`,

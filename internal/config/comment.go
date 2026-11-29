@@ -93,7 +93,7 @@ func annotateComments(src string, root *schema.Node) *annotations {
 			}
 		}
 		if next != nil {
-			ann.leading[next.node] = g.lines
+			ann.leading[next.node] = append(ann.leading[next.node], g.lines...)
 		} else if g.firstLine > maxEntryLn {
 			ann.footer = append(ann.footer, g.lines...)
 		} else {
@@ -112,6 +112,9 @@ func scanCommentGroups(src string) []commentGroup {
 
 	for idx, raw := range lines {
 		lineNo := idx + 1
+		var codeSB, commentSB strings.Builder
+		hasComment := false
+		i := 0
 		if inBlock {
 			end := strings.Index(raw, "*/")
 			piece := raw
@@ -121,16 +124,14 @@ func scanCommentGroups(src string) []commentGroup {
 			}
 			if len(groups) > 0 {
 				g := &groups[len(groups)-1]
-				g.lines = append(g.lines, strings.TrimRight(piece, " 	"))
+				g.lines = append(g.lines, strings.TrimRight(piece, " \t"))
 				g.lastLine = lineNo
 			}
 			if end < 0 {
 				continue
 			}
+			i = end + 2
 		}
-		var codeSB, commentSB strings.Builder
-		hasComment := false
-		i := 0
 		code := raw
 		for i < len(code) {
 			c := code[i]
@@ -154,22 +155,27 @@ func scanCommentGroups(src string) []commentGroup {
 				continue
 			}
 			if c == '/' && i+1 < len(code) && code[i+1] == '/' {
+				if commentSB.Len() > 0 {
+					commentSB.WriteByte(' ')
+				}
 				commentSB.WriteString(strings.TrimRight(code[i:], " \t"))
 				hasComment = true
 				break
 			}
 			if c == '/' && i+1 < len(code) && code[i+1] == '*' {
+				if commentSB.Len() > 0 {
+					commentSB.WriteByte(' ')
+				}
 				hasComment = true
 				end := strings.Index(code[i+2:], "*/")
 				if end < 0 {
 					commentSB.WriteString(code[i:])
 					inBlock = true
-					i = len(code)
-				} else {
-					commentSB.WriteString(code[i : i+2+end+2])
-					i += 2 + end + 2
+					break
 				}
-				break
+				commentSB.WriteString(code[i : i+2+end+2])
+				i += 2 + end + 2
+				continue
 			}
 			codeSB.WriteByte(c)
 			i++
@@ -238,9 +244,9 @@ func printNode(sb *strings.Builder, n *schema.Node, indent int, ann *annotations
 			if i < len(n.Keys)-1 {
 				sb.WriteByte(',')
 			}
-			if tr, ok := ann.trailing[v]; ok {
+			if tr, ok := ann.trailing[v]; ok && len(tr) > 0 {
 				sb.WriteByte(' ')
-				sb.WriteString(tr[0])
+				sb.WriteString(strings.Join(tr, " "))
 			}
 			sb.WriteByte('\n')
 		}
@@ -260,9 +266,9 @@ func printNode(sb *strings.Builder, n *schema.Node, indent int, ann *annotations
 			if i < len(n.Items)-1 {
 				sb.WriteByte(',')
 			}
-			if tr, ok := ann.trailing[it]; ok {
+			if tr, ok := ann.trailing[it]; ok && len(tr) > 0 {
 				sb.WriteByte(' ')
-				sb.WriteString(tr[0])
+				sb.WriteString(strings.Join(tr, " "))
 			}
 			sb.WriteByte('\n')
 		}

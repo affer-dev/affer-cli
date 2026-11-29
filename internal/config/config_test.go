@@ -51,8 +51,8 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Model.Provider != "anthropic" || cfg.Model.ID != "claude-sonnet-5-5" {
-		t.Errorf("model = %+v", cfg.Model)
+	if !cfg.Model.IsZero() {
+		t.Errorf("expected no default model, got %+v", cfg.Model)
 	}
 	if cfg.SmallModel.Provider != "groq" || cfg.SmallModel.ID != "openai/gpt-oss-20b" {
 		t.Errorf("smallModel = %+v", cfg.SmallModel)
@@ -501,5 +501,44 @@ func TestSaveRoundTrip(t *testing.T) {
 	}
 	if loaded.Providers["corp"].BaseURL != "https://corp.example/v1" {
 		t.Errorf("provider = %+v", loaded.Providers["corp"])
+	}
+}
+
+func TestTier1FixesDotPathHeadersValidationAndComments(t *testing.T) {
+	t.Setenv("TEST_HDR_SECRET", "tok-xyz")
+	p := &ProviderConfig{Headers: map[string]string{"Authorization": "Bearer ${TEST_HDR_SECRET}"}}
+	if hdrs := p.ResolveHeaders(nil); hdrs["Authorization"] != "Bearer tok-xyz" {
+		t.Errorf("ResolveHeaders(nil) = %v", hdrs)
+	}
+
+	cfg := NewDefault()
+	cfg.ContextPaths = []string{"A.md"}
+	if err := Set(cfg, "contextPaths.0", "B.md"); err != nil {
+		t.Fatalf("Set slice element: %v", err)
+	}
+	if cfg.ContextPaths[0] != "B.md" {
+		t.Errorf("contextPaths[0] = %q", cfg.ContextPaths[0])
+	}
+	if err := Set(cfg, "agents.coder.maxTokens", float64(4096)); err != nil {
+		t.Fatalf("Set non-pointer map struct field: %v", err)
+	}
+	if cfg.Agents["coder"].MaxTokens != 4096 {
+		t.Errorf("agents.coder.maxTokens = %d", cfg.Agents["coder"].MaxTokens)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "affer.json")
+	write(t, path, "\uFEFF{\n  /* intro */ \"model\": \"anthropic/claude-sonnet-5-5\", // tail\n  \"autoCompact\": true//inline\n}\n")
+	if err := SetInFile(path, "autoCompact", false); err != nil {
+		t.Fatalf("SetInFile BOM + inline comment: %v", err)
+	}
+	got := readFileStr(t, path)
+	if !strings.Contains(got, `"autoCompact": false//inline`) || !strings.Contains(got, "/* intro */") {
+		t.Errorf("SetInFile mangled BOM/inline comment:\n%s", got)
+	}
+
+	// ExtraPath missing must return an error.
+	if _, err := Load(Options{Dir: dir, ExtraPath: filepath.Join(dir, "does-not-exist.json")}); err == nil {
+		t.Error("expected error for missing ExtraPath")
 	}
 }

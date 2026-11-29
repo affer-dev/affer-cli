@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -236,18 +237,27 @@ func removeKeyInFile(path string, segs []string) error {
 	if !ok {
 		return fmt.Errorf("%s: cannot locate value end for %q", path, key)
 	}
-	// Swallow a following comma (and one trailing newline) if present.
+	// Swallow a following comma (and optional CRLF/LF) if present,
+	// or a preceding comma if deleting the final property in an object.
 	rest := src[end:]
 	trimmed := strings.TrimLeft(rest, " \t")
 	cut := end + (len(rest) - len(trimmed))
 	if cut < len(src) && src[cut] == ',' {
 		cut++
-		// also drop the line break directly after the comma
 		for cut < len(src) && (src[cut] == ' ' || src[cut] == '\t') {
+			cut++
+		}
+		if cut < len(src) && src[cut] == '\r' {
 			cut++
 		}
 		if cut < len(src) && src[cut] == '\n' {
 			cut++
+		}
+	} else {
+		// Check if there is a trailing comma before `start` (when removing last entry).
+		trimStart := strings.TrimRight(src[:start], " \t\r\n")
+		if strings.HasSuffix(trimStart, ",") {
+			start = len(trimStart) - 1
 		}
 	}
 	out := src[:start] + src[cut:]
@@ -369,6 +379,11 @@ func (c *CLI) mcpConfigPath() string {
 
 func (c *CLI) writeMCPEntry(name string, entry map[string]any) error {
 	path := c.mcpConfigPath()
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		doc := map[string]any{"mcpServers": map[string]any{name: entry}}
 		data, _ := json.MarshalIndent(doc, "", "  ")

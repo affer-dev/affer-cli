@@ -14,6 +14,15 @@ import (
 )
 
 func execLookPath(name string) (string, error) {
+	if name == "python3" {
+		for _, candidate := range []string{"python", "python3", "py"} {
+			if p, err := exec.LookPath(candidate); err == nil {
+				if !strings.Contains(strings.ToLower(filepath.ToSlash(p)), "/microsoft/windowsapps/") {
+					return p, nil
+				}
+			}
+		}
+	}
 	return exec.LookPath(name)
 }
 

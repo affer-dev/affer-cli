@@ -8,34 +8,110 @@ import (
 
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
-	"github.com/google/uuid"
 )
 
-// cmdSessions implements `affer sessions` (list/show/fork/delete).
+// cmdSessions implements `affer sessions` (list/show/fork/archive/unarchive/pin/delete/rename/revert/turns/items/queue/backfill/migrate).
 func (c *CLI) cmdSessions(args []string) int {
 	var sub string
-	var all bool
+	var all, archivedOnly, includeArchived, pinnedOnly, force, asJSON, apply, showTurns, showItems, clearQ, listQ bool
 	limit := 20
-	force := false
-	asJSON := false
+	offset := 0
+	var beforeTurn, name, turnID, msgText, mode, threadFilter string
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		val := func(flag string) (string, bool) {
+			if _, after, ok := strings.Cut(a, "="); ok {
+				return after, true
+			}
+			if i+1 >= len(args) {
+				fmt.Fprintf(c.err(), "affer sessions: %s requires a value\n", flag)
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
+		key := a
+		if k, _, ok := strings.Cut(a, "="); ok {
+			key = k
+		}
 		switch {
 		case a == "--all":
 			all = true
-		case a == "--limit":
-			if i+1 >= len(args) {
-				fmt.Fprintln(c.err(), "affer sessions: --limit requires a value")
+			includeArchived = true
+		case a == "--archived":
+			archivedOnly = true
+			includeArchived = true
+		case a == "--pinned":
+			pinnedOnly = true
+		case a == "--turns":
+			showTurns = true
+		case a == "--items":
+			showItems = true
+		case a == "--apply":
+			apply = true
+		case a == "--list":
+			listQ = true
+		case a == "--clear":
+			clearQ = true
+		case key == "--limit":
+			v, ok := val("--limit")
+			if !ok {
 				return ExitUsage
 			}
-			i++
 			n := 0
-			if _, err := fmt.Sscanf(args[i], "%d", &n); err != nil || n <= 0 {
-				fmt.Fprintf(c.err(), "affer sessions: invalid --limit %q\n", args[i])
+			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n <= 0 {
+				fmt.Fprintf(c.err(), "affer sessions: invalid --limit %q\n", v)
 				return ExitUsage
 			}
 			limit = n
+		case key == "--offset":
+			v, ok := val("--offset")
+			if !ok {
+				return ExitUsage
+			}
+			n := 0
+			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n < 0 {
+				fmt.Fprintf(c.err(), "affer sessions: invalid --offset %q\n", v)
+				return ExitUsage
+			}
+			offset = n
+		case key == "--before-turn":
+			v, ok := val("--before-turn")
+			if !ok {
+				return ExitUsage
+			}
+			beforeTurn = v
+		case key == "--name":
+			v, ok := val("--name")
+			if !ok {
+				return ExitUsage
+			}
+			name = v
+		case key == "--turn":
+			v, ok := val("--turn")
+			if !ok {
+				return ExitUsage
+			}
+			turnID = v
+		case key == "--message" || key == "-m":
+			v, ok := val(key)
+			if !ok {
+				return ExitUsage
+			}
+			msgText = v
+		case key == "--mode":
+			v, ok := val("--mode")
+			if !ok {
+				return ExitUsage
+			}
+			mode = v
+		case key == "--thread":
+			v, ok := val("--thread")
+			if !ok {
+				return ExitUsage
+			}
+			threadFilter = v
 		case a == "--force":
 			force = true
 		case a == "--json":
@@ -71,7 +147,14 @@ func (c *CLI) cmdSessions(args []string) int {
 	project := projectDir()
 	switch sub {
 	case "list":
-		sessions, err := st.ListSessions(project, limit, all)
+		sessions, err := st.ListSessionsWithFilter(store.ListSessionsFilter{
+			ProjectDir:      project,
+			AllProjects:     all,
+			IncludeArchived: includeArchived,
+			ArchivedOnly:    archivedOnly,
+			PinnedOnly:      pinnedOnly,
+			Limit:           limit,
+		})
 		if err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
@@ -90,10 +173,27 @@ func (c *CLI) cmdSessions(args []string) int {
 		for _, s := range sessions {
 			title := s.Title
 			if title == "" {
+				title = s.Preview
+			}
+			if title == "" {
 				title = "(untitled)"
 			}
-			fmt.Fprintf(c.out(), "%s  %s  %s  in=%d out=%d cost=$%.4f\n",
-				s.ID, time.UnixMilli(s.TimeUpdated).Format("2006-01-02 15:04"), title,
+			var badges []string
+			if s.IsPinned {
+				badges = append(badges, "pinned")
+			}
+			if s.Archived {
+				badges = append(badges, "archived")
+			}
+			if s.ForkedFromID != "" {
+				badges = append(badges, "fork")
+			}
+			badgeStr := ""
+			if len(badges) > 0 {
+				badgeStr = " [" + strings.Join(badges, ",") + "]"
+			}
+			fmt.Fprintf(c.out(), "%s  %s  %s%s  in=%d out=%d cost=$%.4f\n",
+				s.ID, time.UnixMilli(s.TimeUpdated).Format("2006-01-02 15:04"), title, badgeStr,
 				s.PromptTokens, s.CompletionTokens, s.Cost)
 		}
 		return ExitOK
@@ -102,7 +202,7 @@ func (c *CLI) cmdSessions(args []string) int {
 			fmt.Fprintln(c.err(), "affer sessions show: session id required")
 			return ExitUsage
 		}
-		sess, err := st.GetSession(positional[0])
+		sess, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
@@ -112,27 +212,267 @@ func (c *CLI) cmdSessions(args []string) int {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
 		}
+		payload := map[string]any{"session": sess, "messages": history}
+		if showTurns {
+			if tp, terr := st.ListTurns(sess.ID, limit, offset); terr == nil {
+				payload["turns"] = tp
+			}
+		}
+		if showItems {
+			if ip, ierr := st.ListItems(sess.ID, turnID, limit, offset); ierr == nil {
+				payload["items"] = ip
+			}
+		}
+		if children, cerr := st.ListSpawnChildren(sess.ID); cerr == nil && len(children) > 0 {
+			payload["spawn_children"] = children
+		}
+		if q, qerr := st.ListQueue(sess.ID, "pending"); qerr == nil && len(q) > 0 {
+			payload["queued_items"] = q
+		}
 		enc := json.NewEncoder(c.out())
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(map[string]any{"session": sess, "messages": history})
+		_ = enc.Encode(payload)
 		return ExitOK
 	case "fork":
 		if len(positional) == 0 {
 			fmt.Fprintln(c.err(), "affer sessions fork: session id required")
 			return ExitUsage
 		}
-		src, err := st.GetSession(positional[0])
+		src, err := st.ResolveSession(positional[0], project, true)
 		if err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
 		}
-		newID := uuid.NewString()
-		title := store.SuggestForkTitle(src.Title)
-		if err := st.ForkSession(src.ID, newID, title); err != nil {
+		forked, err := st.ForkSessionAt(src.ID, store.NewUUIDv7(), beforeTurn, name)
+		if err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
 			return ExitError
 		}
-		fmt.Fprintf(c.out(), "%s\n", newID)
+		if asJSON {
+			enc := json.NewEncoder(c.out())
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(forked)
+			return ExitOK
+		}
+		fmt.Fprintf(c.out(), "%s\n", forked.ID)
+		return ExitOK
+	case "archive":
+		if len(positional) == 0 {
+			fmt.Fprintln(c.err(), "affer sessions archive: session id or name required")
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		arch, err := st.ArchiveSession(sess.ID)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		return c.printSessionJSONOrID(arch, asJSON)
+	case "unarchive":
+		if len(positional) == 0 {
+			fmt.Fprintln(c.err(), "affer sessions unarchive: session id or name required")
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		restored, err := st.UnarchiveSession(sess.ID)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		return c.printSessionJSONOrID(restored, asJSON)
+	case "pin", "unpin":
+		if len(positional) == 0 {
+			fmt.Fprintf(c.err(), "affer sessions %s: session id or name required\n", sub)
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		updated, err := st.PinSession(sess.ID, sub == "pin")
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		return c.printSessionJSONOrID(updated, asJSON)
+	case "rename":
+		if len(positional) < 2 {
+			fmt.Fprintln(c.err(), "affer sessions rename: usage: affer sessions rename <id|name> <title>")
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		title := strings.Join(positional[1:], " ")
+		if err := st.SetTitle(sess.ID, title, time.Now().UnixMilli()); err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		return ExitOK
+	case "revert":
+		if len(positional) == 0 || beforeTurn == "" {
+			fmt.Fprintln(c.err(), "affer sessions revert: usage: affer sessions revert <id|name> --before-turn <turn_id>")
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		n, err := st.RevertSession(sess.ID, beforeTurn)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if asJSON {
+			_ = json.NewEncoder(c.out()).Encode(map[string]any{"sessionID": sess.ID, "revertedTurns": n})
+			return ExitOK
+		}
+		fmt.Fprintf(c.out(), "reverted %d turn(s) from %s\n", n, sess.ID)
+		return ExitOK
+	case "turns":
+		if len(positional) == 0 {
+			fmt.Fprintln(c.err(), "affer sessions turns: session id or name required")
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		page, err := st.ListTurns(sess.ID, limit, offset)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if asJSON {
+			enc := json.NewEncoder(c.out())
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(page)
+			return ExitOK
+		}
+		for _, t := range page.Turns {
+			fmt.Fprintf(c.out(), "%d\t%s\t%s\t%s\n", t.Ordinal, t.TurnID, t.Status, t.UserInput)
+		}
+		return ExitOK
+	case "items":
+		if len(positional) == 0 {
+			fmt.Fprintln(c.err(), "affer sessions items: session id or name required")
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		page, err := st.ListItems(sess.ID, turnID, limit, offset)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if asJSON {
+			enc := json.NewEncoder(c.out())
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(page)
+			return ExitOK
+		}
+		for _, it := range page.Items {
+			fmt.Fprintf(c.out(), "%d\t%s\t%s/%s\t%s\n", it.RolloutOrdinal, it.ItemID, it.Role, it.ItemType, it.Content)
+		}
+		return ExitOK
+	case "queue":
+		if len(positional) == 0 {
+			fmt.Fprintln(c.err(), "affer sessions queue: session id or name required")
+			return ExitUsage
+		}
+		sess, err := st.ResolveSession(positional[0], project, true)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if clearQ {
+			n, err := st.ClearQueue(sess.ID)
+			if err != nil {
+				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				return ExitError
+			}
+			fmt.Fprintf(c.out(), "cleared %d queued item(s)\n", n)
+			return ExitOK
+		}
+		if msgText == "" && len(positional) > 1 {
+			msgText = strings.Join(positional[1:], " ")
+		}
+		if msgText != "" && !listQ {
+			qi, err := st.EnqueueItem(sess.ID, msgText, mode)
+			if err != nil {
+				fmt.Fprintf(c.err(), "affer: %v\n", err)
+				return ExitError
+			}
+			if asJSON {
+				_ = json.NewEncoder(c.out()).Encode(qi)
+				return ExitOK
+			}
+			fmt.Fprintf(c.out(), "%s\n", qi.ID)
+			return ExitOK
+		}
+		items, err := st.ListQueue(sess.ID, "")
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if asJSON {
+			_ = json.NewEncoder(c.out()).Encode(items)
+			return ExitOK
+		}
+		for _, qi := range items {
+			fmt.Fprintf(c.out(), "%s\t%s\t%s\trev=%d\t%s\n", qi.ID, qi.Status, qi.Mode, qi.Revision, qi.Prompt)
+		}
+		return ExitOK
+	case "backfill":
+		rep, err := st.BackfillFromRollouts()
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if asJSON {
+			enc := json.NewEncoder(c.out())
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+			return ExitOK
+		}
+		fmt.Fprintf(c.out(), "scanned=%d imported=%d turns=%d items=%d\n",
+			rep.SessionsScanned, rep.SessionsImported, rep.TurnsProjected, rep.ItemsProjected)
+		return ExitOK
+	case "migrate":
+		var ids []string
+		if threadFilter != "" {
+			ids = append(ids, threadFilter)
+		}
+		ids = append(ids, positional...)
+		rep, err := st.MigrateRollouts(apply, ids)
+		if err != nil {
+			fmt.Fprintf(c.err(), "affer: %v\n", err)
+			return ExitError
+		}
+		if asJSON {
+			enc := json.NewEncoder(c.out())
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+			return ExitOK
+		}
+		fmt.Fprintf(c.out(), "applied=%v candidates=%d migrated=%d skipped=%d\n",
+			rep.Applied, rep.Candidates, rep.Migrated, rep.Skipped)
 		return ExitOK
 	case "delete":
 		if len(positional) == 0 {
@@ -149,9 +489,20 @@ func (c *CLI) cmdSessions(args []string) int {
 		}
 		return ExitOK
 	default:
-		fmt.Fprintf(c.err(), "affer sessions: unknown subcommand %q (want list|show|fork|delete)\n", sub)
+		fmt.Fprintf(c.err(), "affer sessions: unknown subcommand %q\n", sub)
 		return ExitUsage
 	}
+}
+
+func (c *CLI) printSessionJSONOrID(sess *schema.Session, asJSON bool) int {
+	if asJSON {
+		enc := json.NewEncoder(c.out())
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(sess)
+		return ExitOK
+	}
+	fmt.Fprintf(c.out(), "%s\n", sess.ID)
+	return ExitOK
 }
 
 var _ = schema.Session{}

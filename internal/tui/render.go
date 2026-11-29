@@ -7,51 +7,193 @@ import (
 
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // Status dot for tool row states.
 const statusDot = "●"
 
+type renderCacheEntry struct {
+	key  string
+	text string
+}
+
+// RenderCache caches styled message blocks keyed by (messageID, width,
+// expanded states, and content fingerprint) so 1,000+ line transcripts stay fast.
+type RenderCache struct {
+	entries map[int]renderCacheEntry
+}
+
+// NewRenderCache returns an empty render cache.
+func NewRenderCache() *RenderCache {
+	return &RenderCache{entries: map[int]renderCacheEntry{}}
+}
+
+func messageRenderKey(m *MessageView, width int, themeName string, noColor bool, spinnerFrame string, rawMode, hideThinking bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%s|%d|%s|%v|%v|%v|%v|%d",
+		m.ID, m.Role, width, themeName, noColor, rawMode, hideThinking, m.Interrupt, len(m.Text))
+	if m.Thinking != nil {
+		fmt.Fprintf(&b, "|T:%v:%d", m.Thinking.Expanded, len(m.Thinking.Text))
+	}
+	for _, r := range m.ToolRows {
+		if r.State == ToolRunning {
+			fmt.Fprintf(&b, "|R:%s:%s:%s", r.CallID, r.State, spinnerFrame)
+		} else {
+			fmt.Fprintf(&b, "|R:%s:%s:%v:%v:%d", r.CallID, r.State, r.Expanded, r.IsError, len(r.Result))
+		}
+	}
+	return b.String()
+}
+
 // RenderConversation renders the stitched view model to a string.
 // Pure: no terminal access. spinnerFrame is the current spinner glyph.
 func RenderConversation(vm *ViewModel, t Theme, width int, spinnerFrame string) string {
+	return RenderConversationCached(vm, t, width, spinnerFrame, nil, false, false)
+}
+
+// RenderConversationCached renders the view model using an optional per-message cache.
+func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame string, cache *RenderCache, rawMode, hideThinking bool) string {
 	if width < 20 {
 		width = 20
 	}
+	if cache != nil && len(vm.Messages) < len(cache.entries) {
+		cache.entries = map[int]renderCacheEntry{}
+	}
 	var b strings.Builder
-	for _, m := range vm.Messages {
-		switch m.Role {
-		case schema.RoleUser:
-			b.WriteString(t.UserMsg.Copy().Width(width).Render(m.Text))
+	var prevMsg *MessageView
+	for idx, m := range vm.Messages {
+		if !messageVisible(m, rawMode, hideThinking) {
+			continue
+		}
+		if prevMsg != nil && needsMessageGap(prevMsg, m) {
 			b.WriteString("\n")
-		case schema.RoleAssistant:
-			for _, row := range m.ToolRows {
-				b.WriteString(renderToolRow(row, t, spinnerFrame))
-				b.WriteString("\n")
-			}
-			if m.Thinking != nil && m.Thinking.Text != "" {
-				b.WriteString(renderThinking(m.Thinking, t))
-				b.WriteString("\n")
-			}
-			if txt := renderAssistantText(m.Text, t, width); txt != "" {
-				b.WriteString(txt)
-				b.WriteString("\n")
-			}
-			if m.Interrupt {
-				b.WriteString(t.Error.Render("⏹ interrupted"))
-				b.WriteString("\n")
+		}
+		prevMsg = m
+
+		key := ""
+		if cache != nil {
+			key = messageRenderKey(m, width, t.Palette.Name, t.NoColor, spinnerFrame, rawMode, hideThinking)
+			if e, ok := cache.entries[idx]; ok && e.key == key {
+				b.WriteString(e.text)
+				continue
 			}
 		}
+		var mb strings.Builder
+		switch m.Role {
+		case schema.RoleUser:
+			if rawMode {
+				mb.WriteString("> " + m.Text + "\n")
+			} else {
+				mb.WriteString(t.UserMsg.Copy().Width(width).Render(m.Text))
+				mb.WriteString("\n")
+			}
+		case schema.RoleAssistant:
+			if m.Thinking != nil && m.Thinking.Text != "" && !hideThinking {
+				if rawMode {
+					mb.WriteString("Thinking: " + m.Thinking.Text + "\n")
+				} else {
+					mb.WriteString(renderThinking(m.Thinking, t))
+					mb.WriteString("\n")
+				}
+			}
+			for ri, row := range m.ToolRows {
+				if ri == 0 && mb.Len() > 0 {
+					mb.WriteString("\n")
+				}
+				if rawMode {
+					mb.WriteString(fmt.Sprintf("[%s] %s (%s) -> %s\n", row.State, row.Tool, row.Args, row.Result))
+				} else {
+					mb.WriteString(renderToolRow(row, t, spinnerFrame))
+					mb.WriteString("\n")
+				}
+			}
+			if rawMode {
+				if strings.TrimSpace(m.Text) != "" {
+					if mb.Len() > 0 {
+						mb.WriteString("\n")
+					}
+					mb.WriteString(m.Text + "\n")
+				}
+			} else if txt := renderAssistantText(m.Text, t, width); txt != "" {
+				if mb.Len() > 0 {
+					mb.WriteString("\n")
+				}
+				mb.WriteString(txt)
+				mb.WriteString("\n")
+			}
+			if m.Interrupt {
+				if mb.Len() > 0 {
+					mb.WriteString("\n")
+				}
+				if rawMode {
+					mb.WriteString("[interrupted]\n")
+				} else {
+					mb.WriteString(t.Error.Render("⏹ interrupted"))
+					mb.WriteString("\n")
+				}
+			}
+		case "":
+			if strings.TrimSpace(m.Text) != "" {
+				if rawMode {
+					mb.WriteString("• " + m.Text + "\n")
+				} else {
+					mb.WriteString(renderNoticeMessage(m.Text, t, width))
+					mb.WriteString("\n")
+				}
+			}
+		}
+		rendered := mb.String()
+		if cache != nil {
+			cache.entries[idx] = renderCacheEntry{key: key, text: rendered}
+		}
+		b.WriteString(rendered)
 	}
-	if vm.Notice != "" {
+	if vm.Notice != "" && !vm.noticeEmbedded {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
 		b.WriteString(t.StatusMsg.Render("• " + vm.Notice))
 		b.WriteString("\n")
 	}
 	if vm.Error != "" {
-		b.WriteString(t.Error.Render("error: " + vm.Error))
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(t.Error.Render(ansi.Wrap("error: "+vm.Error, max(20, width), " \t-")))
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+func messageVisible(m *MessageView, rawMode, hideThinking bool) bool {
+	if m == nil {
+		return false
+	}
+	switch m.Role {
+	case schema.RoleUser:
+		return true
+	case "":
+		return strings.TrimSpace(m.Text) != ""
+	case schema.RoleAssistant:
+		if len(m.ToolRows) > 0 || m.Interrupt || strings.TrimSpace(m.Text) != "" {
+			return true
+		}
+		return !hideThinking && m.Thinking != nil && m.Thinking.Text != ""
+	default:
+		return false
+	}
+}
+
+func needsMessageGap(prev, cur *MessageView) bool {
+	if prev == nil || cur == nil {
+		return false
+	}
+	// Separate every user prompt, notice, thinking block, tool block, and assistant
+	// text turn with 1 blank line so consecutive items never merge into a dense wall.
+	_ = prev
+	_ = cur
+	return true
 }
 
 // renderToolRow renders one tool line in the Claude Code style: a
@@ -91,9 +233,24 @@ func renderToolRow(row *ToolRow, t Theme, spinnerFrame string) string {
 // faint green/red backgrounds on +/- lines; other content is indented
 // and dimmed.
 func renderResultBody(row *ToolRow, t Theme) string {
-	body := strings.TrimSuffix(row.Result, "\n")
-	if lines := strings.Split(body, "\n"); isDiff(lines) {
+	raw := row.FullResult
+	if raw == "" {
+		raw = row.Result
+	}
+	body := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(body, "\n")
+	if isDiff(lines) {
 		return renderDiffBlock(lines, t)
+	}
+	const maxExpandedLines = 60
+	if len(lines) > maxExpandedLines {
+		body = strings.Join(lines[:maxExpandedLines], "\n") + fmt.Sprintf("\n… (%d more lines)", len(lines)-maxExpandedLines)
+	}
+	if t.NoColor {
+		return indent(body, "  ")
+	}
+	if row.IsError {
+		return t.Error.Render(indent(body, "  "))
 	}
 	return t.Dim.Render(indent(body, "  "))
 }
@@ -155,55 +312,91 @@ func renderThinking(tb *ThinkingBlock, t Theme) string {
 	return t.Dim.Render("✻ Thinking…") + "\n" + t.Thinking.Render(indent(tb.Text, "  "))
 }
 
-// renderAssistantText styles final assistant text. A simple renderer:
-// headings and inline code are emphasized with lipgloss styles (no
-// external markdown dependency). Fenced code blocks are indented and
-// dimmed.
+// renderAssistantText styles final assistant text using the rich theme-matched
+// markdown renderer (headings, bold, italic, inline code, fenced blocks, lists,
+// quotes, links, and tables).
 func renderAssistantText(text string, t Theme, width int) string {
-	if strings.TrimSpace(text) == "" {
-		return ""
+	return renderMarkdown(text, t, width)
+}
+
+func renderNoticeMessage(text string, t Theme, width int) string {
+	if t.NoColor {
+		return "• " + text
 	}
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	if len(lines) == 1 {
+		low := strings.ToLower(strings.TrimSpace(text))
+		dot := t.Accent.Render("• ")
+		switch {
+		case strings.HasPrefix(low, "unknown command"),
+			strings.HasPrefix(low, "cannot "),
+			strings.HasPrefix(low, "usage:"),
+			strings.Contains(low, " failed"):
+			return t.Error.Render("• ") + t.Error.Render(text)
+		case strings.HasPrefix(low, "resumed session"),
+			strings.HasPrefix(low, "new session"),
+			strings.HasPrefix(low, "context compacted"),
+			strings.HasPrefix(low, "reloaded "),
+			strings.HasPrefix(low, "theme set"),
+			strings.HasPrefix(low, "model set"),
+			strings.HasPrefix(low, "model switched"),
+			strings.HasPrefix(low, "plan mode"),
+			strings.HasPrefix(low, "queued prompt"):
+			return t.Success.Render("• ") + t.Text.Render(text)
+		default:
+			return dot + t.Dim.Render(text)
+		}
+	}
+
 	var b strings.Builder
-	inFence := false
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			inFence = !inFence
-			b.WriteString(t.Dim.Render(trimmed))
-			b.WriteString("\n")
+	var diffBuf []string
+	flushDiff := func() {
+		if len(diffBuf) == 0 {
+			return
+		}
+		if isDiff(diffBuf) {
+			b.WriteString(renderDiffBlock(diffBuf, t))
+		} else {
+			for _, dl := range diffBuf {
+				b.WriteString(t.Dim.Render(ansi.Wrap(dl, max(20, width), " \t-")))
+				b.WriteString("\n")
+			}
+			diffBuf = nil
+			return
+		}
+		b.WriteString("\n")
+		diffBuf = nil
+	}
+
+	inDiff := false
+	for i, ln := range lines {
+		if i == 0 {
+			b.WriteString(t.Accent.Render("• ") + t.Text.Copy().Bold(true).Render(ln) + "\n")
 			continue
 		}
-		if inFence {
-			b.WriteString(t.Dim.Render("  " + line))
-			b.WriteString("\n")
+		tr := strings.TrimSpace(ln)
+		if !inDiff && (strings.HasPrefix(ln, "diff --git") || strings.HasPrefix(ln, "--- ") || strings.HasPrefix(ln, "@@ ")) {
+			inDiff = true
+		}
+		if inDiff {
+			diffBuf = append(diffBuf, ln)
 			continue
 		}
 		switch {
-		case strings.HasPrefix(trimmed, "### "):
-			b.WriteString(t.Accent.Bold(true).Render(trimmed[4:]))
-		case strings.HasPrefix(trimmed, "## "):
-			b.WriteString(t.Accent.Bold(true).Render(trimmed[3:]))
-		case strings.HasPrefix(trimmed, "# "):
-			b.WriteString(t.Accent.Bold(true).Render(trimmed[2:]))
-		case strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* "):
-			b.WriteString(t.Text.Render("  • " + trimmed[2:]))
+		case strings.HasPrefix(ln, "  M ") || strings.HasPrefix(ln, " M "):
+			b.WriteString(t.Bold.Render(ln) + "\n")
+		case strings.HasPrefix(ln, "  A ") || strings.HasPrefix(ln, " A "):
+			b.WriteString(t.Success.Render(ln) + "\n")
+		case strings.HasPrefix(ln, "  D ") || strings.HasPrefix(ln, " D "):
+			b.WriteString(t.Error.Render(ln) + "\n")
+		case strings.HasPrefix(tr, "... "):
+			b.WriteString(t.Accent.Render(ln) + "\n")
 		default:
-			b.WriteString(t.Text.Render(clipLine(line, width)))
+			b.WriteString(t.Dim.Render(ln) + "\n")
 		}
-		b.WriteString("\n")
 	}
+	flushDiff()
 	return strings.TrimSuffix(b.String(), "\n")
-}
-
-func clipLine(s string, width int) string {
-	if width <= 0 {
-		return s
-	}
-	r := []rune(s)
-	if len(r) <= width {
-		return s
-	}
-	return string(r[:width-1]) + "…"
 }
 
 func lineCount(s string) int {
@@ -248,7 +441,7 @@ func itoa(n int) string {
 }
 
 // RenderStatus renders the pulsing activity line while a run is in
-// flight: `* Thinking… (2s · ↑ 274 tokens · esc to interrupt)`.
+// flight: `* Thinking… (2s · ↑ 274 tokens · esc / ctrl+c to interrupt)`.
 func RenderStatus(vm *ViewModel, t Theme, elapsed time.Duration) string {
 	switch vm.Status {
 	case schema.PhaseGenerating:
@@ -265,65 +458,185 @@ func RenderStatus(vm *ViewModel, t Theme, elapsed time.Duration) string {
 
 func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration) string {
 	var parts []string
+	if vm != nil && vm.StatusDetail != "" {
+		parts = append(parts, vm.StatusDetail)
+	}
 	if secs := int(elapsed.Seconds()); secs > 0 {
 		parts = append(parts, itoa(secs)+"s")
 	}
-	if vm.OutputTokens > 0 {
-		parts = append(parts, "↑ "+itoa(int(vm.OutputTokens))+" tokens")
+	if vm != nil && vm.turnOutputTokens > 0 {
+		parts = append(parts, "↑ "+itoa(int(vm.turnOutputTokens))+" tokens")
 	}
-	parts = append(parts, "esc to interrupt")
+	parts = append(parts, "esc / ctrl+c to interrupt")
 	return t.Accent.Render("* "+label) + t.Dim.Render(" ("+strings.Join(parts, " · ")+")")
 }
 
-// RenderPrompt renders the minimal prompt area: a right-aligned model
-// line, a thin rule, the accent ❯ prompt with the current buffer (or a
-// dim placeholder), a closing rule, and the mode footer.
-func RenderPrompt(input string, t Theme, width int, modelRef, mode string) string {
+// RenderRunningHint renders the notice displayed directly above the composer
+// while a response is still running, informing the user that sending is paused
+// and showing the interrupt shortcuts (Esc / Ctrl+C).
+func RenderRunningHint(t Theme, width int) string {
+	return RenderRunningHintWithQueue(t, width, 0)
+}
+
+// RenderRunningHintWithQueue renders the active-turn status line with queue count
+// and keyboard hints (Tab to queue, Esc / Ctrl+C to interrupt).
+func RenderRunningHintWithQueue(t Theme, width, queued int) string {
 	if width < 20 {
 		width = 20
 	}
+	qLabel := ""
+	if queued > 0 {
+		qLabel = fmt.Sprintf(" (%d queued)", queued)
+	}
+	if t.NoColor {
+		return ansi.Truncate("● Response running"+qLabel+" · Tab queue draft · Esc or Ctrl+C to interrupt", width, "…")
+	}
+	line := t.Accent.Bold(true).Render("● ") +
+		t.Text.Bold(true).Render("Response running"+qLabel) +
+		t.Dim.Render(" · ") +
+		t.Accent.Bold(true).Render("Tab") +
+		t.Dim.Render(" queue · ") +
+		t.Accent.Bold(true).Render("Esc") +
+		t.Dim.Render(" / ") +
+		t.Accent.Bold(true).Render("Ctrl+C") +
+		t.Dim.Render(" interrupt")
+	return ansi.Truncate(line, width, "…")
+}
+
+// RenderPrompt renders the minimal prompt area (kept for compatibility).
+func RenderPrompt(input string, t Theme, width int, modelRef, mode string) string {
+	return RenderComposer(input, len([]rune(input)), t, width, modelRef, mode, true)
+}
+
+// RenderComposer renders the bottom-docked composer in the unified affer surface theme.
+func RenderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth bool) string {
+	return renderComposer(input, cursor, t, width, modelRef, mode, hasAuth, false, "")
+}
+
+func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running bool, vimTag string) string {
+	if width < 24 {
+		width = 24
+	}
 	var b strings.Builder
 
-	// Right-aligned model line just above the rule.
-	modelLine := t.Dim.Render("● " + modelRef + " · /model")
+	// Right-aligned model pill above composer card.
+	var modelLine string
+	if hasAuth {
+		modelLine = t.Accent.Render("● ") + t.Dim.Render(modelRef+" · /model · ctrl+p")
+	} else if strings.TrimSpace(modelRef) == "" {
+		modelLine = t.Error.Render("⚠ no model connected · /connect") + t.Dim.Render(" · /model")
+	} else {
+		modelLine = t.Error.Render("⚠ "+modelRef+" (no API key · /connect)") + t.Dim.Render(" · /model")
+	}
 	if pad := width - lipgloss.Width(modelLine); pad > 0 {
 		b.WriteString(strings.Repeat(" ", pad))
 	}
 	b.WriteString(modelLine + "\n")
 
-	b.WriteString(t.Dim.Render(strings.Repeat("─", width)) + "\n")
+	// Rounded card matching the Select model popup (1 border + 1 pad on each side).
+	innerW := width - 4
+	if innerW < 12 {
+		innerW = 12
+	}
 
-	prompt := promptLine(input, t)
-	b.WriteString(prompt + "\n")
+	surfaceBg := t.surfaceBg()
+	borderColor := lipgloss.Color(t.Palette.Border)
+	promptColor := lipgloss.Color(t.Palette.Accent)
+	if running {
+		promptColor = lipgloss.Color(t.Palette.Dim)
+	} else if mode == "plan" {
+		promptColor = lipgloss.Color(t.Palette.Tool)
+	}
 
-	b.WriteString(t.Dim.Render(strings.Repeat("─", width)) + "\n")
+	renderInputLine := func(content string, isFirst bool) string {
+		prefix := "  "
+		if isFirst {
+			prefix = "› "
+		}
+		avail := max(4, innerW-2)
+		clipped := ansi.Truncate(content, avail, "…")
+		pad := max(0, avail-ansi.StringWidth(clipped))
+		if t.NoColor {
+			return prefix + clipped + strings.Repeat(" ", pad)
+		}
+		pSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(promptColor).Bold(true)
+		tSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Text))
+		return pSt.Render(prefix) + tSt.Render(clipped+strings.Repeat(" ", pad))
+	}
 
-	footer := t.Accent.Render("⏵⏵ "+ModeLabel(mode)) +
-		t.Dim.Render(" (shift+tab to cycle) · ← for agents")
-	b.WriteString(footer)
+	var cardLines []string
+	if input == "" {
+		placeholder := `Ask anything...  try "fix the failing tests"`
+		if running {
+			placeholder = "Waiting for response… press Esc or Ctrl+C to interrupt"
+		}
+		avail := max(4, innerW-3) // "› " + "▏"
+		phClipped := ansi.Truncate(placeholder, avail, "…")
+		pad := max(0, avail-ansi.StringWidth(phClipped))
+		if t.NoColor {
+			cardLines = append(cardLines, "> "+phClipped+strings.Repeat(" ", pad))
+		} else {
+			pSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(promptColor).Bold(true)
+			curSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(promptColor)
+			phSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))
+			cardLines = append(cardLines, pSt.Render("› ")+curSt.Render("▏")+phSt.Render(phClipped+strings.Repeat(" ", pad)))
+		}
+	} else {
+		withCur := insertCursorGlyph(input, cursor)
+		lines := SplitLines(strings.TrimRight(withCur, "\n"))
+		const maxComposerLines = 6
+		if len(lines) > maxComposerLines {
+			lines = lines[len(lines)-maxComposerLines:]
+		}
+		for i, l := range lines {
+			cardLines = append(cardLines, renderInputLine(l, i == 0))
+		}
+	}
+
+	cardBody := strings.Join(cardLines, "\n")
+	var card string
+	if t.NoColor {
+		card = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(cardBody)
+	} else {
+		card = lipgloss.NewStyle().
+			Background(surfaceBg).
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(borderColor).
+			BorderBackground(surfaceBg).
+			Padding(0, 1).
+			Render(cardBody)
+	}
+	b.WriteString(card + "\n")
+
+	vimBadge := ""
+	if vimTag != "" {
+		vimBadge = " " + t.ToolName.Render("["+vimTag+"]")
+	}
+	footer := t.Accent.Render("⏵⏵ "+ModeLabel(mode)) + vimBadge +
+		t.Dim.Render(" (shift+tab) · /help · /model · /session · pgup/wheel scroll")
+	b.WriteString(ansi.Truncate(footer, width, "…"))
 	return b.String()
 }
 
-func promptLine(input string, t Theme) string {
-	caret := t.Accent.Render("❯")
-	if input == "" {
-		return caret + " " + t.Dim.Render(`try "fix the failing tests"`)
+func insertCursorGlyph(s string, cursor int) string {
+	r := []rune(s)
+	if cursor < 0 {
+		cursor = 0
 	}
-	lines := SplitLines(strings.TrimRight(input, "\n"))
-	if len(lines) == 1 {
-		return caret + " " + t.Text.Render(lines[0])
+	if cursor > len(r) {
+		cursor = len(r)
 	}
-	return caret + " " + t.Text.Render(lines[0]) + t.Dim.Render(" … +"+itoa(len(lines)-1)+" lines")
+	return string(r[:cursor]) + "▏" + string(r[cursor:])
 }
 
 // ModeLabel maps a permissions defaultMode value to the footer label.
 func ModeLabel(mode string) string {
-	switch mode {
-	case "acceptEdits":
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "acceptedits", "accept-edits":
 		return "accept edits on"
 	case "plan":
 		return "plan mode on"
-	case "bypassPermissions":
+	case "bypasspermissions", "bypass-permissions":
 		return "bypass permissions on"
 	default:
 		return "auto mode on"

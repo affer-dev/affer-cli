@@ -15,8 +15,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ServerConfig describes one LSP server.
@@ -157,10 +160,12 @@ func (c *Conn) readLoop() {
 	}
 }
 
+const lspMaxFrameBytes = 32 << 20 // 32 MB
+
 // readFrame reads one Content-Length framed message, byte-exact.
 func readFrame(r *bufio.Reader) ([]byte, error) {
 	contentLength := -1
-	for {
+	for headerCount := 0; headerCount < 64; headerCount++ {
 		line, err := r.ReadString('\n')
 		if err != nil {
 			return nil, err
@@ -173,7 +178,11 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 			name := strings.ToLower(strings.TrimSpace(line[:i]))
 			val := strings.TrimSpace(line[i+1:])
 			if name == "content-length" {
-				fmt.Sscanf(val, "%d", &contentLength)
+				n, convErr := strconv.Atoi(val)
+				if convErr != nil || n < 0 || n > lspMaxFrameBytes {
+					return nil, fmt.Errorf("lsp: invalid Content-Length %q", val)
+				}
+				contentLength = n
 			}
 		}
 	}
@@ -198,12 +207,20 @@ func (c *Conn) dispatch(body []byte) {
 	if json.Unmarshal(body, &msg) != nil {
 		return
 	}
-	if msg.Method == "textDocument/publishDiagnostics" {
-		c.storeDiagnostics(msg.Params)
+	if msg.Method != "" {
+		if msg.Method == "textDocument/publishDiagnostics" {
+			c.storeDiagnostics(msg.Params)
+			return
+		}
+		// Server-to-client request: respond cleanly instead of colliding with c.pending IDs.
+		if msg.ID != nil {
+			reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": *msg.ID, "result": nil})
+			_ = c.writeFrame(reply)
+		}
 		return
 	}
 	if msg.ID == nil {
-		return // notification we don't handle
+		return
 	}
 	c.pendMu.Lock()
 	ch, ok := c.pending[*msg.ID]
@@ -246,11 +263,23 @@ func (c *Conn) relPath(path string) string {
 	root := c.root
 	c.rootMu.Unlock()
 	if root != "" {
-		if rel, err := filepath.Rel(root, path); err == nil && !strings.HasPrefix(rel, "..") {
-			return rel
+		if rel, err := relUnderRoot(root, path); err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			return filepath.ToSlash(rel)
 		}
 	}
-	return path
+	return filepath.ToSlash(path)
+}
+
+func relUnderRoot(root, path string) (string, error) {
+	cr := filepath.ToSlash(filepath.Clean(root))
+	cp := filepath.ToSlash(filepath.Clean(path))
+	if runtime.GOOS == "windows" {
+		if len(cr) >= 2 && cr[1] == ':' && len(cp) >= 2 && cp[1] == ':' && strings.EqualFold(cr[:2], cp[:2]) {
+			cp = strings.ToUpper(cp[:2]) + cp[2:]
+			cr = strings.ToUpper(cr[:2]) + cr[2:]
+		}
+	}
+	return filepath.Rel(filepath.FromSlash(cr), filepath.FromSlash(cp))
 }
 
 // SetRoot updates the project root used for relative path normalization.
@@ -466,25 +495,33 @@ func (c *Conn) Close() error {
 	c.openedUris = map[string]bool{}
 	c.docVersions = map[string]int{}
 	c.docMu.Unlock()
-	// Best-effort shutdown/exit handshake.
+	// Best-effort shutdown/exit handshake (guarded safely against concurrent closes).
 	if c.stdin != nil {
 		id := c.nextID()
 		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "shutdown", "params": nil})
 		_ = c.writeFrame(body)
 		_ = c.notify("exit", nil)
+		c.writeMu.Lock()
 		_ = c.stdin.Close()
+		c.writeMu.Unlock()
 	}
 	var err error
 	if c.cmd != nil {
-		if c.cmd.Process != nil {
-			err = c.cmd.Process.Kill()
+		waitDone := make(chan error, 1)
+		go func() { waitDone <- c.cmd.Wait() }()
+		select {
+		case err = <-waitDone:
+		case <-time.After(300 * time.Millisecond):
+			if c.cmd.Process != nil {
+				err = c.cmd.Process.Kill()
+			}
+			<-waitDone
 		}
-		_ = c.cmd.Wait()
 	}
 	return err
 }
 
-// NormalizeToRel converts a file:// URI to a path relative to root.
+// NormalizeToRel converts a file:// URI to a forward-slash path relative to root.
 // Non-file URIs and paths outside root are returned as-is.
 func NormalizeToRel(root, uri string) string {
 	path := uri
@@ -492,8 +529,8 @@ func NormalizeToRel(root, uri string) string {
 		path = URIToPath(uri)
 	}
 	if root != "" {
-		if rel, err := filepath.Rel(root, path); err == nil && !strings.HasPrefix(rel, "..") {
-			return rel
+		if rel, err := relUnderRoot(root, path); err == nil && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			return filepath.ToSlash(rel)
 		}
 	}
 	return uri // outside root: keep the original URI
@@ -514,7 +551,11 @@ func URIToPath(uri string) string {
 	}
 	s, err := urlPathUnescape(rest)
 	if err != nil {
-		return rest
+		s = rest
+	}
+	// Strip leading slash before a Windows drive letter (/C:/... -> C:/...).
+	if len(s) >= 3 && s[0] == '/' && ((s[1] >= 'a' && s[1] <= 'z') || (s[1] >= 'A' && s[1] <= 'Z')) && s[2] == ':' {
+		s = s[1:]
 	}
 	return s
 }
@@ -551,7 +592,7 @@ func unhex(c byte) (byte, bool) {
 }
 
 // PathToURI converts a filesystem path to a file:// URI, escaping special
-// characters.
+// characters and handling Windows drive paths (file:///C:/...).
 func PathToURI(path string) string {
 	if path == "" {
 		return ""
@@ -559,12 +600,16 @@ func PathToURI(path string) string {
 	if strings.HasPrefix(path, "file://") {
 		return path
 	}
+	p := filepath.ToSlash(path)
 	var b strings.Builder
 	b.WriteString("file://")
-	for i := 0; i < len(path); i++ {
-		ch := path[i]
+	if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+		b.WriteByte('/')
+	}
+	for i := 0; i < len(p); i++ {
+		ch := p[i]
 		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
-			ch == '/' || ch == '.' || ch == '-' || ch == '_' || ch == '~' {
+			ch == '/' || ch == '.' || ch == '-' || ch == '_' || ch == '~' || (ch == ':' && i == 1) {
 			b.WriteByte(ch)
 		} else {
 			fmt.Fprintf(&b, "%%%02X", ch)

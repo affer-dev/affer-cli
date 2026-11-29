@@ -2,7 +2,10 @@ package schema
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Node is a JSONC AST node with 1-based source positions.
@@ -51,12 +54,16 @@ func ParseJSONC(src string) (*Node, error) {
 		src = strings.TrimPrefix(src, "\uFEFF")
 	}
 	p := &jsoncParser{src: []rune(src), line: 1, col: 1}
-	p.skipWS()
+	if err := p.skipWS(); err != nil {
+		return nil, err
+	}
 	n, err := p.parseValue()
 	if err != nil {
 		return nil, err
 	}
-	p.skipWS()
+	if err := p.skipWS(); err != nil {
+		return nil, err
+	}
 	if p.pos < len(p.src) {
 		return nil, p.errf("unexpected trailing content")
 	}
@@ -93,7 +100,7 @@ func (p *jsoncParser) next() rune {
 	return r
 }
 
-func (p *jsoncParser) skipWS() {
+func (p *jsoncParser) skipWS() error {
 	for p.pos < len(p.src) {
 		r := p.peek()
 		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
@@ -109,25 +116,34 @@ func (p *jsoncParser) skipWS() {
 				continue
 			}
 			if n == '*' {
+				startLine, startCol := p.line, p.col
 				p.next()
 				p.next()
+				closed := false
 				for p.pos < len(p.src) {
 					if p.peek() == '*' && p.pos+1 < len(p.src) && p.src[p.pos+1] == '/' {
 						p.next()
 						p.next()
+						closed = true
 						break
 					}
 					p.next()
 				}
+				if !closed {
+					return &ParseError{Line: startLine, Col: startCol, Msg: "unterminated block comment"}
+				}
 				continue
 			}
 		}
-		return
+		return nil
 	}
+	return nil
 }
 
 func (p *jsoncParser) parseValue() (*Node, error) {
-	p.skipWS()
+	if err := p.skipWS(); err != nil {
+		return nil, err
+	}
 	switch r := p.peek(); {
 	case r == '{':
 		return p.parseObject()
@@ -190,33 +206,64 @@ func (p *jsoncParser) parseString() (strRes, error) {
 			case 't':
 				b.WriteByte('\t')
 			case 'u':
-				if p.pos+4 > len(p.src) {
-					return strRes{}, p.errf("bad unicode escape")
+				v, err := p.readHex4()
+				if err != nil {
+					return strRes{}, err
 				}
-				var v rune
-				for i := 0; i < 4; i++ {
-					c := p.next()
-					var d rune
-					switch {
-					case c >= '0' && c <= '9':
-						d = c - '0'
-					case c >= 'a' && c <= 'f':
-						d = c - 'a' + 10
-					case c >= 'A' && c <= 'F':
-						d = c - 'A' + 10
-					default:
-						return strRes{}, p.errf("bad unicode escape")
+				if v >= 0xD800 && v <= 0xDBFF {
+					if p.pos+6 <= len(p.src) && p.src[p.pos] == '\\' && p.src[p.pos+1] == 'u' {
+						p.next()
+						p.next()
+						v2, err := p.readHex4()
+						if err != nil {
+							return strRes{}, err
+						}
+						if v2 >= 0xDC00 && v2 <= 0xDFFF {
+							b.WriteRune(utf16.DecodeRune(v, v2))
+						} else {
+							b.WriteRune(utf8.RuneError)
+						}
+					} else {
+						b.WriteRune(utf8.RuneError)
 					}
-					v = v*16 + d
+				} else if v >= 0xDC00 && v <= 0xDFFF {
+					b.WriteRune(utf8.RuneError)
+				} else {
+					b.WriteRune(v)
 				}
-				b.WriteRune(v)
 			default:
 				return strRes{}, p.errf("bad escape \\%s", string(e))
 			}
 		default:
+			if r < 0x20 {
+				return strRes{}, p.errf("unescaped control character 0x%02x in string", r)
+			}
 			b.WriteRune(r)
 		}
 	}
+}
+
+func (p *jsoncParser) readHex4() (rune, error) {
+	if p.pos+4 > len(p.src) {
+		return 0, p.errf("bad unicode escape")
+	}
+	var v rune
+	for i := 0; i < 4; i++ {
+		c := p.next()
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = c - '0'
+		case c >= 'a' && c <= 'f':
+			d = c - 'a' + 10
+		case c >= 'A' && c <= 'F':
+			d = c - 'A' + 10
+		default:
+			return 0, p.errf("bad unicode escape")
+		}
+		v = v*16 + d
+	}
+	return v, nil
 }
 
 func (p *jsoncParser) parseObject() (*Node, error) {
@@ -224,13 +271,17 @@ func (p *jsoncParser) parseObject() (*Node, error) {
 	p.next() // {
 	n := &Node{Kind: KindObject, Line: line, Col: col,
 		Keys: []string{}, KeyPos: map[string]Pos{}, Props: map[string]*Node{}}
-	p.skipWS()
+	if err := p.skipWS(); err != nil {
+		return nil, err
+	}
 	if p.peek() == '}' {
 		p.next()
 		return n, nil
 	}
 	for {
-		p.skipWS()
+		if err := p.skipWS(); err != nil {
+			return nil, err
+		}
 		if p.peek() != '"' {
 			return nil, p.errf("expected object key string")
 		}
@@ -243,7 +294,9 @@ func (p *jsoncParser) parseObject() (*Node, error) {
 			n.Keys = append(n.Keys, key)
 		}
 		n.KeyPos[key] = Pos{kres.line, kres.col}
-		p.skipWS()
+		if err := p.skipWS(); err != nil {
+			return nil, err
+		}
 		if p.peek() != ':' {
 			return nil, p.errf("expected ':' after key %q", key)
 		}
@@ -253,11 +306,15 @@ func (p *jsoncParser) parseObject() (*Node, error) {
 			return nil, err
 		}
 		n.Props[key] = v
-		p.skipWS()
+		if err := p.skipWS(); err != nil {
+			return nil, err
+		}
 		switch p.peek() {
 		case ',':
 			p.next()
-			p.skipWS()
+			if err := p.skipWS(); err != nil {
+				return nil, err
+			}
 			if p.peek() == '}' { // trailing comma
 				p.next()
 				return n, nil
@@ -275,7 +332,9 @@ func (p *jsoncParser) parseArray() (*Node, error) {
 	line, col := p.line, p.col
 	p.next() // [
 	n := &Node{Kind: KindArray, Line: line, Col: col}
-	p.skipWS()
+	if err := p.skipWS(); err != nil {
+		return nil, err
+	}
 	if p.peek() == ']' {
 		p.next()
 		return n, nil
@@ -286,11 +345,15 @@ func (p *jsoncParser) parseArray() (*Node, error) {
 			return nil, err
 		}
 		n.Items = append(n.Items, v)
-		p.skipWS()
+		if err := p.skipWS(); err != nil {
+			return nil, err
+		}
 		switch p.peek() {
 		case ',':
 			p.next()
-			p.skipWS()
+			if err := p.skipWS(); err != nil {
+				return nil, err
+			}
 			if p.peek() == ']' { // trailing comma
 				p.next()
 				return n, nil
@@ -310,99 +373,45 @@ func (p *jsoncParser) parseNumber() (*Node, error) {
 	if p.peek() == '-' {
 		p.next()
 	}
-	digits := false
-	for p.pos < len(p.src) && ((p.peek() >= '0' && p.peek() <= '9') || p.peek() == '.' ||
-		p.peek() == 'e' || p.peek() == 'E' || p.peek() == '+' || p.peek() == '-') {
-		if p.peek() >= '0' && p.peek() <= '9' {
-			digits = true
-		}
+	if p.peek() == '0' {
 		p.next()
-	}
-	if !digits {
+		if r := p.peek(); r >= '0' && r <= '9' {
+			return nil, p.errf("invalid number: leading zero")
+		}
+	} else if r := p.peek(); r >= '1' && r <= '9' {
+		for r := p.peek(); r >= '0' && r <= '9'; r = p.peek() {
+			p.next()
+		}
+	} else {
 		return nil, p.errf("invalid number")
 	}
+	if p.peek() == '.' {
+		p.next()
+		if r := p.peek(); r < '0' || r > '9' {
+			return nil, p.errf("invalid number: expected digit after '.'")
+		}
+		for r := p.peek(); r >= '0' && r <= '9'; r = p.peek() {
+			p.next()
+		}
+	}
+	if r := p.peek(); r == 'e' || r == 'E' {
+		p.next()
+		if s := p.peek(); s == '+' || s == '-' {
+			p.next()
+		}
+		if r := p.peek(); r < '0' || r > '9' {
+			return nil, p.errf("invalid number: expected exponent digits")
+		}
+		for r := p.peek(); r >= '0' && r <= '9'; r = p.peek() {
+			p.next()
+		}
+	}
 	raw := string(p.src[start:p.pos])
-	num, err := strconvParseFloat(raw)
+	num, err := strconv.ParseFloat(raw, 64)
 	if err != nil {
 		return nil, p.errf("invalid number %q", raw)
 	}
 	return &Node{Kind: KindNumber, Line: line, Col: col, Num: num, Str: raw}, nil
-}
-
-// strconvParseFloat is a minimal JSON-number parser (no fmt dependency loop).
-func strconvParseFloat(s string) (float64, error) {
-	mant, exp := 0.0, 0.0
-	neg := false
-	i := 0
-	if i < len(s) && s[i] == '-' {
-		neg = true
-		i++
-	}
-	dot := false
-	scale := 0.1
-	digits := false
-	for ; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c >= '0' && c <= '9':
-			digits = true
-			d := float64(c - '0')
-			if !dot {
-				mant = mant*10 + d
-			} else {
-				mant += d * scale
-				scale /= 10
-			}
-		case c == '.':
-			if dot {
-				return 0, fmt.Errorf("two dots")
-			}
-			dot = true
-		case c == 'e' || c == 'E':
-			i++
-			expNeg := false
-			if i < len(s) && (s[i] == '+' || s[i] == '-') {
-				expNeg = s[i] == '-'
-				i++
-			}
-			e, eDigits := 0, false
-			for ; i < len(s); i++ {
-				if s[i] < '0' || s[i] > '9' {
-					return 0, fmt.Errorf("bad exponent")
-				}
-				eDigits = true
-				e = e*10 + int(s[i]-'0')
-			}
-			if !eDigits {
-				return 0, fmt.Errorf("bad exponent")
-			}
-			if expNeg {
-				e = -e
-			}
-			exp = float64(e)
-			i = len(s)
-			digits = true
-		default:
-			return 0, fmt.Errorf("bad char %q", string(c))
-		}
-	}
-	if !digits {
-		return 0, fmt.Errorf("no digits")
-	}
-	out := mant
-	if exp > 0 {
-		for j := 0; j < int(exp) && j < 400; j++ {
-			out *= 10
-		}
-	} else if exp < 0 {
-		for j := 0; j < -int(exp) && j < 400; j++ {
-			out /= 10
-		}
-	}
-	if neg {
-		out = -out
-	}
-	return out, nil
 }
 
 func (p *jsoncParser) parseBool() (*Node, error) {

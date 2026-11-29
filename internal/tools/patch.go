@@ -29,14 +29,25 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 	in := false
 	var cur *PatchOp
 	var oldLines, newLines []string
+	var trailingBlanks int
+	var hasDiff bool
+	flushBlanks := func() {
+		for trailingBlanks > 0 {
+			oldLines = append(oldLines, "")
+			newLines = append(newLines, "")
+			trailingBlanks--
+		}
+	}
 	flushChunk := func() {
-		if cur != nil && (len(oldLines) > 0 || len(newLines) > 0) {
+		trailingBlanks = 0
+		if cur != nil && hasDiff && (len(oldLines) > 0 || len(newLines) > 0) {
 			cur.Chunks = append(cur.Chunks, PatchChunk{
 				Old: strings.Join(oldLines, "\n"),
 				New: strings.Join(newLines, "\n"),
 			})
-			oldLines, newLines = nil, nil
 		}
+		oldLines, newLines = nil, nil
+		hasDiff = false
 	}
 	for _, ln := range lines {
 		switch {
@@ -67,13 +78,21 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 		case strings.HasPrefix(ln, "@@"):
 			flushChunk() // optional hunk headers are tolerated, content continues
 		case strings.HasPrefix(ln, "-"):
+			flushBlanks()
+			hasDiff = true
 			oldLines = append(oldLines, strings.TrimPrefix(ln, "-"))
 		case strings.HasPrefix(ln, "+"):
+			flushBlanks()
+			hasDiff = true
 			newLines = append(newLines, strings.TrimPrefix(ln, "+"))
-		case ln == "" && cur == nil:
+		case ln == "" && (cur == nil || (len(oldLines) == 0 && len(newLines) == 0)):
 			continue
+		case ln == "":
+			// Defer unprefixed blank lines so separator/trailing blanks are dropped cleanly.
+			trailingBlanks++
 		default:
 			// context line
+			flushBlanks()
 			oldLines = append(oldLines, strings.TrimPrefix(ln, " "))
 			newLines = append(newLines, strings.TrimPrefix(ln, " "))
 		}
@@ -133,7 +152,11 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			content := op.Content
 			if content == "" && len(op.Chunks) > 0 {
-				content = op.Chunks[0].New
+				var parts []string
+				for _, ch := range op.Chunks {
+					parts = append(parts, ch.New)
+				}
+				content = strings.Join(parts, "\n")
 			}
 			plan = append(plan, pending{path: abs, content: content, write: true})
 		case "delete":
@@ -171,27 +194,30 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				moveSrc = abs
 			}
 			updated := orig
+			origCRLF := detectCRLF(orig)
 			for _, ch := range op.Chunks {
 				oldNeedle := ch.Old
-				if detectCRLF(updated) && !detectCRLF(oldNeedle) {
-					oldNeedle = strings.ReplaceAll(oldNeedle, "\n", "\r\n")
+				repl := ch.New
+				if origCRLF {
+					if !detectCRLF(oldNeedle) {
+						oldNeedle = normalizeCRLF(oldNeedle)
+					}
+					if !detectCRLF(repl) {
+						repl = normalizeCRLF(repl)
+					}
 				}
-				count := strings.Count(updated, oldNeedle)
+				start, end, count := findPatchMatch(updated, oldNeedle)
 				if count == 0 {
-					// fuzz: try ignoring leading/trailing whitespace per line
-					needle := fuzzLoosen(oldNeedle)
-					count = strings.Count(updated, needle)
+					// Fuzz levels 1..2: trailing whitespace, then leading+trailing whitespace per line.
+					start, end, count = findFuzzedPatchMatch(updated, ch.Old)
 					if count == 0 {
 						return "", fmt.Errorf("patch context not found in %s", op.Path)
 					}
-					oldNeedle = needle
 				}
 				if count > 1 {
 					return "", fmt.Errorf("patch context matches %d times in %s (ambiguous)", count, op.Path)
 				}
-				repl := ch.New
-				updated = strings.Replace(updated, oldNeedle, repl, 1)
-				updated = preserveCRLF(orig, updated)
+				updated = updated[:start] + repl + updated[end:]
 			}
 			if moveSrc != "" {
 				plan = append(plan, pending{path: absPath(ctx, op.MoveTo), content: updated, write: true, moveSrc: abs})
@@ -201,15 +227,9 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		}
 	}
 
-	// Phase 2: commit.
+	// Phase 2: commit (write destinations before deleting move sources).
 	var summary strings.Builder
 	for _, p := range plan {
-		if p.moveSrc != "" {
-			if err := os.Remove(p.moveSrc); err != nil {
-				return "", fmt.Errorf("move source remove %s: %w", p.moveSrc, err)
-			}
-			summary.WriteString("moved " + p.moveSrc + " → " + p.path + "\n")
-		}
 		if p.delete {
 			if err := os.Remove(p.path); err != nil {
 				return "", err
@@ -227,7 +247,14 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			if info, err := os.Stat(p.path); err == nil {
 				ctx.noteRead(p.path, info.ModTime().UnixNano())
 			}
-			summary.WriteString("updated " + p.path + "\n")
+			if p.moveSrc != "" {
+				if err := os.Remove(p.moveSrc); err != nil {
+					return "", fmt.Errorf("move source remove %s: %w", p.moveSrc, err)
+				}
+				summary.WriteString("moved " + p.moveSrc + " → " + p.path + "\n")
+			} else {
+				summary.WriteString("updated " + p.path + "\n")
+			}
 			if ctx.OnFileWrite != nil {
 				ctx.OnFileWrite(p.path)
 			}
@@ -236,14 +263,79 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	return summary.String(), nil
 }
 
-// fuzzLoosen normalizes line-level whitespace to widen a patch-context match
-// (fuzz level 1 of the 0..2 allowed).
-func fuzzLoosen(s string) string {
-	lines := strings.Split(s, "\n")
-	for i, l := range lines {
-		lines[i] = strings.TrimSpace(l)
+func findPatchMatch(doc, needle string) (int, int, int) {
+	if needle == "" {
+		return 0, 0, strings.Count(doc, needle)
 	}
-	return strings.Join(lines, "\n")
+	first := strings.Index(doc, needle)
+	if first < 0 {
+		return 0, 0, 0
+	}
+	count := strings.Count(doc, needle)
+	return first, first + len(needle), count
+}
+
+// findFuzzedPatchMatch performs line-level whitespace fuzzing (levels 1 and 2)
+// and returns exact byte offsets in doc so indentation/endings outside the span stay intact.
+func findFuzzedPatchMatch(doc, rawOld string) (int, int, int) {
+	oldNorm := strings.ReplaceAll(rawOld, "\r\n", "\n")
+	oldLines := strings.Split(oldNorm, "\n")
+	if len(oldLines) == 0 {
+		return 0, 0, 0
+	}
+	type lineSpan struct {
+		start int
+		end   int // excludes \r and \n
+		raw   string
+	}
+	var docLines []lineSpan
+	pos := 0
+	for pos <= len(doc) {
+		idx := strings.IndexByte(doc[pos:], '\n')
+		var rawEnd, nextPos int
+		if idx < 0 {
+			rawEnd = len(doc)
+			nextPos = len(doc) + 1
+		} else {
+			rawEnd = pos + idx
+			nextPos = rawEnd + 1
+		}
+		contentEnd := rawEnd
+		if contentEnd > pos && doc[contentEnd-1] == '\r' {
+			contentEnd--
+		}
+		docLines = append(docLines, lineSpan{start: pos, end: contentEnd, raw: doc[pos:contentEnd]})
+		pos = nextPos
+	}
+	if len(oldLines) > len(docLines) {
+		return 0, 0, 0
+	}
+	matchWith := func(norm func(string) string) (int, int, int) {
+		firstStart, firstEnd, count := 0, 0, 0
+		for i := 0; i <= len(docLines)-len(oldLines); i++ {
+			ok := true
+			for k := 0; k < len(oldLines); k++ {
+				if norm(docLines[i+k].raw) != norm(oldLines[k]) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				if count == 0 {
+					firstStart = docLines[i].start
+					firstEnd = docLines[i+len(oldLines)-1].end
+				}
+				count++
+			}
+		}
+		return firstStart, firstEnd, count
+	}
+	// Fuzz level 1: trailing whitespace.
+	if s, e, c := matchWith(func(l string) string { return strings.TrimRight(l, " \t") }); c > 0 {
+		return s, e, c
+	}
+	// Fuzz level 2: leading and trailing whitespace.
+	return matchWith(strings.TrimSpace)
 }
 
 func registerPatch(r *Registry) {
