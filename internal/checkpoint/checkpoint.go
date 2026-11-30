@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
@@ -19,6 +20,11 @@ import (
 const (
 	VersionInitial       = "initial"
 	VersionInitialAbsent = "initial:absent"
+
+	// MaxSnapshotBytes bounds the stored size of each file snapshot. Larger
+	// files are not checkpointed, so rewinds leave them untouched rather than
+	// growing the SQLite database without limit.
+	MaxSnapshotBytes = 2 * 1024 * 1024 // 2 MiB
 )
 
 var mu sync.Mutex // guards snapshot and rewind operations
@@ -43,9 +49,25 @@ func SnapshotAfter(st *store.Store, sessionID, messageID, path string) (*schema.
 
 func snapshot(st *store.Store, sessionID, messageID, path string) (*schema.Snapshot, error) {
 	path = filepath.Clean(path)
+	if info, err := os.Stat(path); err == nil && info.Size() > MaxSnapshotBytes {
+		return nil, nil
+	}
 	content, exists, err := readFileIfExists(path)
 	if err != nil {
 		return nil, err
+	}
+	// Only text is checkpointed: editing tools operate on text, and storing
+	// binary blobs in the snapshot column would bloat and corrupt rewinds.
+	if len(content) > MaxSnapshotBytes || !utf8.ValidString(content) {
+		return nil, nil
+	}
+	// Tool hooks do not need to know agent message IDs. Associate an otherwise
+	// unscoped snapshot with the latest recorded message so turn rewinds can
+	// find the pre-edit state for that turn.
+	if messageID == "" && sessionID != "" {
+		if msgs, histErr := st.History(sessionID, true); histErr == nil && len(msgs) > 0 {
+			messageID = msgs[len(msgs)-1].ID
+		}
 	}
 
 	existing, err := st.SnapshotsForSession(sessionID, path)
@@ -118,6 +140,10 @@ const (
 // state captured at the checkpoint identified by checkpointID, or by
 // the message cutoffMessageID. root is the workspace directory that
 // relative snapshot paths are resolved against.
+//
+// A message cutoff restores each file to the state at the end of that turn:
+// the turn's own edits are kept and only later turns are undone. Unknown
+// checkpoint and message IDs are reported as errors rather than ignored.
 func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, sessionID, cutoffMessageID string) error {
 	mu.Lock()
 	defer mu.Unlock()
@@ -142,24 +168,31 @@ func Rewind(st *store.Store, root string, mode RewindMode, checkpointID, session
 			return fmt.Errorf("checkpoint: unknown checkpoint %s", checkpointID)
 		}
 	} else if cutoffMessageID != "" {
-		if msgs, herr := st.History(sessionID, true); herr == nil {
-			afterCutoff := map[string]bool{}
-			past := false
-			for _, m := range msgs {
-				if past {
-					afterCutoff[m.ID] = true
-				}
-				if m.ID == cutoffMessageID {
-					past = true
-				}
-			}
+		msgs, herr := st.History(sessionID, true)
+		if herr != nil {
+			return fmt.Errorf("checkpoint: history for cutoff: %w", herr)
+		}
+		// Messages recorded after the selected one identify the turns whose
+		// edits must be undone. Snapshots are ordered by insertion, and each
+		// carries the message that was active when it was taken, so the first
+		// snapshot belonging to a later turn marks the cutoff position.
+		afterCutoff := map[string]bool{}
+		past := false
+		for _, m := range msgs {
 			if past {
-				for i, s := range snaps {
-					if s.MessageID != "" && afterCutoff[s.MessageID] {
-						cutoffIdx = i
-						break
-					}
-				}
+				afterCutoff[m.ID] = true
+			}
+			if m.ID == cutoffMessageID {
+				past = true
+			}
+		}
+		if !past {
+			return fmt.Errorf("checkpoint: unknown message checkpoint %s", cutoffMessageID)
+		}
+		for i, s := range snaps {
+			if s.MessageID != "" && afterCutoff[s.MessageID] {
+				cutoffIdx = i
+				break
 			}
 		}
 	}
@@ -193,32 +226,39 @@ func rewindFiles(st *store.Store, root, sessionID string, snaps []schema.Snapsho
 		return err
 	}
 
-	// targetByPath holds the restore target per path.
+	// Every snapshot records the on-disk state when it was taken: a pre-edit
+	// snapshot before each mutation and a post-edit snapshot after it. The
+	// state at the cutoff is therefore the most recent snapshot recorded at or
+	// before the cutoff index. (Taking the first snapshot after the cutoff
+	// would be wrong: dedupe drops a pre-edit snapshot identical to the last
+	// stored state, so it can be a post-edit snapshot of a later turn.)
+	// A path with no snapshot at/before the cutoff was first touched later;
+	// its first snapshot is the pre-edit state at the cutoff, which restores
+	// the file to how it looked then or deletes it if it did not exist.
 	targets := map[string]snapshotTarget{}
-
-	// Seed with the initial snapshot of every touched path.
 	for _, p := range paths {
-		for _, s := range snaps {
-			if s.Path == p {
-				switch s.Version {
-				case VersionInitial:
-					targets[p] = snapshotTarget{exists: true, content: s.Content}
-				case VersionInitialAbsent:
-					targets[p] = snapshotTarget{exists: false}
-				}
-				break // first chronologically
+		var chosen *schema.Snapshot
+		for i := cutoffIdx - 1; i >= 0; i-- {
+			if snaps[i].Path == p {
+				chosen = &snaps[i]
+				break
 			}
 		}
-	}
-
-	// Overlay snapshots before the cutoff, chronological last-wins.
-	for i := 0; i < cutoffIdx && i < len(snaps); i++ {
-		s := snaps[i]
-		if strings.HasSuffix(s.Version, ":absent") {
-			targets[s.Path] = snapshotTarget{exists: false}
-			continue
+		if chosen == nil {
+			for i := cutoffIdx; i < len(snaps); i++ {
+				if snaps[i].Path == p {
+					chosen = &snaps[i]
+					break
+				}
+			}
 		}
-		targets[s.Path] = snapshotTarget{exists: true, content: s.Content}
+		if chosen == nil {
+			continue // nothing recorded for this path
+		}
+		targets[p] = snapshotTarget{
+			exists:  !strings.HasSuffix(chosen.Version, ":absent"),
+			content: chosen.Content,
+		}
 	}
 
 	for relPath, t := range targets {

@@ -3,8 +3,6 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/config"
@@ -79,39 +77,9 @@ func (c *CLI) cmdConfig(args []string) int {
 		value := coerceScalar(raw)
 		// File-backed set honors config.SetInFile so comments and unknown
 		// keys in the target file are preserved verbatim.
-		path := ""
-		switch {
-		case global:
-			path = paths.GlobalConfigPath()
-		case c.Config != "":
-			path = c.Config
-		default:
-			path = paths.FindProjectConfig(".")
-			if path == "" {
-				path = paths.GlobalConfigPath()
-			}
-		}
-		if dir := filepath.Dir(path); dir != "" && dir != "." {
-			_ = os.MkdirAll(dir, 0o755)
-		}
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			doc := map[string]any{}
-			if err := setDotPathMap(doc, dotPath, value); err != nil {
-				fmt.Fprintf(c.err(), "affer: %v\n", err)
-				return ExitError
-			}
-			data, _ := json.MarshalIndent(doc, "", "  ")
-			if err := os.WriteFile(path, append(data, '\n'), 0o644); err != nil {
-				fmt.Fprintf(c.err(), "affer: %v\n", err)
-				return ExitError
-			}
-		} else if err := config.SetInFile(path, dotPath, value); err != nil {
+		path := c.resolveWritableConfigPath(global)
+		if err := c.writeConfigKey(path, dotPath, value); err != nil {
 			fmt.Fprintf(c.err(), "affer: %v\n", err)
-			return ExitError
-		}
-		// Validate the mutated file parses cleanly.
-		if _, err := config.Load(config.Options{ExtraPath: path}); err != nil {
-			fmt.Fprintf(c.err(), "affer: config file no longer valid: %v\n", err)
 			return ExitError
 		}
 		fmt.Fprintf(c.out(), "set %s = %s in %s\n", dotPath, raw, path)
@@ -132,6 +100,7 @@ func (c *CLI) cmdConfig(args []string) int {
 				"tui":          map[string]any{"type": "object"},
 				"shell":        map[string]any{"type": "object"},
 				"data":         map[string]any{"type": "object"},
+				"telemetry":    map[string]any{"type": "object"},
 				"contextPaths": map[string]any{"type": "array"},
 				"autoCompact":  map[string]any{"type": "boolean"},
 			},
@@ -143,6 +112,30 @@ func (c *CLI) cmdConfig(args []string) int {
 		fmt.Fprintf(c.err(), "affer config: unknown subcommand %q (want get|set|list|show|schema)\n", sub)
 		return ExitUsage
 	}
+}
+
+func (c *CLI) resolveWritableConfigPath(global bool) string {
+	switch {
+	case global:
+		return paths.GlobalConfigPath()
+	case c.Config != "":
+		return c.Config
+	default:
+		if p := paths.FindProjectConfig("."); p != "" {
+			return p
+		}
+		return paths.GlobalConfigPath()
+	}
+}
+
+func (c *CLI) writeConfigKey(path, dotPath string, value any) error {
+	if err := config.WriteKey(path, dotPath, value); err != nil {
+		return err
+	}
+	if _, err := config.Load(config.Options{ExtraPath: path}); err != nil {
+		return fmt.Errorf("config file no longer valid: %w", err)
+	}
+	return nil
 }
 
 // coerceScalar interprets a raw CLI value as JSON scalar when possible.
@@ -179,23 +172,4 @@ func isNumeric(s string) bool {
 		}
 	}
 	return strings.TrimSpace(s) != ""
-}
-
-// setDotPathMap sets a dot path in a plain map for fresh config files.
-func setDotPathMap(m map[string]any, dotPath string, value any) error {
-	segs := strings.Split(dotPath, ".")
-	cur := m
-	for i, seg := range segs {
-		if i == len(segs)-1 {
-			cur[seg] = value
-			return nil
-		}
-		next, ok := cur[seg].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			cur[seg] = next
-		}
-		cur = next
-	}
-	return nil
 }

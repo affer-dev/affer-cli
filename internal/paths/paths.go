@@ -46,13 +46,27 @@ func GlobalEvalDir() string { return filepath.Join(GlobalHarnessDir(), "evals") 
 // ProjectEvalDir returns <root>/.affer/harness/evals.
 func ProjectEvalDir(root string) string { return filepath.Join(ProjectHarnessDir(root), "evals") }
 
-func simDataFile(dataDir, filename string) string {
+func dataSubdirFile(dataDir, sub, filename string) string {
 	if dataDir == "" {
 		dataDir = DataDir()
 	}
-	dir := filepath.Join(dataDir, "sim")
+	dir := filepath.Join(dataDir, sub)
 	_ = os.MkdirAll(dir, 0o755)
 	return filepath.Join(dir, filename)
+}
+
+func simDataFile(dataDir, filename string) string {
+	return dataSubdirFile(dataDir, "sim", filename)
+}
+
+// TelemetryEventsPath returns <dataDir>/telemetry/events.jsonl, creating the parent directory.
+func TelemetryEventsPath(dataDir string) string {
+	return dataSubdirFile(dataDir, "telemetry", "events.jsonl")
+}
+
+// TelemetryInstallIDPath returns <dataDir>/telemetry/install-id, creating the parent directory.
+func TelemetryInstallIDPath(dataDir string) string {
+	return dataSubdirFile(dataDir, "telemetry", "install-id")
 }
 
 // SimEvalHistoryPath returns <dataDir>/sim/eval-history.jsonl, creating the parent directory.

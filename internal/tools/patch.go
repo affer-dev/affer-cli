@@ -9,7 +9,7 @@ import (
 
 // PatchOp is one operation parsed from a Begin Patch block.
 type PatchOp struct {
-	Kind    string   // update | add | delete | move
+	Kind    string // update | add | delete | move
 	Path    string
 	MoveTo  string
 	Chunks  []PatchChunk
@@ -231,6 +231,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	var summary strings.Builder
 	for _, p := range plan {
 		if p.delete {
+			ctx.snapshotBefore(p.path)
 			if err := os.Remove(p.path); err != nil {
 				return "", err
 			}
@@ -238,6 +239,10 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			continue
 		}
 		if p.write {
+			ctx.snapshotBefore(p.path)
+			if p.moveSrc != "" {
+				ctx.snapshotBefore(p.moveSrc)
+			}
 			if err := os.MkdirAll(filepath.Dir(p.path), 0o755); err != nil {
 				return "", err
 			}
@@ -256,7 +261,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				summary.WriteString("updated " + p.path + "\n")
 			}
 			if ctx.OnFileWrite != nil {
-				ctx.OnFileWrite(p.path)
+				ctx.OnFileWrite(ctx.SessionID, p.path)
 			}
 		}
 	}

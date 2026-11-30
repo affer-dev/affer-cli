@@ -73,6 +73,28 @@ affer doctor
 
 ---
 
+## Telemetry
+
+`affer` ships with **anonymous usage telemetry on by default** so the project can see which workflows, providers, and harness versions actually work in the field. It never sends prompts, model responses, source code, file paths, repository names, API keys, or environment values.
+
+**Collected:** CLI / slash-command name, exit code, duration, OS, CPU architecture, CLI version, terminal program, an anonymous random install UUID, provider and model family, token/cost totals, latency, error class, and RSI harness version. Signatures are sanitized (paths, UUIDs, and key-shaped strings stripped) before they leave the process. The collector applies a strict field allowlist, per-IP rate limits, and deletes everything older than **90 days**.
+
+**Never collected:** prompt or response text, source code, file contents, file paths, repository or branch names, hostnames, usernames, API keys, environment variables, IP addresses (only used transiently for rate limiting, never stored).
+
+Turn it off at any time:
+
+```text
+/telemetry off                          # TUI — writes telemetry.enabled=false to ~/.config/affer/affer.json
+affer telemetry disable --global        # CLI equivalent
+AFFER_TELEMETRY=off affer ...           # one process / CI
+DO_NOT_TRACK=1 affer ...                # standard privacy env var
+affer --no-telemetry ...                # one invocation
+```
+
+`/telemetry on`, `/telemetry local`, and `/telemetry remote` switch it back. Full field list and retention details: [PRIVACY.md](PRIVACY.md). To self-host the collector: [telemetry-worker/README.md](telemetry-worker/README.md).
+
+---
+
 ## Interactive TUI
 
 Launch `affer` (or `affer tui`) in any workspace for the full terminal environment:

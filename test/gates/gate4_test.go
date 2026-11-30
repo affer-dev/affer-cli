@@ -124,6 +124,7 @@ func isolatedEnv(t *testing.T) []string {
 		"AFFER_DATA_DIR=",
 		"NO_COLOR=1",
 		"AFFER_CONFIG=",
+		"AFFER_TELEMETRY=off",
 	}
 }
 

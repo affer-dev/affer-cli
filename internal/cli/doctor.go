@@ -150,6 +150,10 @@ func (c *CLI) cmdDoctor(args []string) int {
 		os.Remove(probe)
 		emit("data-dir", "PASS", dataDir)
 	}
+	if cfg != nil {
+		tStatus, tDetail := formatTelemetryDoctorDetail(cfg, dataDir, c.NoTelemetry)
+		emit("telemetry", tStatus, tDetail)
+	}
 
 	failed := false
 	for _, r := range results {

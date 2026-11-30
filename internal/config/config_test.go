@@ -23,9 +23,9 @@ func isolate(t *testing.T) (cfgHome, projectDir string) {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
 	t.Setenv("HOME", root)
 	for _, k := range []string{"AFFER_MODEL", "AFFER_SMALL_MODEL", "AFFER_LOCAL_ENDPOINT",
-		"AFFER_DATA_DIR", "AFFER_CONFIG", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
-		"GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "DEEPSEEK_API_KEY",
-		"OPENROUTER_API_KEY", "AFFER_ANTHROPIC_API_KEY", "AFFER_GROQ_API_KEY"} {
+		"AFFER_DATA_DIR", "AFFER_CONFIG", "DO_NOT_TRACK", "AFFER_TELEMETRY", "AFFER_TELEMETRY_ENDPOINT",
+		"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY",
+		"DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "AFFER_ANTHROPIC_API_KEY", "AFFER_GROQ_API_KEY"} {
 		t.Setenv(k, "")
 	}
 	// marker so project discovery cannot escape the temp root
@@ -540,5 +540,124 @@ func TestTier1FixesDotPathHeadersValidationAndComments(t *testing.T) {
 	// ExtraPath missing must return an error.
 	if _, err := Load(Options{Dir: dir, ExtraPath: filepath.Join(dir, "does-not-exist.json")}); err == nil {
 		t.Error("expected error for missing ExtraPath")
+	}
+}
+
+func TestTelemetryConfigValidationAndEnvOverrides(t *testing.T) {
+	home, dir := isolate(t)
+	globalPath := filepath.Join(home, "affer", "affer.json")
+
+	// Telemetry ships on by default, pointed at the hosted collector.
+	cfg, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Telemetry.Enabled || cfg.Telemetry.Mode != "remote" || cfg.Telemetry.Endpoint != DefaultTelemetryEndpoint {
+		t.Fatalf("expected default telemetry enabled remote, got %+v", cfg.Telemetry)
+	}
+
+	// Valid telemetry config loads cleanly.
+	write(t, globalPath, `{
+  "telemetry": {
+    "enabled": true,
+    "mode": "remote",
+    "endpoint": "https://ingest.affer.dev/v1/events"
+  }
+}`)
+	cfg, err = Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Load valid telemetry config: %v", err)
+	}
+	if !cfg.Telemetry.Enabled || cfg.Telemetry.Mode != "remote" || cfg.Telemetry.Endpoint != "https://ingest.affer.dev/v1/events" {
+		t.Fatalf("unexpected decoded telemetry config: %+v", cfg.Telemetry)
+	}
+
+	// DO_NOT_TRACK=1 forces telemetry disabled.
+	t.Setenv("DO_NOT_TRACK", "1")
+	cfgOff, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgOff.Telemetry.Enabled || cfgOff.Telemetry.Mode != "off" {
+		t.Fatalf("DO_NOT_TRACK=1 must force telemetry off, got %+v", cfgOff.Telemetry)
+	}
+	t.Setenv("DO_NOT_TRACK", "")
+
+	// A file-level opt-out (written by /telemetry off or
+	// `affer telemetry disable`) beats the built-in default.
+	write(t, globalPath, `{
+  "telemetry": {
+    "enabled": false,
+    "mode": "off"
+  }
+}`)
+	cfgFileOff, err := Load(Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfgFileOff.Telemetry.Enabled || cfgFileOff.Telemetry.Mode != "off" {
+		t.Fatalf("file-level telemetry opt-out ignored, got %+v", cfgFileOff.Telemetry)
+	}
+
+	// Invalid mode / endpoint rejected with exact jsonpaths.
+	write(t, globalPath, `{
+  "telemetry": {
+    "enabled": true,
+    "mode": "bogus",
+    "endpoint": "ftp://bad.local"
+  }
+}`)
+	_, err = Load(Options{Dir: dir})
+	if err == nil || !strings.Contains(err.Error(), "$.telemetry.mode") || !strings.Contains(err.Error(), "$.telemetry.endpoint") {
+		t.Fatalf("expected telemetry validation errors, got %v", err)
+	}
+}
+
+func TestWriteKeyCreatesFileAndPreservesComments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "affer.json")
+
+	// Missing file: WriteKey creates the parent chain and both keys.
+	if err := WriteKey(path, "telemetry.enabled", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteKey(path, "telemetry.mode", "off"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(Options{ExtraPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Telemetry.Enabled || cfg.Telemetry.Mode != "off" {
+		t.Fatalf("expected written opt-out, got %+v", cfg.Telemetry)
+	}
+
+	// Existing file: comments and unrelated keys survive the rewrite.
+	write(t, path, `{
+  // operator note
+  "model": "anthropic/claude",
+  "telemetry": {
+    "enabled": true,
+    "mode": "remote"
+  }
+}`)
+	if err := WriteKey(path, "telemetry.enabled", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteKey(path, "telemetry.mode", "off"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "// operator note") || !strings.Contains(string(raw), `"anthropic/claude"`) {
+		t.Fatalf("write clobbered unrelated content:\n%s", raw)
+	}
+	cfg, err = Load(Options{ExtraPath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Telemetry.Enabled || cfg.Telemetry.Mode != "off" {
+		t.Fatalf("expected opt-out after in-place rewrite, got %+v", cfg.Telemetry)
 	}
 }

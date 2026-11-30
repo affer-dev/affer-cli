@@ -127,6 +127,32 @@ func TestEditStaleReadGuard(t *testing.T) {
 	}
 }
 
+func TestWriteStaleReadGuard(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	p := filepath.Join(dir, "w.txt")
+	os.WriteFile(p, []byte("orig"), 0o644)
+	// An existing file that was never read must not be overwritten.
+	if res := run(t, ctx, "write", `{"path":"w.txt","content":"new"}`); !res.IsErr || !strings.Contains(res.Output, "read") {
+		t.Errorf("unread overwrite not refused: %v", res.Output)
+	}
+	run(t, ctx, "read", `{"path":"w.txt"}`)
+	// An external change after the read must be refused as stale.
+	future := time.Now().Add(2 * time.Second)
+	os.WriteFile(p, []byte("external"), 0o644)
+	os.Chtimes(p, future, future)
+	if res := run(t, ctx, "write", `{"path":"w.txt","content":"new"}`); !res.IsErr || !strings.Contains(res.Output, "stale read") {
+		t.Errorf("stale overwrite not refused: %v", res.Output)
+	}
+	run(t, ctx, "read", `{"path":"w.txt"}`)
+	if res := run(t, ctx, "write", `{"path":"w.txt","content":"new"}`); res.IsErr {
+		t.Errorf("write after re-read failed: %q", res.Output)
+	}
+	// New files need no prior read.
+	if res := run(t, ctx, "write", `{"path":"fresh.txt","content":"x"}`); res.IsErr {
+		t.Errorf("creating a new file failed: %q", res.Output)
+	}
+}
+
 func TestEditUniqueMatchEnforced(t *testing.T) {
 	ctx, dir := newTestCtx(t)
 	os.WriteFile(filepath.Join(dir, "m.txt"), []byte("x\nx\nx"), 0o644)

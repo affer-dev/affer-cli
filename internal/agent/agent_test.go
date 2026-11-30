@@ -12,11 +12,13 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
+	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
+	"github.com/affer-dev/affer/internal/telemetry"
 )
 
 // fakeProvider replays scripted event slices per Chat call.
@@ -795,5 +797,55 @@ func TestHarnessCompositionAndTurnVersion(t *testing.T) {
 	}
 	if sess.HarnessVersion != wantVer {
 		t.Fatalf("session HarnessVersion = %q, want %q", sess.HarnessVersion, wantVer)
+	}
+}
+
+func TestAgentTelemetryRecordsTurnProviderAndFailureSignals(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("AFFER_TELEMETRY", "")
+	env, _ := newEnv(t)
+	dataDir := t.TempDir()
+	rec := telemetry.NewRecorder(&config.TelemetryConfig{Enabled: true, Mode: telemetry.ModeLocal}, dataDir, "0.0.1")
+
+	env.ag.opts.Telemetry = rec
+	env.ag.opts.SessionKind = "run"
+	env.ag.opts.Ephemeral = true
+	env.ag.opts.ResolveProvider = resolver(&fakeProvider{scripts: [][]schema.AiEvent{
+		{
+			{Type: "tool_call", CallID: "c1", Tool: "ls", InvalidArgs: `{"broken":`},
+			{Type: "usage", Usage: &schema.Usage{Input: 100, Output: 40}},
+			{Type: "end", StopReason: schema.StopToolUse},
+		},
+		{
+			{Type: "text_delta", Text: "recovered cleanly"},
+			{Type: "usage", Usage: &schema.Usage{Input: 120, Output: 20}},
+			{Type: "end", StopReason: schema.StopEndTurn},
+		},
+	}})
+
+	ch, err := env.ag.RunSession(context.Background(), "s1", "secret user prompt must never enter telemetry", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = drain(t, ch)
+
+	rep, err := telemetry.Summarize(rec.EventsPath(), telemetry.StatsOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.TotalTurns != 1 || rep.EphemeralTurns != 1 || rep.TotalSignals != 1 {
+		t.Fatalf("unexpected agent telemetry report: %+v", rep)
+	}
+	if len(rep.Providers) != 1 || rep.Providers[0].Calls != 2 || rep.Providers[0].OKCount != 2 {
+		t.Fatalf("expected 2 successful provider calls recorded, got %+v", rep.Providers)
+	}
+	if len(rep.Hotspots) != 1 || rep.Hotspots[0].FailureClass != "invalid_tool_args" || rep.Hotspots[0].Tool != "ls" {
+		t.Fatalf("expected invalid_tool_args hotspot on ls, got %+v", rep.Hotspots)
+	}
+	evs, _ := telemetry.ReadEvents(rec.EventsPath())
+	for _, ev := range evs {
+		if strings.Contains(ev.Signature, "secret user prompt") {
+			t.Fatalf("telemetry leaked prompt: %+v", ev)
+		}
 	}
 }

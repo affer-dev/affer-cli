@@ -99,6 +99,18 @@ func TestBypassMode(t *testing.T) {
 	}
 }
 
+// Explicit deny rules are a user prohibition, so bypass mode must not
+// silently override them.
+func TestBypassHonorsExplicitDeny(t *testing.T) {
+	e := engine(Config{Mode: ModeBypass, Rules: Rules{Deny: []string{"bash(rm -rf:*)"}}})
+	if d := e.Evaluate(bashCall("rm -rf /"), ""); d.Tier != TierDeny {
+		t.Errorf("deny rule ignored in bypass mode: %v (%s)", d.Tier, d.Reason)
+	}
+	if d := e.Evaluate(bashCall("ls -la"), ""); d.Tier != TierAllowUser {
+		t.Errorf("bypass should still allow non-denied calls: %v (%s)", d.Tier, d.Reason)
+	}
+}
+
 func TestAcceptEdits(t *testing.T) {
 	e := engine(Config{Mode: ModeAcceptEdits, Rules: Rules{Ask: []string{"edit(.env)"}}})
 	if d := e.Evaluate(ToolCall{Tool: "edit", Args: map[string]any{"path": "a.go", "oldText": "x", "newText": "y"}}, ""); d.Tier != TierAllowSession {

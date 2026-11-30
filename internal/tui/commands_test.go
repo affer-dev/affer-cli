@@ -31,6 +31,7 @@ type fakeController struct {
 	compacted  bool
 	exportPath string
 	customs    []string
+	telMode    string
 }
 
 func (f *fakeController) Print(msg string)           { f.prints = append(f.prints, msg) }
@@ -70,6 +71,36 @@ func (f *fakeController) RunCustomCommand(name, args string) (string, bool) {
 		return "expanded: " + args, true
 	}
 	return "", false
+}
+func (f *fakeController) TelemetryStatus() string { return "telemetry " + f.telMode }
+func (f *fakeController) SetTelemetryMode(mode string) error {
+	f.telMode = mode
+	return nil
+}
+
+func TestTelemetrySlashCommandOptOutAndStatus(t *testing.T) {
+	f := &fakeController{telMode: "remote"}
+	Dispatch(ParseInput("/telemetry off"), f)
+	if f.telMode != "off" {
+		t.Fatalf("expected /telemetry off to disable, got %q", f.telMode)
+	}
+	if len(f.prints) == 0 || !strings.Contains(f.prints[len(f.prints)-1], "telemetry off") {
+		t.Fatalf("expected confirmation with resolved status, got %v", f.prints)
+	}
+
+	// The misspelled alias still resolves to the same command.
+	Dispatch(ParseInput("/telementry on"), f)
+	if f.telMode != "on" {
+		t.Fatalf("expected /telementry on alias to enable, got %q", f.telMode)
+	}
+
+	// Status with no args must not change state.
+	before := f.telMode
+	f.prints = nil
+	Dispatch(ParseInput("/telemetry"), f)
+	if f.telMode != before || len(f.prints) != 1 || !strings.Contains(f.prints[0], "telemetry on") {
+		t.Fatalf("unexpected status output: %v (mode=%q)", f.prints, f.telMode)
+	}
 }
 
 func TestCommandRegistryMinimum(t *testing.T) {

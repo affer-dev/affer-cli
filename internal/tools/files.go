@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	maxReadBytes  = 250 * 1024
-	maxLineChars  = 2000
-	diffCtxLines  = 80 // capped unified diff preview lines
+	maxReadBytes = 250 * 1024
+	maxLineChars = 2000
+	diffCtxLines = 80 // capped unified diff preview lines
 )
 
 // lastReadMtimes guards edit against stale reads (path → mtime ns, per Context).
@@ -180,10 +180,27 @@ func similarFiles(p string) string {
 	return "\nDid you mean: " + strings.Join(names, ", ") + "?"
 }
 
+// staleReadError returns a non-empty error when an existing file has not
+// been read in this session or changed since the last read.
+func staleReadError(c *Context, path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	seen, ok := c.lastReadMtime(path)
+	if !ok {
+		return "file has not been read in this session; read it before editing"
+	}
+	if info.ModTime().UnixNano() != seen {
+		return "stale read: file changed on disk since last read; read it again before editing"
+	}
+	return ""
+}
+
 func registerWrite(r *Registry) {
 	r.add(Def{
 		Name:        "write",
-		Description: "Create or overwrite a file (mkdir -p, mode 0644). Refuses identical content.",
+		Description: "Create or overwrite a file (mkdir -p, mode 0644). Refuses identical content. Existing files must have been read first.",
 		Params: objSchema(map[string]any{
 			"path":    strP("File path"),
 			"content": strP("Full file content"),
@@ -191,9 +208,15 @@ func registerWrite(r *Registry) {
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
 		content := argStr(args, "content")
-		if old, err := os.ReadFile(p); err == nil && string(old) == content {
-			return Result{IsErr: true, Output: "refusing to write: content identical to disk"}
+		if old, err := os.ReadFile(p); err == nil {
+			if string(old) == content {
+				return Result{IsErr: true, Output: "refusing to write: content identical to disk"}
+			}
+			if msg := staleReadError(ctx, p); msg != "" {
+				return Result{IsErr: true, Output: msg}
+			}
 		}
+		ctx.snapshotBefore(p)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
@@ -204,7 +227,7 @@ func registerWrite(r *Registry) {
 			ctx.noteRead(p, info.ModTime().UnixNano())
 		}
 		if ctx.OnFileWrite != nil {
-			ctx.OnFileWrite(p)
+			ctx.OnFileWrite(ctx.SessionID, p)
 		}
 		return Result{Output: fmt.Sprintf("wrote %d bytes to %s", len(content), p)}
 	})
@@ -218,14 +241,6 @@ func detectCRLF(content string) bool {
 // normalizeCRLF converts LF line endings in s to CRLF.
 func normalizeCRLF(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
-}
-
-// preserveCRLF converts LF edits back to CRLF when the original was CRLF.
-func preserveCRLF(original, edited string) string {
-	if detectCRLF(original) && !detectCRLF(edited) {
-		return strings.ReplaceAll(edited, "\n", "\r\n")
-	}
-	return edited
 }
 
 func registerEdit(r *Registry) {
@@ -257,14 +272,8 @@ func registerEdit(r *Registry) {
 		// Stale-read guard: existing files must have been read/written this session
 		// with an mtime matching what we last observed.
 		if disk != nil {
-			if info, err := os.Stat(p); err == nil {
-				seen, ok := ctx.lastReadMtime(p)
-				if !ok {
-					return Result{IsErr: true, Output: "file has not been read in this session; read it before editing"}
-				}
-				if info.ModTime().UnixNano() != seen {
-					return Result{IsErr: true, Output: "stale read: file changed on disk since last read; read it again before editing"}
-				}
+			if msg := staleReadError(ctx, p); msg != "" {
+				return Result{IsErr: true, Output: msg}
 			}
 		}
 
@@ -300,6 +309,7 @@ func registerEdit(r *Registry) {
 			}
 		}
 
+		ctx.snapshotBefore(p)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
@@ -310,7 +320,7 @@ func registerEdit(r *Registry) {
 			ctx.noteRead(p, info.ModTime().UnixNano())
 		}
 		if ctx.OnFileWrite != nil {
-			ctx.OnFileWrite(p)
+			ctx.OnFileWrite(ctx.SessionID, p)
 		}
 		diff := unifiedDiff(orig, updated, p)
 		if len(strings.Split(diff, "\n")) > diffCtxLines {

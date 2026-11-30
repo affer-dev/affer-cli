@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
@@ -64,6 +65,7 @@ func validateNode(file string, root *schema.Node) []string {
 	v.checkLSP(root)
 	v.checkHooks(root)
 	v.checkData(root)
+	v.checkTelemetry(root)
 	return v.ve.Issues
 }
 
@@ -449,6 +451,45 @@ func (v *validator) checkData(root *schema.Node) {
 	}
 }
 
+func (v *validator) checkTelemetry(root *schema.Node) {
+	n := v.checkObject(root, "telemetry", "$.telemetry")
+	if n == nil {
+		return
+	}
+	v.rejectUnknown(n, "$.telemetry", "enabled", "mode", "endpoint")
+	if e, ok := n.Props["enabled"]; ok && e.Kind != schema.KindBool {
+		v.ve.add(v.file, v.keyNode(n, "enabled"), "$.telemetry.enabled", "must be a boolean")
+	}
+	if m, ok := n.Props["mode"]; ok {
+		if m.Kind != schema.KindString {
+			v.ve.add(v.file, v.keyNode(n, "mode"), "$.telemetry.mode", "must be a string")
+		} else {
+			mode := strings.ToLower(strings.TrimSpace(m.Str))
+			valid := false
+			for _, allowed := range ValidTelemetryModes {
+				if mode == allowed {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				v.ve.add(v.file, v.keyNode(n, "mode"), "$.telemetry.mode",
+					fmt.Sprintf("mode %q must be one of off, local, remote", m.Str))
+			}
+		}
+	}
+	if ep, ok := n.Props["endpoint"]; ok {
+		if ep.Kind != schema.KindString {
+			v.ve.add(v.file, v.keyNode(n, "endpoint"), "$.telemetry.endpoint", "must be a string")
+		} else if trimmed := strings.TrimSpace(ep.Str); trimmed != "" {
+			u, err := url.Parse(trimmed)
+			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				v.ve.add(v.file, v.keyNode(n, "endpoint"), "$.telemetry.endpoint", "must be a valid http:// or https:// URL")
+			}
+		}
+	}
+}
+
 // decodeConfig converts a validated tree into a Config.
 func decodeConfig(root *schema.Node) *Config {
 	cfg := &Config{}
@@ -529,6 +570,12 @@ func decodeConfig(root *schema.Node) *Config {
 			}
 		case "data":
 			cfg.Data.Directory = nodeString(n, "directory")
+		case "telemetry":
+			if e := n.Props["enabled"]; e != nil && e.Kind == schema.KindBool {
+				cfg.Telemetry.Enabled = e.Bool
+			}
+			cfg.Telemetry.Mode = strings.ToLower(strings.TrimSpace(nodeString(n, "mode")))
+			cfg.Telemetry.Endpoint = strings.TrimSpace(nodeString(n, "endpoint"))
 		}
 	}
 	return cfg

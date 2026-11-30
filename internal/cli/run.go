@@ -15,6 +15,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/checkpoint"
 	"github.com/affer-dev/affer/internal/compact"
 	"github.com/affer-dev/affer/internal/config"
 	afercontext "github.com/affer-dev/affer/internal/context"
@@ -29,6 +30,7 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/subagents"
+	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
 )
 
@@ -301,6 +303,10 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	perm := buildPermissionEngine(cfg, flags)
 	bus := eventbus.NewBus()
 	defer bus.Close()
+	if c.telemetry == nil {
+		c.telemetry = c.newTelemetry(cfg)
+	}
+	tel := c.telemetry
 
 	resolver := func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
 		if modelRef == "" {
@@ -355,9 +361,18 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		CompactSummarizer: summarizer,
 		AutoCompact:       cfg.AutoCompact,
 		Diagnostics:       lspDiagnosticsFn(lspMgr),
-		OnFileWrite:       lspOnWriteFn(lspMgr),
-		Task:              makeTaskFn(root, model, st, bus, perm, registry, resolver),
-		TaskWithParent:    makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver),
+		OnBeforeFileWrite: func(sessionID, p string) {
+			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+		},
+		OnFileWrite: func(sessionID, p string) {
+			_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
+			lspOnWriteFn(lspMgr)(p)
+		},
+		Task:           makeTaskFn(root, model, st, bus, perm, registry, resolver, tel),
+		TaskWithParent: makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, tel),
+		Telemetry:      tel,
+		SessionKind:    "run",
+		Ephemeral:      flags.Ephemeral,
 	})
 
 	sessionID := flags.SessionID
@@ -754,14 +769,18 @@ func lspOnWriteFn(mgr *lsp.Manager) func(string) {
 	}
 }
 
-func makeTaskFn(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error)) func(string, string, string) (string, error) {
-	fn := makeTaskFnWithParent(root, primaryModel, st, bus, perm, registry, resolver)
+func makeTaskFn(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), tel ...*telemetry.Recorder) func(string, string, string) (string, error) {
+	fn := makeTaskFnWithParent(root, primaryModel, st, bus, perm, registry, resolver, tel...)
 	return func(description, prompt, agentName string) (string, error) {
 		return fn("", "", description, prompt, agentName)
 	}
 }
 
-func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error)) func(string, string, string, string, string) (string, error) {
+func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), tel ...*telemetry.Recorder) func(string, string, string, string, string) (string, error) {
+	var rec *telemetry.Recorder
+	if len(tel) > 0 {
+		rec = tel[0]
+	}
 	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
 		def, ok := subagents.Get(paths.GlobalConfigDir(), filepath.Join(root, ".affer", "agents"), agentName)
 		if !ok {
@@ -785,6 +804,14 @@ func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *event
 			MaxRounds:           def.MaxRounds,
 			IsSubagent:          true,
 			SessionAllowedTools: def.Tools,
+			Telemetry:           rec,
+			SessionKind:         "subagent",
+			OnBeforeFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+			},
+			OnFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
+			},
 		})
 		sessID := newSessionID()
 		now := time.Now().UnixMilli()

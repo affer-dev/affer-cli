@@ -17,10 +17,10 @@ import (
 type Mode string
 
 const (
-	ModeDefault         Mode = "default"
-	ModePlan            Mode = "plan"
-	ModeAcceptEdits     Mode = "acceptEdits"
-	ModeBypass          Mode = "bypassPermissions"
+	ModeDefault     Mode = "default"
+	ModePlan        Mode = "plan"
+	ModeAcceptEdits Mode = "acceptEdits"
+	ModeBypass      Mode = "bypassPermissions"
 )
 
 // NormalizeMode canonicalizes user-facing permission mode aliases.
@@ -65,10 +65,10 @@ type Rules struct {
 // Config is the engine's input; the config package maps its affer.json
 // into this struct.
 type Config struct {
-	Mode        Mode
-	Rules       Rules
-	BashAllow   []string            // bash prefix patterns considered safe
-	ToolModes   map[string]Mode     // per-tool fallback mode
+	Mode           Mode
+	Rules          Rules
+	BashAllow      []string        // bash prefix patterns considered safe
+	ToolModes      map[string]Mode // per-tool fallback mode
 	AdditionalDirs []string
 }
 
@@ -387,7 +387,17 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) Decision
 		askFn = nil
 	}
 
-	// 1. bypass
+	// 1. Explicit deny rules always apply, including bypassPermissions.
+	// Bypass removes prompts and sandbox friction; it must not silently
+	// override a user's explicit prohibition.
+	for _, r := range rules.Deny {
+		rt, rs := parseRule(r)
+		if applies, matched := matchRule(rt, rs, call); applies && (rs == "" || matched) {
+			return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
+		}
+	}
+
+	// 2. bypass
 	if mode == ModeBypass {
 		return Decision{Tier: TierAllowUser, Reason: "bypassPermissions mode"}
 	}
@@ -401,29 +411,14 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) Decision
 
 	injection := call.Tool == "bash" && tools.HasBashInjection(argStr(call.Args, "command"))
 
-	// 3. explicit rules: deny → ask (strict order)
-	for _, tierRules := range []struct {
-		tier  Tier
-		rules []string
-	}{
-		{TierDeny, rules.Deny},
-		{TierAsk, rules.Ask},
-	} {
-		for _, r := range tierRules.rules {
-			rt, rs := parseRule(r)
-			if applies, matched := matchRule(rt, rs, call); applies {
-				if rs == "" || matched {
-					if tierRules.tier == TierDeny {
-						return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
-					}
-					if !injection {
-						if askFn != nil {
-							return e.askInteractive(askFn, call, preview, "matched ask rule: "+r)
-						}
-						return Decision{Tier: TierAsk, Reason: "matched ask rule: "+r}
-					}
-				}
+	// 4. Explicit ask rules (deny was handled above).
+	for _, r := range rules.Ask {
+		rt, rs := parseRule(r)
+		if applies, matched := matchRule(rt, rs, call); applies && (rs == "" || matched) && !injection {
+			if askFn != nil {
+				return e.askInteractive(askFn, call, preview, "matched ask rule: "+r)
 			}
+			return Decision{Tier: TierAsk, Reason: "matched ask rule: " + r}
 		}
 	}
 	// allow rules: for patch, require ALL paths matched; injection bypasses allow

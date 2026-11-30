@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -50,6 +51,40 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+// WriteKey sets dotPath to value in the JSONC file at path, creating the
+// file (and its parent directories) when missing. Existing files keep their
+// comments, key order, and every byte outside the rewritten value.
+func WriteKey(path, dotPath string, value any) error {
+	if err := checkPath(dotPath); err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		doc := map[string]any{}
+		segs := strings.Split(dotPath, ".")
+		cur := doc
+		for i, seg := range segs {
+			if i == len(segs)-1 {
+				cur[seg] = value
+				break
+			}
+			next, ok := cur[seg].(map[string]any)
+			if !ok {
+				next = map[string]any{}
+				cur[seg] = next
+			}
+			cur = next
+		}
+		data, err := json.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return err
+		}
+		return atomicWrite(path, append(data, '\n'), 0o644)
+	} else if err != nil {
+		return err
+	}
+	return SetInFile(path, dotPath, value)
 }
 
 // SetInFile sets dotPath to value inside the JSONC file at path,

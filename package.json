@@ -1,6 +1,6 @@
 {
   "name": "@affer-dev/cli",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "affer coding agent CLI and interactive terminal UI",
   "type": "module",
   "bin": {

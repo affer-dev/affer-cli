@@ -6,6 +6,7 @@ import (
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/checkpoint"
 	afercontext "github.com/affer-dev/affer/internal/context"
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
@@ -56,6 +57,10 @@ func (c *CLI) cmdServe(args []string) int {
 	perm := buildPermissionEngine(cfg, nil)
 	bus := eventbus.NewBus()
 	defer bus.Close()
+	if c.telemetry == nil {
+		c.telemetry = c.newTelemetry(cfg)
+	}
+	tel := c.telemetry
 	registry := tools.NewRegistry()
 	ctx := context.Background()
 	mcpClient := startMCPServers(ctx, cfg, "", registry)
@@ -99,9 +104,17 @@ func (c *CLI) cmdServe(args []string) int {
 		SubtreeLoader:     afercontext.LoadSubtree,
 		CompactSummarizer: makeAgentSummarizer(summarizerModel, resolver),
 		Diagnostics:       lspDiagnosticsFn(lspMgr),
-		OnFileWrite:       lspOnWriteFn(lspMgr),
-		Task:              makeTaskFn(root, model, st, bus, perm, registry, resolver),
-		TaskWithParent:    makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver),
+		OnBeforeFileWrite: func(sessionID, p string) {
+			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+		},
+		OnFileWrite: func(sessionID, p string) {
+			_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
+			lspOnWriteFn(lspMgr)(p)
+		},
+		Task:           makeTaskFn(root, model, st, bus, perm, registry, resolver, tel),
+		TaskWithParent: makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, tel),
+		Telemetry:      tel,
+		SessionKind:    "serve",
 		AskPermission: func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
 			return permissions.TierDeny, server.ErrPermissionRequired
 		},

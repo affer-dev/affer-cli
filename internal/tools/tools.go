@@ -26,17 +26,22 @@ type Def struct {
 
 // Context carries per-run state and host callbacks a tool may need.
 type Context struct {
-	Root       string // project root (absolute)
-	SessionID  string
-	Cwd        *string // persisted bash cwd
+	Root      string // project root (absolute)
+	SessionID string
+	Cwd       *string // persisted bash cwd
 	// Ask prompts the user interactively; nil in headless mode.
 	Ask func(questions []AskQuestion) ([]AskAnswer, error)
 	// Task spawns a subagent; nil disables the tool.
 	Task func(description, prompt, agent string) (string, error)
 	// Diagnostics gathers LSP diagnostics; nil disables the tool.
 	Diagnostics func(path string) (string, error)
-	// OnFileWrite is called after any mutating tool (checkpoint/LSP hook).
-	OnFileWrite func(path string)
+	// OnBeforeFileWrite is called immediately before any file mutation with
+	// this context's session ID (checkpoint pre-edit snapshot hook). It must
+	// run before mkdir/write/remove.
+	OnBeforeFileWrite func(sessionID, path string)
+	// OnFileWrite is called after any mutating tool with the active session ID
+	// (checkpoint/LSP hook).
+	OnFileWrite func(sessionID, path string)
 	// OnFileTouch is called when a tool reads/touches a path.
 	OnFileTouch func(path string)
 	// Todos persists todo state; nil disables persistence.
@@ -260,6 +265,15 @@ func normalizeMSYSDrive(p string) string {
 	}
 	rest := strings.ReplaceAll(p[3:], "/", `\`)
 	return strings.ToUpper(string(drive)) + `:\` + rest
+}
+
+// snapshotBefore records the current on-disk state before a mutation. Like
+// OnFileWrite, snapshot failures are advisory: hooks are best-effort and must
+// not change the tool's result (the permission engine still gates the edit).
+func (c *Context) snapshotBefore(path string) {
+	if c != nil && c.OnBeforeFileWrite != nil {
+		c.OnBeforeFileWrite(c.SessionID, path)
+	}
 }
 
 func absPath(ctx *Context, p string) string {

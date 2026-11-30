@@ -46,6 +46,12 @@ func (c *CLI) cmdTUI(args []string) int {
 			st.Close()
 		}
 	}
+	if c.NoTelemetry {
+		cp := *cfg
+		cp.Telemetry.Enabled = false
+		cp.Telemetry.Mode = "off"
+		cfg = &cp
+	}
 	opts := tui.Options{
 		Config:    cfg,
 		DataDir:   c.DataDir,

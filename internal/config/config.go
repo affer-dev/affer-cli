@@ -12,6 +12,12 @@ const (
 	DefaultModel      = ""
 	DefaultSmallModel = "groq/openai/gpt-oss-20b"
 	DefaultTheme      = "affer"
+
+	// DefaultTelemetryEndpoint is the hosted collector telemetry ships
+	// pointed at. Telemetry is on by default; `/telemetry off` (TUI) or
+	// `affer telemetry disable` writes telemetry.enabled=false to the
+	// global config and survives restarts.
+	DefaultTelemetryEndpoint = "https://affer-telemetry-worker.affer.workers.dev/v1/events"
 )
 
 // ProviderType enumerates the supported provider kinds.
@@ -200,6 +206,16 @@ type DataConfig struct {
 	Directory string `json:"directory,omitempty"`
 }
 
+// ValidTelemetryModes is the closed set of supported telemetry modes.
+var ValidTelemetryModes = []string{"off", "local", "remote"}
+
+// TelemetryConfig controls local and optional remote CLI/agent telemetry.
+type TelemetryConfig struct {
+	Enabled  bool   `json:"enabled"`
+	Mode     string `json:"mode,omitempty"`     // off | local | remote
+	Endpoint string `json:"endpoint,omitempty"` // Cloudflare Worker ingest URL
+}
+
 // Config is the fully resolved affer configuration.
 type Config struct {
 	Schema       string                      `json:"$schema,omitempty"`
@@ -217,6 +233,7 @@ type Config struct {
 	LSP          map[string]map[string]any   `json:"lsp,omitempty"`
 	Hooks        map[string]any              `json:"hooks,omitempty"`
 	Data         DataConfig                  `json:"data,omitzero"`
+	Telemetry    TelemetryConfig             `json:"telemetry,omitzero"`
 }
 
 // TopLevelKeys is the closed set of accepted affer.json top-level keys.
@@ -225,6 +242,7 @@ var TopLevelKeys = map[string]bool{
 	"providers": true, "permissions": true, "contextPaths": true,
 	"autoCompact": true, "tui": true, "shell": true, "bash": true,
 	"mcpServers": true, "lsp": true, "hooks": true, "data": true,
+	"telemetry": true,
 }
 
 // DefaultBannedCommands is the baseline bash blocklist.
@@ -241,6 +259,11 @@ func NewDefault() *Config {
 		SmallModel:  ParseModelRef(DefaultSmallModel),
 		AutoCompact: true,
 		TUI:         TUIConfig{Theme: DefaultTheme},
+		Telemetry: TelemetryConfig{
+			Enabled:  true,
+			Mode:     "remote",
+			Endpoint: DefaultTelemetryEndpoint,
+		},
 		Bash: BashConfig{
 			Banned:           append([]string(nil), DefaultBannedCommands...),
 			DefaultTimeoutMs: DefaultBashTimeoutMs,

@@ -108,6 +108,73 @@ func TestGate8CRLFRewind(t *testing.T) {
 	}
 }
 
+// TestGate8ToolFlowCheckpointRewind edits a file twice through the real
+// write/edit tools and verifies a rewind to the first checkpoint restores the
+// pre-session content. Regression: the tool layer never recorded pre-edit
+// snapshots, so a rewind could not restore anything.
+func TestGate8ToolFlowCheckpointRewind(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "s-flow", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1}); err != nil {
+		t.Fatal(err)
+	}
+	msg := &schema.Message{ID: "m1", SessionID: "s-flow", Role: schema.RoleUser, TimeCreated: 1}
+	msg.Parts = append(msg.Parts, schema.NewTextPart("m1p", "x"))
+	if err := st.AppendMessage(msg); err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(p, []byte("ORIGINAL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := tools.NewRegistry()
+	ctx := &tools.Context{
+		Root:      dir,
+		SessionID: "s-flow",
+		OnBeforeFileWrite: func(sessionID, path string) {
+			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", path)
+		},
+		OnFileWrite: func(sessionID, path string) {
+			_, _ = checkpoint.SnapshotAfter(st, sessionID, "", path)
+		},
+	}
+	if res := reg.Run(ctx, "read", `{"path":"note.txt"}`); res.IsErr {
+		t.Fatal(res.Output)
+	}
+	if res := reg.Run(ctx, "write", `{"path":"note.txt","content":"EDIT1"}`); res.IsErr {
+		t.Fatal(res.Output)
+	}
+	if res := reg.Run(ctx, "edit", `{"path":"note.txt","oldText":"EDIT1","newText":"EDIT2"}`); res.IsErr {
+		t.Fatal(res.Output)
+	}
+
+	snaps, err := st.SnapshotsForSession("s-flow", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) == 0 {
+		t.Fatal("tool flow recorded no snapshots")
+	}
+	if snaps[0].Version != checkpoint.VersionInitial || snaps[0].Content != "ORIGINAL" {
+		t.Fatalf("first snapshot = %q %q, want initial/ORIGINAL", snaps[0].Version, snaps[0].Content)
+	}
+	if err := checkpoint.Rewind(st, dir, checkpoint.RewindCode, snaps[0].ID, "s-flow", ""); err != nil {
+		t.Fatalf("rewind: %v", err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "ORIGINAL" {
+		t.Fatalf("after rewind = %q, want ORIGINAL", got)
+	}
+}
+
 // TestGate8StackedForkTitles verifies the fork-title ladder.
 func TestGate8StackedForkTitles(t *testing.T) {
 	t1 := store.SuggestForkTitle("Foo")
@@ -183,6 +250,12 @@ func TestGate8FullCheckpointRewind(t *testing.T) {
 	originalA, originalB := "alpha v1\n", "beta v1\n"
 	os.WriteFile(a, []byte(originalA), 0o644)
 	os.WriteFile(b, []byte(originalB), 0o644)
+	// A message-cutoff rewind requires the cutoff message to exist.
+	g8msg := &schema.Message{ID: "m1", SessionID: "s-rewind", Role: schema.RoleUser, TimeCreated: 1}
+	g8msg.Parts = append(g8msg.Parts, schema.NewTextPart("m1p", "x"))
+	if err := st.AppendMessage(g8msg); err != nil {
+		t.Fatal(err)
+	}
 
 	snapA, err := checkpoint.SnapshotBefore(st, "s-rewind", "m1", a)
 	if err != nil {

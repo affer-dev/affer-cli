@@ -1,8 +1,10 @@
 package checkpoint
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/affer-dev/affer/internal/schema"
@@ -121,6 +123,8 @@ func TestSnapshotCRLFRoundtrip(t *testing.T) {
 	if err := os.WriteFile(p, []byte(original), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The cutoff message must exist in history for a message rewind.
+	appendMsg(t, st, "m1")
 	if _, err := SnapshotBefore(st, "s1", "m1", p); err != nil {
 		t.Fatal(err)
 	}
@@ -250,5 +254,105 @@ func TestSnapshotConcurrent(t *testing.T) {
 	}
 	if len(snaps) == 0 {
 		t.Fatal("no snapshots recorded")
+	}
+}
+
+// TestRewindToMessageKeepsCutoffTurnEdits verifies a message rewind restores
+// the state at the end of the selected turn: that turn's own edits are kept
+// and only later turns are undone.
+func TestRewindToMessageKeepsCutoffTurnEdits(t *testing.T) {
+	st, root := setup(t)
+	p := filepath.Join(root, "f.txt")
+	if err := os.WriteFile(p, []byte("v0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	appendMsg(t, st, "m1")
+	if _, err := SnapshotBefore(st, "s1", "m1", p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SnapshotAfter(st, "s1", "m1", p); err != nil {
+		t.Fatal(err)
+	}
+
+	appendMsg(t, st, "m2")
+	// The pre-edit state equals the last stored content, so dedupe skips it.
+	if _, err := SnapshotBefore(st, "s1", "m2", p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SnapshotAfter(st, "s1", "m2", p); err != nil {
+		t.Fatal(err)
+	}
+
+	appendMsg(t, st, "m3")
+
+	if err := Rewind(st, root, RewindCode, "", "s1", "m2"); err != nil {
+		t.Fatalf("rewind to m2: %v", err)
+	}
+	if got, _ := readFile(t, p); got != "v2" {
+		t.Fatalf("rewind to m2 = %q, want post-m2 %q", got, "v2")
+	}
+
+	if err := Rewind(st, root, RewindCode, "", "s1", "m1"); err != nil {
+		t.Fatalf("rewind to m1: %v", err)
+	}
+	if got, _ := readFile(t, p); got != "v1" {
+		t.Fatalf("rewind to m1 = %q, want post-m1 %q", got, "v1")
+	}
+}
+
+// TestRewindUnknownTargetsError ensures an unresolvable rewind target fails
+// loudly instead of silently doing nothing.
+func TestRewindUnknownTargetsError(t *testing.T) {
+	st, root := setup(t)
+	p := filepath.Join(root, "a.txt")
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appendMsg(t, st, "m1")
+	if _, err := SnapshotBefore(st, "s1", "m1", p); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Rewind(st, root, RewindCode, "", "s1", "nope"); err == nil || !strings.Contains(err.Error(), "unknown message") {
+		t.Fatalf("unknown message cutoff error = %v", err)
+	}
+	if err := Rewind(st, root, RewindCode, "snap_nope", "s1", ""); err == nil || !strings.Contains(err.Error(), "unknown checkpoint") {
+		t.Fatalf("unknown checkpoint error = %v", err)
+	}
+	if got, _ := readFile(t, p); got != "x" {
+		t.Fatalf("failed rewind must not touch files: %q", got)
+	}
+}
+
+// TestSnapshotSkipsOversizedAndBinary keeps snapshots bounded to text files.
+func TestSnapshotSkipsOversizedAndBinary(t *testing.T) {
+	st, root := setup(t)
+	big := filepath.Join(root, "big.txt")
+	if err := os.WriteFile(big, bytes.Repeat([]byte("a"), MaxSnapshotBytes+1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if sn, err := SnapshotBefore(st, "s1", "m1", big); err != nil || sn != nil {
+		t.Fatalf("oversized snapshot = %v, %v; want nil", sn, err)
+	}
+	bin := filepath.Join(root, "img.bin")
+	if err := os.WriteFile(bin, []byte{0xff, 0xfe, 0x00, 0x01}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if sn, err := SnapshotBefore(st, "s1", "m1", bin); err != nil || sn != nil {
+		t.Fatalf("binary snapshot = %v, %v; want nil", sn, err)
+	}
+	snaps, err := st.AllSessionSnapshots("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snaps) != 0 {
+		t.Fatalf("skipped files recorded %d snapshots", len(snaps))
 	}
 }

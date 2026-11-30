@@ -22,6 +22,7 @@ import (
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	storepkg "github.com/affer-dev/affer/internal/store"
+	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
 	"github.com/google/uuid"
 )
@@ -47,11 +48,11 @@ type Options struct {
 	HarnessLoader func() *harness.Spec
 	ProjectDir    string
 
-	Store     *storepkg.Store
-	Bus       *eventbus.Bus
-	Hooks     []hooks.Hook
-	Perm      *permissions.Engine
-	Registry  *tools.Registry
+	Store           *storepkg.Store
+	Bus             *eventbus.Bus
+	Hooks           []hooks.Hook
+	Perm            *permissions.Engine
+	Registry        *tools.Registry
 	ResolveProvider func(modelRef string) (ai.Provider, schema.ModelPrice, error)
 
 	// MemoryLoader loads the root memory hierarchy.
@@ -61,8 +62,8 @@ type Options struct {
 	// CompactSummarizer summarizes transcripts for compaction.
 	CompactSummarizer compact.Summarizer
 
-	AutoCompact   bool
-	IsSubagent    bool
+	AutoCompact bool
+	IsSubagent  bool
 	// SessionAllowedTools restricts exposed tools; empty = all.
 	SessionAllowedTools []string
 
@@ -76,10 +77,20 @@ type Options struct {
 	Task func(description, prompt, agentName string) (string, error)
 	// TaskWithParent spawns a subagent with parent session and turn lineage.
 	TaskWithParent func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error)
-	// OnFileWrite is called after mutating tools (checkpoint/LSP hook).
-	OnFileWrite func(path string)
+	// OnBeforeFileWrite is called before mutating tools with the active
+	// session ID (checkpoint hook).
+	OnBeforeFileWrite func(sessionID, path string)
+	// OnFileWrite is called after mutating tools with the active session ID
+	// (checkpoint/LSP hook).
+	OnFileWrite func(sessionID, path string)
 	// Shells shares background shells across sessions; optional.
 	Shells *tools.ShellTable
+	// Telemetry records sanitized turn, provider, and failure signals; optional.
+	Telemetry *telemetry.Recorder
+	// SessionKind labels telemetry turns ("tui", "run", "serve", "subagent").
+	SessionKind string
+	// Ephemeral marks ephemeral sessions in telemetry records.
+	Ephemeral bool
 }
 
 // Agent runs agent sessions.
@@ -249,6 +260,16 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		harnessVersion = spec.Version
 	}
 
+	turnStart := time.Now()
+	permModeStr := ""
+	if opts.Perm != nil {
+		permModeStr = string(opts.Perm.Mode())
+	}
+	var turnInTok, turnOutTok, turnCacheTok int64
+	var turnCostUSD float64
+	var turnRounds, turnToolCalls, turnToolErrors int
+	finalReason := string(schema.CompleteError)
+
 	turnID := newUUIDv7()
 	turnStatus := "error"
 	if store != nil {
@@ -266,13 +287,34 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		})
 	}
 	defer func() {
-		if store == nil {
-			return
+		if store != nil {
+			if ctx.Err() != nil {
+				turnStatus = "aborted"
+			}
+			_ = store.CompleteTurn(sessionID, turnID, turnStatus)
 		}
-		if ctx.Err() != nil {
-			turnStatus = "aborted"
+		if opts.Telemetry != nil {
+			telStatus := finalReason
+			if ctx.Err() != nil {
+				telStatus = string(schema.CompleteAborted)
+			}
+			opts.Telemetry.RecordTurnUsage(telemetry.TurnUsageInput{
+				SessionKind:    opts.SessionKind,
+				Ephemeral:      opts.Ephemeral,
+				ModelRef:       opts.Model,
+				HarnessVersion: harnessVersion,
+				PermissionMode: permModeStr,
+				InputTokens:    turnInTok,
+				OutputTokens:   turnOutTok,
+				CacheTokens:    turnCacheTok,
+				CostUSD:        turnCostUSD,
+				DurationMs:     time.Since(turnStart).Milliseconds(),
+				Rounds:         turnRounds,
+				ToolCalls:      turnToolCalls,
+				ToolErrors:     turnToolErrors,
+				TurnStatus:     telStatus,
+			})
 		}
-		_ = store.CompleteTurn(sessionID, turnID, turnStatus)
 	}()
 
 	// Persist the user message (text + attachment parts).
@@ -333,13 +375,14 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	}
 
 	tctx := &tools.Context{
-		Root:        opts.ProjectDir,
-		SessionID:   sessionID,
-		Cwd:         a.cwd,
-		Ask:         opts.Ask,
-		Diagnostics: opts.Diagnostics,
-		OnFileWrite: opts.OnFileWrite,
-		OnFileTouch: a.touchFile,
+		Root:              opts.ProjectDir,
+		SessionID:         sessionID,
+		Cwd:               a.cwd,
+		Ask:               opts.Ask,
+		Diagnostics:       opts.Diagnostics,
+		OnBeforeFileWrite: opts.OnBeforeFileWrite,
+		OnFileWrite:       opts.OnFileWrite,
+		OnFileTouch:       a.touchFile,
 		Todos: func(todosJSON string) error {
 			return store.SetSessionTodos(sessionID, todosJSON)
 		},
@@ -358,6 +401,8 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	recovered413 := false
 	invalidRounds := 0
 	var contextTokens int64
+	lastErrTool := ""
+	errToolStreak := 0
 
 	for round := 1; round <= opts.MaxRounds; round++ {
 		if ctx.Err() != nil {
@@ -365,6 +410,9 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			a.finishAborted(ctx, ch, sessionID, ev)
 			return
 		}
+		turnRounds++
+		roundStart := time.Now()
+		retries := 0
 		a.resetRoundDenied()
 		ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating})
 
@@ -422,6 +470,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			Tools:     a.toolDefs(),
 			MaxTokens: maxTokens,
 			OnRetry: func(info ai.RetryInfo) {
+				retries++
 				waitStr := info.Wait.Round(100 * time.Millisecond).String()
 				if info.Wait >= time.Second {
 					waitStr = info.Wait.Round(time.Second).String()
@@ -440,6 +489,12 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				a.finishAborted(ctx, ch, sessionID, ev)
 				return
 			}
+			opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+				ModelRef:   opts.Model,
+				ErrorKind:  telemetry.ClassifyProviderErrorKind(0, err.Error()),
+				RetryCount: retries,
+				LatencyMs:  time.Since(roundStart).Milliseconds(),
+			})
 			ev(schema.AgentEvent{Type: "error", Message: err.Error()})
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
 			return
@@ -456,6 +511,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		var usage *schema.Usage
 		stopReason := schema.StopEndTurn
 		var errMsg string
+		lastErrStatus := 0
 		status413 := false
 		curPhase := schema.PhaseGenerating
 
@@ -489,6 +545,9 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			case "end":
 				stopReason = ae.StopReason
 			case "error":
+				if ae.Status != 0 {
+					lastErrStatus = ae.Status
+				}
 				if ae.Status == 413 {
 					status413 = true
 				} else if errMsg == "" {
@@ -499,6 +558,13 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 		// Context exhausted: recover once, then retry the round.
 		if status413 {
+			opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+				ModelRef:   opts.Model,
+				HTTPStatus: 413,
+				ErrorKind:  "context_overflow",
+				RetryCount: retries,
+				LatencyMs:  time.Since(roundStart).Milliseconds(),
+			})
 			if recovered413 {
 				msg := "context window exhausted again after recovery"
 				ev(schema.AgentEvent{Type: "error", Message: msg})
@@ -523,6 +589,20 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			continue // retry the round
 		}
 		if errMsg != "" {
+			opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+				ModelRef:   opts.Model,
+				HTTPStatus: lastErrStatus,
+				ErrorKind:  telemetry.ClassifyProviderErrorKind(lastErrStatus, errMsg),
+				RetryCount: retries,
+				LatencyMs:  time.Since(roundStart).Milliseconds(),
+			})
+			opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+				FailureClass:   "finish_error",
+				ModelRef:       opts.Model,
+				HarnessVersion: harnessVersion,
+				PermissionMode: permModeStr,
+				Signature:      "finish:error",
+			})
 			ev(schema.AgentEvent{Type: "error", Message: errMsg})
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: errMsg})
 			return
@@ -541,11 +621,32 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		text.WriteString(cleanText)
 
 		if len(calls) == 0 && strings.TrimSpace(cleanText) == "" && len(allReason) == 0 && stopReason == schema.StopTruncated {
+			opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+				ModelRef:   opts.Model,
+				ErrorKind:  "stream_drop",
+				RetryCount: retries,
+				LatencyMs:  time.Since(roundStart).Milliseconds(),
+			})
+			opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+				FailureClass:   "finish_error",
+				ModelRef:       opts.Model,
+				HarnessVersion: harnessVersion,
+				PermissionMode: permModeStr,
+				Signature:      "finish:truncated",
+			})
 			msg := "response stream ended before producing output — try retrying or switch /model"
 			ev(schema.AgentEvent{Type: "error", Message: msg})
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: msg})
 			return
 		}
+
+		opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
+			ModelRef:   opts.Model,
+			HTTPStatus: 200,
+			ErrorKind:  "ok",
+			RetryCount: retries,
+			LatencyMs:  time.Since(roundStart).Milliseconds(),
+		})
 
 		// Persist the assistant turn atomically.
 		var aparts []schema.Part
@@ -586,13 +687,25 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 		// Record usage for this round (updateLastInput=true).
 		if usage != nil {
-			store.AddUsage(sessionID, int64(usage.Input), int64(usage.Output), int64(usage.CacheRead), usage.ComputeCost(price), true)
+			roundCost := usage.ComputeCost(price)
+			store.AddUsage(sessionID, int64(usage.Input), int64(usage.Output), int64(usage.CacheRead), roundCost, true)
 			contextTokens = int64(usage.Input)
+			turnInTok += int64(usage.Input)
+			turnOutTok += int64(usage.Output)
+			turnCacheTok += int64(usage.CacheRead)
+			turnCostUSD += roundCost
 		}
 
 		if len(calls) == 0 {
 			// Stop hook may continue the loop.
 			if d := hookDispatch(ctx, a, hooks.Stop, hooks.Payload{Event: string(hooks.Stop), SessionID: sessionID, Prompt: cleanText}); d != nil && d.Blocked {
+				opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+					FailureClass:   "hook_block",
+					ModelRef:       opts.Model,
+					HarnessVersion: harnessVersion,
+					PermissionMode: permModeStr,
+					Signature:      "[Stop Hook Feedback]: " + d.Reason,
+				})
 				fb := &schema.Message{
 					ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser,
 					TimeCreated: time.Now().UnixMilli(),
@@ -625,6 +738,14 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 			if stopReason == schema.StopMaxTokens {
 				turnStatus = "completed"
+				finalReason = string(schema.CompleteMaxTokens)
+				opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+					FailureClass:   "finish_error",
+					ModelRef:       opts.Model,
+					HarnessVersion: harnessVersion,
+					PermissionMode: permModeStr,
+					Signature:      "finish:max_tokens",
+				})
 				msg := "generation truncated: max_tokens reached"
 				ev(schema.AgentEvent{Type: "error", Message: msg})
 				ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteMaxTokens, Message: msg})
@@ -632,6 +753,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			}
 			// Mark session finished.
 			turnStatus = "completed"
+			finalReason = string(schema.CompleteDone)
 			store.SetSessionFinishedAt(sessionID, time.Now().UnixMilli())
 			hookDispatch(ctx, a, hooks.SessionEnd, hooks.Payload{Event: string(hooks.SessionEnd), SessionID: sessionID})
 			ev(schema.AgentEvent{Type: "status", Status: schema.PhaseDone})
@@ -656,6 +778,41 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		var rparts []schema.Part
 		allDenied := len(results) > 0
 		for _, r := range results {
+			turnToolCalls++
+			if r.isError {
+				turnToolErrors++
+				if r.failClass != "" {
+					opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+						FailureClass:   r.failClass,
+						ModelRef:       opts.Model,
+						Tool:           r.tool,
+						HarnessVersion: harnessVersion,
+						PermissionMode: permModeStr,
+						Signature:      r.failSig,
+					})
+					if r.failClass == "tool_error" && r.tool != "" {
+						if r.tool == lastErrTool {
+							errToolStreak++
+						} else {
+							lastErrTool = r.tool
+							errToolStreak = 1
+						}
+						if errToolStreak == 3 {
+							opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
+								FailureClass:   "tool_loop",
+								ModelRef:       opts.Model,
+								Tool:           r.tool,
+								HarnessVersion: harnessVersion,
+								PermissionMode: permModeStr,
+								Signature:      "consecutive_tool_errors:" + strings.ToLower(r.tool),
+							})
+						}
+					}
+				}
+			} else if r.tool != "" && r.tool == lastErrTool {
+				lastErrTool = ""
+				errToolStreak = 0
+			}
 			rparts = append(rparts, schema.Part{ID: newID("part"), Type: schema.PartToolResult, CallID: r.callID, Tool: r.tool, Output: r.output, IsError: r.isError})
 			if !r.denied {
 				allDenied = false
@@ -685,6 +842,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 		if allDenied {
 			turnStatus = "aborted"
+			finalReason = string(schema.CompletePermissionDenied)
 			store.SetSessionFinishedAt(sessionID, time.Now().UnixMilli())
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompletePermissionDenied, Message: "all tool calls in the round were denied"})
 			return
@@ -693,6 +851,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 	// Max rounds exhausted.
 	turnStatus = "completed"
+	finalReason = string(schema.CompleteMaxRounds)
 	ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteMaxRounds, Message: "max rounds reached"})
 }
 
@@ -711,6 +870,8 @@ type execResult struct {
 	isError          bool
 	denied           bool
 	finishPermDenied bool
+	failClass        string
+	failSig          string
 }
 
 var parallelReadTools = map[string]bool{"read": true, "glob": true, "grep": true, "ls": true}
@@ -805,14 +966,14 @@ func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, ses
 	if !a.isToolAllowed(call.Tool) {
 		out := fmt.Sprintf("[permission denied]: tool %q not in session allowed tools", call.Tool)
 		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true}
+		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: "permission_denial", failSig: out}
 	}
 
 	// PreToolUse hook may block.
 	if d := hookDispatch(ctx, a, hooks.PreToolUse, hooks.Payload{Event: string(hooks.PreToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap}); d != nil && d.Blocked {
 		out := "[PreToolUse Hook Blocked]: " + d.Reason
 		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true}
+		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, failClass: "hook_block", failSig: out}
 	}
 
 	// Permission evaluation (AskFn inside the engine is serialized via
@@ -822,16 +983,19 @@ func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, ses
 		if a.roundDeniedLocked() {
 			out := "[permission denied]: another call in this round was denied"
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true}
+			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out}
 		}
 		d := a.opts.Perm.Evaluate(permissions.ToolCall{Tool: call.Tool, Args: argsMap}, previewFor(call))
 		if d.Tier == permissions.TierDeny || d.Tier == permissions.TierAsk {
-			if !a.isPlanMode() {
+			cls := "permission_denial"
+			if a.isPlanMode() {
+				cls = "plan_mode_denial"
+			} else {
 				a.setRoundDenied()
 			}
 			out := "[permission denied]: " + d.Reason
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true}
+			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: cls, failSig: out}
 		}
 	}
 
@@ -841,7 +1005,17 @@ func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, ses
 	hookDispatch(ctx, a, hooks.PostToolUse, hooks.Payload{Event: string(hooks.PostToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap})
 
 	ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: res.Output, IsError: res.IsErr})
-	return execResult{callID: call.CallID, tool: call.Tool, output: res.Output, isError: res.IsErr}
+	var failClass, failSig string
+	if res.IsErr {
+		if call.InvalidArgs != "" {
+			failClass = "invalid_tool_args"
+			failSig = "invalid_json_args:" + strings.ToLower(call.Tool)
+		} else {
+			failClass = "tool_error"
+			failSig = res.Output
+		}
+	}
+	return execResult{callID: call.CallID, tool: call.Tool, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig}
 }
 
 func previewFor(call schema.ToolCallData) string {
@@ -1030,7 +1204,7 @@ func GenerateTitle(ctx context.Context, factory func(modelRef string) (ai.Provid
 	}
 	_ = providerName
 	stream, err := provider.Chat(tctx, ai.ChatRequest{
-		Model: modelID,
+		Model:  modelID,
 		System: "You generate concise chat session titles. Reply with the title only: max 6 words, no quotes, no punctuation at the end.",
 		Messages: []schema.Message{{
 			ID: newID("msg"), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(),

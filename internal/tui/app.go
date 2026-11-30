@@ -28,6 +28,7 @@ import (
 	"github.com/affer-dev/affer/internal/skills"
 	"github.com/affer-dev/affer/internal/store"
 	"github.com/affer-dev/affer/internal/subagents"
+	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
 	"github.com/google/uuid"
 )
@@ -66,6 +67,7 @@ type App struct {
 	permEngine *permissions.Engine
 	dataDir    string
 	bus        *eventbus.Bus
+	telemetry  *telemetry.Recorder
 	mcpClient  *mcp.Client
 	lspMgr     *lsp.Manager
 	catalogMu  sync.RWMutex
@@ -81,22 +83,22 @@ type App struct {
 	ephemeral       bool
 	sessionDeferred bool
 	rawMode         bool
-	hideThinking  bool
-	vimMode       bool
-	headless      bool
-	queuedCount   int
-	pendingSubmit string
-	pendingModal  string
-	pendingEditor bool
-	themeName     string
-	sessionTitle  string
-	modelRef      string
-	cost          float64
-	inTok         int64
-	outTok        int64
-	cacheTok      int64
-	mcpNames      []string
-	resolveProv   func(modelRef string) (ai.Provider, schema.ModelPrice, error)
+	hideThinking    bool
+	vimMode         bool
+	headless        bool
+	queuedCount     int
+	pendingSubmit   string
+	pendingModal    string
+	pendingEditor   bool
+	themeName       string
+	sessionTitle    string
+	modelRef        string
+	cost            float64
+	inTok           int64
+	outTok          int64
+	cacheTok        int64
+	mcpNames        []string
+	resolveProv     func(modelRef string) (ai.Provider, schema.ModelPrice, error)
 
 	// submitAsync, when set (by the Bubble Tea model), routes prompt
 	// submission through the event loop; nil runs synchronously.
@@ -167,6 +169,7 @@ func NewApp(opts Options) (*App, error) {
 		dataDir:   dataDir,
 		catalog:   ai.LoadCatalog(dataDir),
 		bus:       eventbus.NewBus(),
+		telemetry: telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion),
 		themeName: cfg.TUI.Theme,
 		modelRef:  pickInitialModel(cfg, dataDir, st),
 		ephemeral: opts.Ephemeral,
@@ -175,6 +178,10 @@ func NewApp(opts Options) (*App, error) {
 	}
 	if len(app.catalog) == 0 {
 		app.catalog = ai.AllBuiltinCatalog()
+	}
+	if app.telemetry != nil && app.telemetry.NoticePending() {
+		app.telemetry.MarkNoticeShown()
+		app.VM.AddNotice("telemetry: " + telemetry.DefaultNotice)
 	}
 	app.Theme = GetTheme(app.themeName)
 	if app.themeName == "" {
@@ -279,9 +286,17 @@ func NewApp(opts Options) (*App, error) {
 		Ask:               app.askFn(),
 		AskPermission:     app.askPermissionFn(),
 		Diagnostics:       diagFn,
-		OnFileWrite:       onWriteFn,
-		Task:              app.taskFn(registry),
-		TaskWithParent:    app.taskFnWithParent(registry),
+		OnBeforeFileWrite: func(sessionID, p string) {
+			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
+		},
+		OnFileWrite: func(_, p string) {
+			onWriteFn(p)
+		},
+		Task:           app.taskFn(registry),
+		TaskWithParent: app.taskFnWithParent(registry),
+		Telemetry:      app.telemetry,
+		SessionKind:    "tui",
+		Ephemeral:      app.ephemeral,
 	}
 	app.Agent = agent.New(aopts)
 	app.Custom = commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
@@ -303,6 +318,9 @@ func (a *App) Close() {
 		}
 		if a.lspMgr != nil {
 			a.lspMgr.Close()
+		}
+		if a.telemetry != nil {
+			a.telemetry.Close()
 		}
 		if a.bus != nil {
 			a.bus.Close()
@@ -677,6 +695,15 @@ func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, p
 			MaxRounds:           def.MaxRounds,
 			IsSubagent:          true,
 			SessionAllowedTools: def.Tools,
+			Telemetry:           a.telemetry,
+			SessionKind:         "subagent",
+			Ephemeral:           a.ephemeral,
+			OnBeforeFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotBefore(a.Store, sessionID, "", p)
+			},
+			OnFileWrite: func(sessionID, p string) {
+				_, _ = checkpoint.SnapshotAfter(a.Store, sessionID, "", p)
+			},
 		})
 		sessID := store.NewUUIDv7()
 		now := time.Now().UnixMilli()
@@ -705,9 +732,9 @@ func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, p
 			HistoryMode:     "paginated",
 			AgentRole:       agentName,
 			AgentNickname:   description,
-			AgentDepth:          depth,
-			HarnessVersion:      a.harnessVersion(),
-			TimeCreated:         now,
+			AgentDepth:      depth,
+			HarnessVersion:  a.harnessVersion(),
+			TimeCreated:     now,
 			TimeUpdated:     now,
 			RecencyAt:       now,
 		}); err != nil {
@@ -802,7 +829,7 @@ func (a *App) ensureSessionPersisted() (createdNow bool, err error) {
 		ID: sid, SessionID: sid, Title: title, ProjectDir: root, Model: modelRef,
 		PermissionMode: permMode, SessionAllowedTools: allowedTools,
 		HarnessVersion: a.harnessVersion(),
-		Source: "tui", Originator: "affer-tui", HistoryMode: "paginated", Ephemeral: eph,
+		Source:         "tui", Originator: "affer-tui", HistoryMode: "paginated", Ephemeral: eph,
 		TimeCreated: now, TimeUpdated: now, RecencyAt: now,
 	}); err != nil {
 		return false, err
@@ -937,6 +964,74 @@ func (a *App) IsRunning() bool {
 // --- Controller impl ---
 
 func (a *App) Print(msg string) { a.VM.AddNotice(msg) }
+
+// RecordSlashCommand records anonymized slash-command telemetry when enabled.
+func (a *App) RecordSlashCommand(name string) {
+	if a == nil || a.telemetry == nil {
+		return
+	}
+	surface := "tui"
+	if a.headless {
+		surface = "piped"
+	}
+	a.telemetry.RecordSlashCommand(name, surface)
+}
+
+// TelemetryStatus renders the resolved telemetry policy for /telemetry.
+func (a *App) TelemetryStatus() string {
+	pol := telemetry.ResolvePolicy(&a.Cfg.Telemetry)
+	state := "off"
+	if pol.Enabled {
+		state = pol.Mode
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "telemetry %s", state)
+	if pol.Endpoint != "" {
+		fmt.Fprintf(&b, " → %s", pol.Endpoint)
+	}
+	fmt.Fprintf(&b, " (config %s)", paths.GlobalConfigPath())
+	if pol.DisabledBy != "" && pol.DisabledBy != "config" {
+		fmt.Fprintf(&b, " [overridden by %s]", pol.DisabledBy)
+	}
+	return b.String()
+}
+
+// SetTelemetryMode applies a telemetry change to the live recorder and
+// persists it to the global config so it survives restarts.
+// mode: on|off|local|remote.
+func (a *App) SetTelemetryMode(mode string) error {
+	tc := a.Cfg.Telemetry
+	switch mode {
+	case "off":
+		tc.Enabled, tc.Mode = false, "off"
+	case "on", "remote":
+		tc.Enabled, tc.Mode = true, "remote"
+		if strings.TrimSpace(tc.Endpoint) == "" {
+			tc.Endpoint = config.DefaultTelemetryEndpoint
+		}
+	case "local":
+		tc.Enabled, tc.Mode = true, "local"
+	default:
+		return fmt.Errorf("unknown telemetry mode %q (want on|off|local|remote)", mode)
+	}
+	target := paths.GlobalConfigPath()
+	if err := config.WriteKey(target, "telemetry.enabled", tc.Enabled); err != nil {
+		return err
+	}
+	if err := config.WriteKey(target, "telemetry.mode", tc.Mode); err != nil {
+		return err
+	}
+	if tc.Enabled && strings.TrimSpace(tc.Endpoint) != "" {
+		if err := config.WriteKey(target, "telemetry.endpoint", tc.Endpoint); err != nil {
+			return err
+		}
+	}
+	a.Cfg.Telemetry = tc
+	if a.telemetry != nil {
+		a.telemetry.SetPolicy(&a.Cfg.Telemetry)
+	}
+	return nil
+}
 
 func (a *App) Submit(text string) {
 	if a.submitAsync != nil {

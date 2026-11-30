@@ -2,6 +2,8 @@ package cli
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"github.com/affer-dev/affer/internal/rsi"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
+	"github.com/affer-dev/affer/internal/telemetry"
 )
 
 func loadConfigOf(p string) (*config.Config, error) {
@@ -76,7 +79,7 @@ func TestVersionOutput(t *testing.T) {
 	if code != ExitOK {
 		t.Fatalf("exit = %d", code)
 	}
-	if !strings.Contains(out, "affer 0.0.1") {
+	if !strings.Contains(out, "affer "+Version) {
 		t.Fatalf("output %q does not contain version", out)
 	}
 }
@@ -669,5 +672,112 @@ func TestRSICLIProposeApplyLoopRollback(t *testing.T) {
 	code, loopOut2 := run("rsi", "loop", "--json")
 	if code != ExitOK || !strings.Contains(loopOut2, `"no_actionable_sim"`) {
 		t.Fatalf("expected second loop pass to report no_actionable_sim (%d): %s", code, loopOut2)
+	}
+}
+
+func TestCLITelemetryLifecycleStatsAndCloudflareFlush(t *testing.T) {
+	tmp := t.TempDir()
+	t.Chdir(tmp)
+	dataDir := filepath.Join(tmp, "data")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("AFFER_DATA_DIR", dataDir)
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("AFFER_TELEMETRY", "")
+	t.Setenv("AFFER_TELEMETRY_ENDPOINT", "")
+
+	run := func(args ...string) (int, string) {
+		var sb strings.Builder
+		c := New(IO{Stdout: &sb, Stderr: &sb, Stdin: strings.NewReader("")}, args)
+		return c.Run(), sb.String()
+	}
+
+	// Telemetry is on by default (remote). Point that default at the mock
+	// collector so this test never touches the hosted worker.
+	flushedBatches := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env telemetry.BatchEnvelope
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if env.Schema != 1 || len(env.Events) == 0 {
+			http.Error(w, "empty", http.StatusBadRequest)
+			return
+		}
+		flushedBatches++
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	t.Setenv("AFFER_TELEMETRY", "")
+	t.Setenv("AFFER_TELEMETRY_ENDPOINT", srv.URL+"/v1/events")
+
+	code, stOut := run("telemetry", "status", "--json")
+	if code != ExitOK || !strings.Contains(stOut, `"enabled": true`) || !strings.Contains(stOut, `"mode": "remote"`) {
+		t.Fatalf("expected telemetry enabled remote by default (%d): %s", code, stOut)
+	}
+
+	// Opting out is immediate and persistent (the /telemetry off contract).
+	code, offOut := run("telemetry", "disable", "--global", "--json")
+	if code != ExitOK || !strings.Contains(offOut, `"enabled": false`) {
+		t.Fatalf("telemetry disable failed (%d): %s", code, offOut)
+	}
+	code, offStatus := run("telemetry", "status", "--json")
+	if code != ExitOK || !strings.Contains(offStatus, `"enabled": false`) {
+		t.Fatalf("expected disabled status after opt-out (%d): %s", code, offStatus)
+	}
+
+	// Enable remote mode pointing to mock Cloudflare Worker.
+	code, enOut := run("telemetry", "enable", "--mode", "remote", "--endpoint", srv.URL+"/v1/events", "--global", "--json")
+	if code != ExitOK || !strings.Contains(enOut, `"enabled": true`) {
+		t.Fatalf("telemetry enable failed (%d): %s", code, enOut)
+	}
+
+	// Subsequent CLI calls record cli_command + flush cleanly, unless --no-telemetry is passed.
+	beforeBatches := flushedBatches
+	code, docOut := run("doctor", "--json")
+	if code != ExitOK || !strings.Contains(docOut, `"name": "telemetry"`) {
+		t.Fatalf("doctor missing telemetry row (%d): %s", code, docOut)
+	}
+	if flushedBatches <= beforeBatches {
+		t.Fatalf("expected doctor command to flush telemetry batch to worker endpoint")
+	}
+
+	beforeBatches = flushedBatches
+	code, _ = run("--no-telemetry", "models")
+	if code != ExitOK || flushedBatches != beforeBatches {
+		t.Fatalf("--no-telemetry must suppress telemetry flush (got before=%d after=%d)", beforeBatches, flushedBatches)
+	}
+
+	// Verify inspect, stats, rsi, clear, and disable.
+	code, statsOut := run("telemetry", "stats", "--json")
+	if code != ExitOK || !strings.Contains(statsOut, `"cliCommands"`) {
+		t.Fatalf("telemetry stats failed (%d): %s", code, statsOut)
+	}
+	code, rsiOut := run("telemetry", "rsi", "--json")
+	if code != ExitOK || !strings.Contains(rsiOut, `"eventsPath"`) {
+		t.Fatalf("telemetry rsi failed (%d): %s", code, rsiOut)
+	}
+	code, inspOut := run("telemetry", "inspect", "--limit", "5", "--json")
+	if code != ExitOK || !strings.Contains(inspOut, `"cli_command"`) {
+		t.Fatalf("telemetry inspect failed (%d): %s", code, inspOut)
+	}
+	code, flushOut := run("telemetry", "flush", "--json")
+	if code != ExitOK || !strings.Contains(flushOut, `"sent":`) {
+		t.Fatalf("telemetry flush failed (%d): %s", code, flushOut)
+	}
+	code, clrOut := run("telemetry", "clear", "--json")
+	if code != ExitOK || !strings.Contains(clrOut, `"cleared": true`) {
+		t.Fatalf("telemetry clear failed (%d): %s", code, clrOut)
+	}
+	if _, err := os.Stat(paths.TelemetryEventsPath(dataDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected events.jsonl gone immediately after clear")
+	}
+
+	code, disOut := run("telemetry", "disable", "--global", "--json")
+	if code != ExitOK || !strings.Contains(disOut, `"enabled": false`) {
+		t.Fatalf("telemetry disable failed (%d): %s", code, disOut)
 	}
 }

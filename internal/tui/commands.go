@@ -414,6 +414,42 @@ func init() {
 		},
 	},
 	{
+		Name: "telemetry", Aliases: []string{"telementry"}, Category: "System", Source: SourceBuiltin,
+		Desc: "show or switch usage telemetry (on|off|local|remote)",
+		Usage: "/telemetry [on|off|status]", ArgHint: "[on|off|status]", Busy: BusyAllow,
+		Execute: func(p ParsedInput, c Controller) {
+			tc, ok := c.(TelemetryController)
+			if !ok {
+				c.NotImplemented(p.Name)
+				return
+			}
+			switch sub := strings.ToLower(strings.TrimSpace(p.Args)); sub {
+			case "", "status":
+				c.Print(tc.TelemetryStatus())
+			case "off", "disable", "no":
+				if err := tc.SetTelemetryMode("off"); err != nil {
+					c.Print("telemetry: " + err.Error())
+					return
+				}
+				c.Print("telemetry disabled — " + tc.TelemetryStatus())
+			case "on", "enable", "yes":
+				if err := tc.SetTelemetryMode("on"); err != nil {
+					c.Print("telemetry: " + err.Error())
+					return
+				}
+				c.Print("telemetry enabled — " + tc.TelemetryStatus())
+			case "local", "remote":
+				if err := tc.SetTelemetryMode(sub); err != nil {
+					c.Print("telemetry: " + err.Error())
+					return
+				}
+				c.Print("telemetry mode " + sub + " — " + tc.TelemetryStatus())
+			default:
+				c.Print("usage: /telemetry [on|off|status|local|remote]")
+			}
+		},
+	},
+	{
 		Name: "doctor", Category: "System", Source: SourceBuiltin, Desc: "run environment & config diagnostics",
 		Usage: "/doctor", Busy: BusyAllow,
 		Execute: func(p ParsedInput, c Controller) {
@@ -899,6 +935,12 @@ type ModalController interface {
 	OpenModal(kind string)
 }
 
+// TelemetryController lets /telemetry inspect and change the live policy.
+type TelemetryController interface {
+	TelemetryStatus() string
+	SetTelemetryMode(mode string) error
+}
+
 // SessionInfo is one row for /sessions and the resume picker.
 type SessionInfo struct {
 	ID               string
@@ -942,6 +984,13 @@ func Dispatch(p ParsedInput, c Controller) {
 	if bc, hasBusy := c.(busyController); hasBusy && bc.IsRunning() && spec.Busy == BusyDisable {
 		c.Print(fmt.Sprintf("cannot run /%s while response is running — press Esc or Ctrl+C to interrupt", spec.Name))
 		return
+	}
+	if tr, ok := c.(interface{ RecordSlashCommand(string) }); ok {
+		tag := spec.Name
+		if spec.Source != SourceBuiltin {
+			tag = string(spec.Source)
+		}
+		tr.RecordSlashCommand(tag)
 	}
 	spec.Execute(p, c)
 }

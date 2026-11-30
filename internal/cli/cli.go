@@ -7,6 +7,9 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/affer-dev/affer/internal/telemetry"
 )
 
 // Exit codes (SPEC §11.1).
@@ -18,7 +21,7 @@ const (
 )
 
 // Version is the released affer version.
-const Version = "0.0.1"
+const Version = "0.0.2"
 
 // IO holds the streams Main writes to; injectable for tests.
 type IO struct {
@@ -64,12 +67,14 @@ func (e Env) Get(k string) string {
 // CLI carries parsed global state for one invocation.
 type CLI struct {
 	IO
-	Env      Env
-	Args     []string
-	Config   string // --config
-	DataDir  string // --data-dir
-	NoColor  bool
-	helpOnly bool
+	Env         Env
+	Args        []string
+	Config      string // --config
+	DataDir     string // --data-dir
+	NoColor     bool
+	NoTelemetry bool
+	helpOnly    bool
+	telemetry   *telemetry.Recorder
 }
 
 // New constructs a CLI invocation.
@@ -77,7 +82,7 @@ func New(io IO, args []string) *CLI {
 	return &CLI{IO: io, Env: Env{}, Args: args}
 }
 
-const usageText = `affer 0.0.1 — coding agent CLI
+const usageText = `affer 0.0.2 — coding agent CLI
 
 Usage: affer <command> [flags]
 
@@ -98,6 +103,7 @@ Commands:
   mcp              list/add/remove MCP servers; serve-proxy a stdio server
   auth             login/logout/status for provider API keys
   config           get/set/list configuration
+  telemetry        manage toggleable local/Cloudflare usage & RSI telemetry
   doctor           environment health checks
   upgrade          check for a newer release
   completion       bash/zsh/fish completion scripts
@@ -106,6 +112,7 @@ Commands:
 Global flags:
   --config <path>   extra affer.json layer
   --data-dir <dir>  override the data directory (AFFER_DATA_DIR)
+  --no-telemetry    disable telemetry recording/export for this run
   --version         print version and exit
   --help            print this help
 
@@ -147,6 +154,8 @@ func (c *CLI) Run() int {
 			c.DataDir = c.Args[i]
 		case strings.HasPrefix(a, "--data-dir="):
 			c.DataDir = strings.TrimPrefix(a, "--data-dir=")
+		case a == "--no-telemetry":
+			c.NoTelemetry = true
 		case a == "--":
 			positional = append(positional, c.Args[i+1:]...)
 			i = len(c.Args)
@@ -172,13 +181,18 @@ func (c *CLI) Run() int {
 		// Bare invocation on a terminal launches the interactive UI;
 		// otherwise (scripts, pipes) print usage.
 		if !c.helpOnly && isTTY(stdinOrNil()) {
+			// tui.NewApp surfaces the one-time telemetry disclosure.
 			return c.cmdTUI(nil)
 		}
+		c.maybeTelemetryNotice()
 		fmt.Fprint(c.out(), usageText)
 		return ExitOK
 	}
 
 	cmd, rest := positional[0], positional[1:]
+	if cmd != "tui" && cmd != "telemetry" {
+		c.maybeTelemetryNotice()
+	}
 	if c.helpOnly {
 		c.printSubcommandHelp(cmd)
 		return ExitOK
@@ -192,52 +206,61 @@ func (c *CLI) Run() int {
 			return ExitOK
 		}
 	}
+	cmdStart := time.Now()
+	headless := !isTTY(stdinOrNil())
+	code := ExitOK
+	skipTelRecord := false
+
 	switch cmd {
 	case "run":
-		return c.cmdRun(rest)
+		code = c.cmdRun(rest)
 	case "tui":
-		return c.cmdTUI(rest)
+		code = c.cmdTUI(rest)
 	case "sessions":
-		return c.cmdSessions(rest)
+		code = c.cmdSessions(rest)
 	case "rsi":
-		return c.cmdRSI(rest)
+		code = c.cmdRSI(rest)
 	case "resume":
-		return c.cmdResume(rest)
+		code = c.cmdResume(rest)
 	case "fork":
-		return c.cmdFork(rest)
+		code = c.cmdFork(rest)
 	case "archive":
-		return c.cmdArchive(rest)
+		code = c.cmdArchive(rest)
 	case "unarchive":
-		return c.cmdUnarchive(rest)
+		code = c.cmdUnarchive(rest)
 	case "delete":
-		return c.cmdDeleteSession(rest)
+		code = c.cmdDeleteSession(rest)
 	case "queue":
-		return c.cmdQueue(rest)
+		code = c.cmdQueue(rest)
 	case "migrate-rollouts":
-		return c.cmdMigrateRollouts(rest)
+		code = c.cmdMigrateRollouts(rest)
 	case "models":
-		return c.cmdModels(rest)
+		code = c.cmdModels(rest)
 	case "mcp":
-		return c.cmdMCP(rest)
+		code = c.cmdMCP(rest)
 	case "auth":
-		return c.cmdAuth(rest)
+		code = c.cmdAuth(rest)
 	case "config":
-		return c.cmdConfig(rest)
+		code = c.cmdConfig(rest)
+	case "telemetry":
+		code, skipTelRecord = c.cmdTelemetry(rest)
 	case "doctor":
-		return c.cmdDoctor(rest)
+		code = c.cmdDoctor(rest)
 	case "serve":
-		return c.cmdServe(rest)
+		code = c.cmdServe(rest)
 	case "upgrade":
-		return c.cmdUpgrade(rest)
+		code = c.cmdUpgrade(rest)
 	case "completion":
-		return c.cmdCompletion(rest)
+		code = c.cmdCompletion(rest)
 	case "version":
 		fmt.Fprintf(c.out(), "affer %s\n", Version)
-		return ExitOK
+		code = ExitOK
 	default:
 		fmt.Fprintf(c.err(), "affer: unknown command %q\n\n%s", cmd, usageText)
-		return ExitUsage
+		code = ExitUsage
 	}
+	c.finishCommandTelemetry(cmd, code, cmdStart, headless, skipTelRecord)
+	return code
 }
 
 // printSubcommandHelp prints targeted help for a subcommand (or global usage).
@@ -273,6 +296,8 @@ func (c *CLI) printSubcommandHelp(cmd string) {
 		fmt.Fprint(c.out(), "usage: affer auth <login|logout|status|list> [provider] [key]\n")
 	case "config":
 		fmt.Fprint(c.out(), "usage: affer config <list|show|get|set|schema> [...]\n")
+	case "telemetry":
+		fmt.Fprint(c.out(), "usage: affer telemetry <status|enable|disable|stats|rsi|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
 	case "doctor":
 		fmt.Fprint(c.out(), "usage: affer doctor [--json]\n")
 	case "serve":

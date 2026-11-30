@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
@@ -67,6 +68,11 @@ func Load(opts Options) (*Config, error) {
 			"banned":           toAnyList(DefaultBannedCommands),
 			"defaultTimeoutMs": float64(DefaultBashTimeoutMs),
 			"maxTimeoutMs":     float64(DefaultBashMaxMs),
+		},
+		"telemetry": map[string]any{
+			"enabled":  true,
+			"mode":     "remote",
+			"endpoint": DefaultTelemetryEndpoint,
 		},
 	}
 
@@ -140,5 +146,31 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("AFFER_DATA_DIR"); v != "" {
 		cfg.Data.Directory = v
+	}
+	if v := strings.TrimSpace(os.Getenv("AFFER_TELEMETRY_ENDPOINT")); v != "" {
+		cfg.Telemetry.Endpoint = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("AFFER_TELEMETRY"))); v != "" {
+		switch v {
+		case "0", "false", "off", "no":
+			cfg.Telemetry.Enabled = false
+			cfg.Telemetry.Mode = "off"
+		case "1", "true", "on", "yes":
+			cfg.Telemetry.Enabled = true
+			if cfg.Telemetry.Mode == "" || cfg.Telemetry.Mode == "off" {
+				if strings.TrimSpace(cfg.Telemetry.Endpoint) != "" {
+					cfg.Telemetry.Mode = "remote"
+				} else {
+					cfg.Telemetry.Mode = "local"
+				}
+			}
+		case "local", "remote":
+			cfg.Telemetry.Enabled = true
+			cfg.Telemetry.Mode = v
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("DO_NOT_TRACK"))); v == "1" || v == "true" || v == "yes" {
+		cfg.Telemetry.Enabled = false
+		cfg.Telemetry.Mode = "off"
 	}
 }

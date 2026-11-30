@@ -130,10 +130,10 @@ func registerBash(r *Registry) {
 		Description: "Run a shell command (default timeout 120s, max 600s). Supports run_in_background. " +
 			"Prefer glob/grep/ls/read over unbounded recursive find/du scans; banned network commands are refused; timeouts kill the whole process group.",
 		Params: objSchema(map[string]any{
-			"command":          strP("The shell command"),
-			"timeout":          map[string]any{"type": "integer", "description": "timeout ms (alias timeout_ms)"},
+			"command":           strP("The shell command"),
+			"timeout":           map[string]any{"type": "integer", "description": "timeout ms (alias timeout_ms)"},
 			"run_in_background": map[string]any{"type": "boolean", "description": "run detached, return shell_id"},
-			"description":      strP("Short description"),
+			"description":       strP("Short description"),
 		}, "command"),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx.Shells == nil {
@@ -348,6 +348,9 @@ var wrapperUnwrapRe = regexp.MustCompile(`(?:^|[\s;&|("'` + "`" + `])(?:/[\w./-]
 
 // CheckBannedCommand scans a command (including wrappers, subshells and
 // Windows .exe paths) for banned binaries. Returns the offending binary or "".
+// This is a guardrail against accidental use of network/OS tools, not a
+// security boundary: it matches a denylist, so the permission engine remains
+// the real gate. bypassPermissions skips prompts, not this check.
 func CheckBannedCommand(command string, banned []string) string {
 	if len(banned) == 0 {
 		banned = bannedDefault
