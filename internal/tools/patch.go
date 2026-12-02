@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/affer-dev/affer/internal/paths"
 )
 
 // PatchOp is one operation parsed from a Begin Patch block.
@@ -18,8 +20,10 @@ type PatchOp struct {
 
 // PatchChunk is a hunk of - / + lines with optional context.
 type PatchChunk struct {
-	Old string
-	New string
+	Old    string
+	New    string
+	Anchor string
+	AtEnd  bool
 }
 
 // ParsePatchText parses the `*** Begin Patch` ... `*** End Patch` format.
@@ -31,6 +35,8 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 	var oldLines, newLines []string
 	var trailingBlanks int
 	var hasDiff bool
+	var anchor string
+	var atEnd bool
 	flushBlanks := func() {
 		for trailingBlanks > 0 {
 			oldLines = append(oldLines, "")
@@ -42,12 +48,15 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 		trailingBlanks = 0
 		if cur != nil && hasDiff && (len(oldLines) > 0 || len(newLines) > 0) {
 			cur.Chunks = append(cur.Chunks, PatchChunk{
-				Old: strings.Join(oldLines, "\n"),
-				New: strings.Join(newLines, "\n"),
+				Old:    strings.Join(oldLines, "\n"),
+				New:    strings.Join(newLines, "\n"),
+				Anchor: anchor,
+				AtEnd:  atEnd,
 			})
 		}
 		oldLines, newLines = nil, nil
 		hasDiff = false
+		atEnd = false
 	}
 	for _, ln := range lines {
 		switch {
@@ -55,19 +64,25 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 			in = true
 		case strings.TrimSpace(ln) == "*** End Patch":
 			flushChunk()
+			if !in || len(ops) == 0 {
+				return nil, fmt.Errorf("no file operations found in patch")
+			}
 			return ops, nil
 		case !in:
 			continue
 		case strings.HasPrefix(ln, "*** Update File: "):
 			flushChunk()
+			anchor = ""
 			ops = append(ops, PatchOp{Kind: "update", Path: strings.TrimSpace(strings.TrimPrefix(ln, "*** Update File: "))})
 			cur = &ops[len(ops)-1]
 		case strings.HasPrefix(ln, "*** Add File: "):
 			flushChunk()
+			anchor = ""
 			ops = append(ops, PatchOp{Kind: "add", Path: strings.TrimSpace(strings.TrimPrefix(ln, "*** Add File: "))})
 			cur = &ops[len(ops)-1]
 		case strings.HasPrefix(ln, "*** Delete File: "):
 			flushChunk()
+			anchor = ""
 			ops = append(ops, PatchOp{Kind: "delete", Path: strings.TrimSpace(strings.TrimPrefix(ln, "*** Delete File: "))})
 			cur = &ops[len(ops)-1]
 		case strings.HasPrefix(ln, "*** Move to: "):
@@ -75,8 +90,14 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 				return nil, fmt.Errorf("Move to without a preceding file header")
 			}
 			cur.MoveTo = strings.TrimSpace(strings.TrimPrefix(ln, "*** Move to: "))
+		case ln == "*** End of File":
+			atEnd = true
 		case strings.HasPrefix(ln, "@@"):
-			flushChunk() // optional hunk headers are tolerated, content continues
+			flushChunk()
+			anchor = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(ln, "@@"), "@@"))
+			if strings.HasPrefix(anchor, "-") {
+				anchor = ""
+			}
 		case strings.HasPrefix(ln, "-"):
 			flushBlanks()
 			hasDiff = true
@@ -100,11 +121,7 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 	if !in {
 		return nil, fmt.Errorf("missing *** Begin Patch header")
 	}
-	flushChunk()
-	if len(ops) == 0 {
-		return nil, fmt.Errorf("no file operations found in patch")
-	}
-	return ops, nil
+	return nil, fmt.Errorf("missing *** End Patch footer; refusing an incomplete patch")
 }
 
 // PatchPaths lists every path a patch touches (incl. MoveTo destinations).
@@ -119,14 +136,20 @@ func PatchPaths(ops []PatchOp) []string {
 	return out
 }
 
-// ApplyPatch validates ALL operations in memory first (all-or-nothing),
-// preserves CRLF endings, and applies to disk. Snapshot callbacks fire per file.
+// ApplyPatch validates ALL operations in memory before writing, preserves line
+// endings, and applies to disk. Filesystem errors during the write phase can
+// still leave a partial patch. Snapshot callbacks fire per file.
 func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	ops, err := ParsePatchText(patchText)
 	if err != nil {
 		return "", err
 	}
 	if ctx.OnFileTouch != nil {
+		for _, p := range PatchPaths(ops) {
+			if err := ctx.CheckWorkspace(absPath(ctx, p)); err != nil {
+				return "", err
+			}
+		}
 		for _, p := range PatchPaths(ops) {
 			ctx.OnFileTouch(absPath(ctx, p))
 		}
@@ -142,23 +165,37 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	}
 	var plan []pending
 	origs := map[string]string{} // path → original content (CRLF preserved)
+	seenPaths := map[string]bool{}
+	for _, path := range PatchPaths(ops) {
+		key := paths.CanonicalPath(absPath(ctx, path))
+		if seenPaths[key] {
+			return "", fmt.Errorf("patch touches %s more than once; combine its changes in one file operation", path)
+		}
+		seenPaths[key] = true
+	}
 
 	for _, op := range ops {
 		abs := absPath(ctx, op.Path)
+		if err := ctx.CheckWorkspace(abs); err != nil {
+			return "", err
+		}
 		switch op.Kind {
 		case "add":
 			if _, err := os.Stat(abs); err == nil {
 				return "", fmt.Errorf("Add File: %s already exists", op.Path)
 			}
 			content := op.Content
-			if content == "" && len(op.Chunks) > 0 {
+			if len(op.Chunks) > 0 {
 				var parts []string
 				for _, ch := range op.Chunks {
 					parts = append(parts, ch.New)
 				}
-				content = strings.Join(parts, "\n")
+				content = strings.Join(parts, "\n") + "\n"
 			}
 			plan = append(plan, pending{path: abs, content: content, write: true})
+			if content != "" && !strings.HasSuffix(content, "\n") {
+				plan[len(plan)-1].content += "\n"
+			}
 		case "delete":
 			data, err := os.ReadFile(abs)
 			if err != nil {
@@ -173,6 +210,9 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			origs[abs] = string(data)
 			dst := absPath(ctx, op.MoveTo)
+			if err := ctx.CheckWorkspace(dst); err != nil {
+				return "", err
+			}
 			if _, err := os.Stat(dst); err == nil {
 				return "", fmt.Errorf("Move to destination %s already exists", op.MoveTo)
 			}
@@ -182,47 +222,85 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
 			}
-			orig := string(data)
+			orig, format, err := decodeFileText(data, ctx.fileEncoding(abs))
+			if err != nil {
+				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+			}
 			origs[abs] = orig
 			// `*** Move to:` may follow an Update header
 			var moveSrc string
 			if op.MoveTo != "" {
 				dst := absPath(ctx, op.MoveTo)
+				if err := ctx.CheckWorkspace(dst); err != nil {
+					return "", err
+				}
 				if _, err := os.Stat(dst); err == nil {
 					return "", fmt.Errorf("Move to destination %s already exists", op.MoveTo)
 				}
 				moveSrc = abs
 			}
 			updated := orig
-			origCRLF := detectCRLF(orig)
 			for _, ch := range op.Chunks {
 				oldNeedle := ch.Old
-				repl := ch.New
-				if origCRLF {
-					if !detectCRLF(oldNeedle) {
-						oldNeedle = normalizeCRLF(oldNeedle)
+				searchStart := 0
+				if ch.Anchor != "" {
+					_, end, count := findPatchMatch(updated, ch.Anchor)
+					if count == 0 {
+						return "", fmt.Errorf("patch anchor %q not found in %s", ch.Anchor, op.Path)
 					}
-					if !detectCRLF(repl) {
-						repl = normalizeCRLF(repl)
+					if count > 1 {
+						return "", fmt.Errorf("patch anchor %q matches %d times in %s (ambiguous)", ch.Anchor, count, op.Path)
+					}
+					searchStart = end
+					if strings.HasPrefix(updated[searchStart:], "\r\n") {
+						searchStart += 2
+					} else if strings.HasPrefix(updated[searchStart:], "\n") {
+						searchStart++
 					}
 				}
-				start, end, count := findPatchMatch(updated, oldNeedle)
+				if oldNeedle == "" && ch.AtEnd {
+					searchStart = len(updated)
+				}
+				start, end, count := findPatchMatch(updated[searchStart:], oldNeedle, ch.AtEnd)
 				if count == 0 {
 					// Fuzz levels 1..2: trailing whitespace, then leading+trailing whitespace per line.
-					start, end, count = findFuzzedPatchMatch(updated, ch.Old)
+					start, end, count = findFuzzedPatchMatch(updated[searchStart:], ch.Old, ch.AtEnd)
 					if count == 0 {
-						return "", fmt.Errorf("patch context not found in %s", op.Path)
+						return "", fmt.Errorf("patch context not found in %s; re-read the target lines and include unique context (LF/CRLF differences are already tolerated)", op.Path)
 					}
 				}
+				start, end = start+searchStart, end+searchStart
 				if count > 1 {
 					return "", fmt.Errorf("patch context matches %d times in %s (ambiguous)", count, op.Path)
 				}
+				repl := replacementEndings(updated, start, end, ch.New)
+				if ch.New == "" && oldNeedle != "" {
+					// A deletion removes whole lines, including the final EOL
+					// of the removed block, instead of leaving a blank line.
+					if strings.HasPrefix(updated[end:], "\r\n") {
+						end += 2
+					} else if strings.HasPrefix(updated[end:], "\n") {
+						end++
+					}
+				} else if oldNeedle == "" && ch.New != "" {
+					eol := replacementEndings(updated, start, start, "\n")
+					if start > 0 && updated[start-1] != '\n' {
+						repl = eol + repl
+					}
+					if start < len(updated) || start == 0 || strings.HasSuffix(updated, "\n") {
+						repl += eol
+					}
+				}
 				updated = updated[:start] + repl + updated[end:]
 			}
+			encoded, err := format.encode(updated)
+			if err != nil {
+				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+			}
 			if moveSrc != "" {
-				plan = append(plan, pending{path: absPath(ctx, op.MoveTo), content: updated, write: true, moveSrc: abs})
+				plan = append(plan, pending{path: absPath(ctx, op.MoveTo), content: string(encoded), write: true, moveSrc: abs})
 			} else {
-				plan = append(plan, pending{path: abs, content: updated, write: true})
+				plan = append(plan, pending{path: abs, content: string(encoded), write: true})
 			}
 		}
 	}
@@ -268,21 +346,28 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	return summary.String(), nil
 }
 
-func findPatchMatch(doc, needle string) (int, int, int) {
+func findPatchMatch(doc, needle string, atEnd ...bool) (int, int, int) {
 	if needle == "" {
-		return 0, 0, strings.Count(doc, needle)
+		return 0, 0, 1
 	}
-	first := strings.Index(doc, needle)
-	if first < 0 {
+	var matches []textMatch
+	for _, m := range textMatches(doc, needle) {
+		lineStart := m.start == 0 || doc[m.start-1] == '\n'
+		tail := doc[m.end:]
+		lineEnd := tail == "" || strings.HasPrefix(tail, "\n") || strings.HasPrefix(tail, "\r\n")
+		if lineStart && lineEnd && patchAtEnd(tail, atEnd) {
+			matches = append(matches, m)
+		}
+	}
+	if len(matches) == 0 {
 		return 0, 0, 0
 	}
-	count := strings.Count(doc, needle)
-	return first, first + len(needle), count
+	return matches[0].start, matches[0].end, len(matches)
 }
 
 // findFuzzedPatchMatch performs line-level whitespace fuzzing (levels 1 and 2)
 // and returns exact byte offsets in doc so indentation/endings outside the span stay intact.
-func findFuzzedPatchMatch(doc, rawOld string) (int, int, int) {
+func findFuzzedPatchMatch(doc, rawOld string, atEnd ...bool) (int, int, int) {
 	oldNorm := strings.ReplaceAll(rawOld, "\r\n", "\n")
 	oldLines := strings.Split(oldNorm, "\n")
 	if len(oldLines) == 0 {
@@ -318,6 +403,9 @@ func findFuzzedPatchMatch(doc, rawOld string) (int, int, int) {
 	matchWith := func(norm func(string) string) (int, int, int) {
 		firstStart, firstEnd, count := 0, 0, 0
 		for i := 0; i <= len(docLines)-len(oldLines); i++ {
+			if !patchAtEnd(doc[docLines[i+len(oldLines)-1].end:], atEnd) {
+				continue
+			}
 			ok := true
 			for k := 0; k < len(oldLines); k++ {
 				if norm(docLines[i+k].raw) != norm(oldLines[k]) {
@@ -343,11 +431,20 @@ func findFuzzedPatchMatch(doc, rawOld string) (int, int, int) {
 	return matchWith(strings.TrimSpace)
 }
 
+func patchAtEnd(tail string, atEnd []bool) bool {
+	return len(atEnd) == 0 || !atEnd[0] || tail == "" || tail == "\n" || tail == "\r\n"
+}
+
 func registerPatch(r *Registry) {
 	r.add(Def{
 		Name: "patch",
-		Description: "Apply a multi-file `*** Begin Patch` block (Update/Add/Delete/Move to). " +
-			"All-or-nothing: every operation is validated before any file is touched.",
+		Description: "Apply coordinated file changes after reading the affected files. Use literal newline-separated patch text:\n" +
+			"*** Begin Patch\n*** Update File: src/example.go\n@@\n unchanged context\n-old text\n+new text\n*** End Patch\n" +
+			"Each hunk needs unique context; prefix unchanged lines with a space, deletions with -, and additions with +. " +
+			"Create files with *** Add File: path and + lines; delete with *** Delete File: path; " +
+			"rename with *** Move to: destination immediately after *** Update File: source. " +
+			"Do not use unified-diff ---/+++ headers or shell commands. All operations are validated before writes. " +
+			"LF/CRLF differences are tolerated; on context errors, re-read and correct the patch before retrying.",
 		Params: objSchema(map[string]any{
 			"patch_text": strP("the patch (alias: patch)"),
 		}, "patch_text"),

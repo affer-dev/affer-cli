@@ -1,0 +1,72 @@
+package tools
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode"
+	"github.com/affer-dev/affer/internal/schema"
+)
+
+// AttachmentPaths recognizes explicit @file references outside fenced code.
+// Quoted paths support spaces; email addresses and ordinary prose are ignored.
+func AttachmentPaths(text string) []string {
+	var out []string
+	fenced:=false
+	for _,line:=range strings.Split(text,"\n") {
+		trimmed:=strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed,"```") || strings.HasPrefix(trimmed,"~~~") { fenced=!fenced;continue }
+		if fenced { continue }
+		runes:=[]rune(line)
+		for i:=0;i<len(runes);i++ {
+			if runes[i]!='@' || i>0 && !unicode.IsSpace(runes[i-1]) { continue }
+			i++;if i==len(runes) { break }
+			quote:=rune(0)
+			if runes[i]=='"' || runes[i]=='\'' { quote=runes[i];i++ }
+			start:=i
+			for i<len(runes) && (quote!=0 && runes[i]!=quote || quote==0 && !unicode.IsSpace(runes[i])) { i++ }
+			path:=strings.TrimRight(string(runes[start:i]),",;")
+			if path!="" { out=append(out,path) }
+		}
+	}
+	return out
+}
+
+// ResolveAttachments reads only explicitly selected files, bounds their size,
+// and preserves text as text rather than pretending every attachment is an image.
+func ResolveAttachments(root,prompt string,explicit []string,canRead func(string)bool) ([]schema.AttachmentData,error) {
+	paths:=append(append([]string(nil),explicit...),AttachmentPaths(prompt)...)
+	var out []schema.AttachmentData
+	seen:=map[string]bool{}
+	for _,raw:=range paths {
+		path:=raw
+		if !filepath.IsAbs(path) { path=filepath.Join(root,path) }
+		path=filepath.Clean(path)
+		if seen[path] { continue };seen[path]=true
+		info,err:=os.Stat(path)
+		if err!=nil {
+			required:=false
+			for _,p:=range explicit { if p==raw { required=true;break } }
+			if !required && !strings.ContainsAny(raw,"./\\") { continue }
+			return nil,fmt.Errorf("attachment %q: %w",raw,err)
+		}
+		if !info.Mode().IsRegular() { return nil,fmt.Errorf("attachment %q is not a regular file",raw) }
+		if canRead!=nil && !canRead(path) { return nil,fmt.Errorf("attachment %q is blocked by a read rule",raw) }
+		if info.Size()>10*1024*1024 { return nil,fmt.Errorf("attachment %q exceeds 10 MiB",raw) }
+		if len(out)>=10 { return nil,fmt.Errorf("at most 10 attachments may be submitted at once") }
+		data,err:=os.ReadFile(path);if err!=nil { return nil,err }
+		attachment:=schema.AttachmentData{Path:path}
+		if kind:=imageKind(data);kind!="" {
+			attachment.Mime="image/"+strings.ToLower(kind)
+			if kind=="JPEG" { attachment.Mime="image/jpeg" }
+		} else {
+			text,err:=DecodeText(data);if err!=nil { return nil,fmt.Errorf("attachment %q: %w",raw,err) }
+			attachment.Mime="text/plain"
+			attachment.Text=utf8Prefix(text,32*1024)
+			if len(attachment.Text)<len(text) { attachment.Text+="\n[Attachment excerpt shortened; use read with offset/limit for the rest.]" }
+		}
+		out=append(out,attachment)
+	}
+	return out,nil
+}

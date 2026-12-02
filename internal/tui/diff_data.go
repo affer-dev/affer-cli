@@ -2,12 +2,16 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"github.com/affer-dev/affer/internal/tools"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // DiffLineKind discriminates lines inside a parsed DiffFile.
@@ -53,6 +57,34 @@ type DiffReport struct {
 	MoreUntracked int
 	StatusMsg     string // non-empty when clean or unavailable/skipped
 	RawDiff       string // raw unified diff text for summary fallback
+	Truncated     bool
+}
+
+type diffOutput struct {
+	bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *diffOutput) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := b.limit - b.Len(); len(p) > room {
+		p = p[:max(0, room)]
+		b.truncated = true
+	}
+	_, _ = b.Buffer.Write(p)
+	return n, nil
+}
+
+func gitDiffOutput(root string, args ...string) ([]byte, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
+	cmd.WaitDelay = time.Second
+	buf := &diffOutput{limit: 2 * 1024 * 1024}
+	cmd.Stdout = buf
+	err := cmd.Run()
+	return buf.Bytes(), buf.truncated, err
 }
 
 // CollectDiff inspects git status, unified diffs, and untracked file contents for root.
@@ -87,7 +119,7 @@ func CollectDiff(root, homeDir string) DiffReport {
 	if isHomeRoot {
 		statusArgs = append(statusArgs, "--untracked-files=no")
 	} else {
-		statusArgs = append(statusArgs, "--untracked-files=normal")
+		statusArgs = append(statusArgs, "--untracked-files=all")
 	}
 	stOut, stErr := exec.Command("git", statusArgs...).Output()
 	if stErr != nil {
@@ -117,24 +149,30 @@ func CollectDiff(root, homeDir string) DiffReport {
 
 	var diffParts []string
 	if hasHEAD {
-		if dOut, derr := exec.Command("git", "-C", root, "diff", "--no-color", "HEAD").Output(); derr == nil {
+		if dOut, truncated, derr := gitDiffOutput(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"); derr == nil {
+			rep.Truncated = rep.Truncated || truncated
 			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
 				diffParts = append(diffParts, s)
 			}
 		}
 	} else {
-		if dOut, derr := exec.Command("git", "-C", root, "diff", "--no-color", "--cached").Output(); derr == nil {
+		if dOut, truncated, derr := gitDiffOutput(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--cached"); derr == nil {
+			rep.Truncated = rep.Truncated || truncated
 			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
 				diffParts = append(diffParts, s)
 			}
 		}
-		if dOut, derr := exec.Command("git", "-C", root, "diff", "--no-color").Output(); derr == nil {
+		if dOut, truncated, derr := gitDiffOutput(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color"); derr == nil {
+			rep.Truncated = rep.Truncated || truncated
 			if s := strings.TrimRight(string(dOut), "\r\n"); s != "" {
 				diffParts = append(diffParts, s)
 			}
 		}
 	}
 	rep.RawDiff = strings.Join(diffParts, "\n")
+	if rep.Truncated {
+		rep.RawDiff = strings.ToValidUTF8(rep.RawDiff, "�")
+	}
 
 	if len(trackedEntries) == 0 && len(untrackedPaths) == 0 && rep.RawDiff == "" {
 		rep.StatusMsg = "working tree clean (no modified or untracked files)"
@@ -142,6 +180,10 @@ func CollectDiff(root, homeDir string) DiffReport {
 	}
 
 	parsedFiles := parseUnifiedDiff(rep.RawDiff)
+	if rep.Truncated && len(parsedFiles) > 0 {
+		f := &parsedFiles[len(parsedFiles)-1]
+		f.Lines = append(f.Lines, DiffLine{Kind: DiffLineHunk, Text: "... [diff preview truncated at 2 MiB per command] ..."})
+	}
 	statusByPath := make(map[string]statusEntry, len(trackedEntries))
 	for _, ent := range trackedEntries {
 		statusByPath[ent.Path] = ent
@@ -232,12 +274,15 @@ func (r DiffReport) FormatSummary() string {
 		const maxBytes = 8000
 		diffStr := r.RawDiff
 		if len(diffStr) > maxBytes {
-			diffStr = diffStr[:maxBytes] + "\n... [diff truncated] ..."
+			diffStr = strings.ToValidUTF8(diffStr[:maxBytes], "�") + "\n... [diff truncated] ..."
 		}
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
 		b.WriteString(diffStr)
+	}
+	if r.Truncated {
+		b.WriteString("\n... [diff collection truncated; totals cover the preview] ...")
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
@@ -298,12 +343,24 @@ func buildUntrackedDiffFile(root, relPath string) DiffFile {
 		Untracked: true,
 	}
 	abs := filepath.Join(root, filepath.FromSlash(relPath))
-	info, err := os.Stat(abs)
+	info, err := os.Lstat(abs)
 	if err != nil {
 		return f
 	}
 	if info.IsDir() {
 		f.Lines = []DiffLine{{Kind: DiffLineHunk, Text: "untracked directory"}}
+		return f
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(abs)
+		if err == nil {
+			f.Lines = []DiffLine{{Kind: DiffLineAdd, NewNum: 1, Text: target}}
+			f.Added = 1
+		}
+		return f
+	}
+	if !info.Mode().IsRegular() {
+		f.Lines = []DiffLine{{Kind: DiffLineHunk, Text: "non-regular file"}}
 		return f
 	}
 	const maxReadBytes = 64 * 1024
@@ -312,20 +369,22 @@ func buildUntrackedDiffFile(root, relPath string) DiffFile {
 		f.Lines = []DiffLine{{Kind: DiffLineHunk, Text: fmt.Sprintf("large untracked file (%d bytes)", info.Size())}}
 		return f
 	}
-	data, err := os.ReadFile(abs)
+	file, err := os.Open(abs)
 	if err != nil {
 		return f
 	}
-	sample := data
-	if len(sample) > 1024 {
-		sample = sample[:1024]
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxReadBytes+1))
+	if err != nil {
+		return f
 	}
-	if bytes.IndexByte(sample, 0) >= 0 {
+	text, err := tools.DecodeText(data)
+	if err != nil {
 		f.Binary = true
 		f.Lines = []DiffLine{{Kind: DiffLineHunk, Text: fmt.Sprintf("binary file (%d bytes)", len(data))}}
 		return f
 	}
-	norm := strings.ReplaceAll(string(data), "\r\n", "\n")
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
 	norm = strings.TrimSuffix(norm, "\n")
 	if norm == "" && len(data) == 0 {
 		f.Lines = []DiffLine{{Kind: DiffLineHunk, Text: "empty file"}}

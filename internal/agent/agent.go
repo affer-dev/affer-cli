@@ -7,11 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/compact"
@@ -19,6 +22,7 @@ import (
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
+	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	storepkg "github.com/affer-dev/affer/internal/store"
@@ -27,8 +31,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// DefaultMaxRounds is the default per-session round limit.
-const DefaultMaxRounds = 25
+// DefaultMaxRounds is the default per-turn model-call limit.
+const DefaultMaxRounds = 100
 
 // Options configure an Agent.
 type Options struct {
@@ -38,6 +42,8 @@ type Options struct {
 	TitleModel string
 	MaxRounds  int
 	MaxTokens  int
+	// ReasoningEffort tunes provider reasoning when explicitly configured.
+	ReasoningEffort string
 	// System is the explicit base system prompt override (memory is appended per round).
 	System string
 	// SystemAppend is appended immediately after the base prompt section.
@@ -76,7 +82,8 @@ type Options struct {
 	// Task spawns a subagent; nil disables the task tool.
 	Task func(description, prompt, agentName string) (string, error)
 	// TaskWithParent spawns a subagent with parent session and turn lineage.
-	TaskWithParent func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error)
+	TaskWithParent  func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error)
+	TaskWithContext func(context.Context, string, string, string, string, string) (string, error)
 	// OnBeforeFileWrite is called before mutating tools with the active
 	// session ID (checkpoint hook).
 	OnBeforeFileWrite func(sessionID, path string)
@@ -96,15 +103,26 @@ type Options struct {
 // Agent runs agent sessions.
 type Agent struct {
 	opts        Options
-	cwd         *string
 	shells      *tools.ShellTable
 	permMu      sync.Mutex
 	roundDenied bool
 	mu          sync.Mutex
 	active      map[string]bool
+	// sessions holds per-session state. One Agent serves many sessions (TUI,
+	// server), so nothing discovered in one session may leak into another.
+	sessions map[string]*sessionState
+}
 
-	subtreeMu sync.Mutex
-	subtrees  map[string][]afercontext.MemoryFile
+// sessionState is guarded by Agent.mu.
+type sessionState struct {
+	cwd     string // persisted bash working directory
+	started bool   // SessionStart hooks have run
+	// hookContext is hook output waiting for the session's next stored user
+	// message.
+	hookContext []string
+	// subtrees is subtree memory discovered since the last tool-result
+	// message, keyed by memoryKey(path).
+	subtrees map[string]afercontext.MemoryFile
 }
 
 // New builds an Agent from options.
@@ -115,12 +133,10 @@ func New(opts Options) *Agent {
 	if opts.Registry == nil {
 		opts.Registry = tools.NewRegistry()
 	}
-	cwd := opts.ProjectDir
 	a := &Agent{
 		opts:     opts,
-		cwd:      &cwd,
 		active:   map[string]bool{},
-		subtrees: map[string][]afercontext.MemoryFile{},
+		sessions: map[string]*sessionState{},
 	}
 	// Shells is auto-initialized if nil so background shells persist across calls.
 	if opts.Shells != nil {
@@ -179,6 +195,34 @@ func (a *Agent) RunSession(ctx context.Context, sessionID, prompt string, attach
 	return ch, nil
 }
 
+// stateLocked returns the session's state, creating it on first use. The
+// caller must hold a.mu.
+func (a *Agent) stateLocked(sessionID string) *sessionState {
+	st := a.sessions[sessionID]
+	if st == nil {
+		st = &sessionState{cwd: a.opts.ProjectDir}
+		a.sessions[sessionID] = st
+	}
+	return st
+}
+
+// cwdFor returns the session's persisted bash working directory.
+func (a *Agent) cwdFor(sessionID string) *string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return &a.stateLocked(sessionID).cwd
+}
+
+// markStarted reports whether this is the session's first run in this Agent.
+func (a *Agent) markStarted(sessionID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := a.stateLocked(sessionID)
+	first := !st.started
+	st.started = true
+	return first
+}
+
 func effectiveHarness(opts Options) *harness.Spec {
 	if opts.HarnessLoader != nil {
 		if spec := opts.HarnessLoader(); spec != nil {
@@ -217,11 +261,71 @@ func newUUIDv7() string {
 	return uuid.NewString()
 }
 
+// maxHookContextBytes bounds the hook output one dispatch adds to the
+// conversation.
+const maxHookContextBytes = 8000
+
+// hookDispatch runs the hooks configured for ev. Output a hook provides for
+// the model is in the returned decision; callers store it with the message
+// they are building (see hookNote) rather than as a message of its own.
 func hookDispatch(ctx context.Context, a *Agent, ev hooks.Event, payload hooks.Payload) *hooks.Decision {
 	if len(a.opts.Hooks) == 0 {
 		return nil
 	}
 	return hooks.Dispatch(ctx, a.opts.Hooks, ev, payload, a.opts.ProjectDir)
+}
+
+// hookNote formats hook output for the model, bounded to
+// maxHookContextBytes. kind is "output" or "feedback"; tool may be empty.
+func hookNote(ev hooks.Event, tool, kind, text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	if n := len(text); n > maxHookContextBytes {
+		cut := maxHookContextBytes
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + fmt.Sprintf("\n[hook %s truncated: first %d of %d bytes shown]", kind, cut, n)
+	}
+	label := string(ev)
+	if tool != "" {
+		label += " " + tool
+	}
+	return "[Hook " + kind + ": " + label + "]\n" + text
+}
+
+// holdHookContext keeps hook output for the session's next stored user
+// message (used when no message is being built, e.g. after the final round).
+func (a *Agent) holdHookContext(sessionID string, notes ...string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := a.stateLocked(sessionID)
+	for _, n := range notes {
+		if n != "" {
+			st.hookContext = append(st.hookContext, n)
+		}
+	}
+}
+
+// contextParts drains held hook output, appends notes, and returns them as
+// one PartContext part (nil when there is nothing to add).
+func (a *Agent) contextParts(sessionID string, notes []string) []schema.Part {
+	a.mu.Lock()
+	st := a.stateLocked(sessionID)
+	all := st.hookContext
+	st.hookContext = nil
+	a.mu.Unlock()
+	for _, n := range notes {
+		if n != "" {
+			all = append(all, n)
+		}
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	return []schema.Part{{ID: newID("part"), Type: schema.PartContext, Text: strings.Join(all, "\n\n")}}
 }
 
 // --- main loop ---
@@ -245,13 +349,23 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 	store.RepairTrailingToolCalls(sessionID, now)
 
-	hookDispatch(ctx, a, hooks.SessionStart, hooks.Payload{Event: string(hooks.SessionStart), SessionID: sessionID})
+	// Hook output for the model rides on the stored prompt message. SessionStart
+	// runs on the session's first turn in this Agent, not on every turn.
+	var promptNotes []string
+	if a.markStarted(sessionID) {
+		if d := hookDispatch(ctx, a, hooks.SessionStart, hooks.Payload{Event: string(hooks.SessionStart), SessionID: sessionID}); d != nil {
+			promptNotes = append(promptNotes, hookNote(hooks.SessionStart, "", "output", d.Context))
+		}
+	}
 
 	// UserPromptSubmit hook may block the prompt.
 	if d := hookDispatch(ctx, a, hooks.UserPromptSubmit, hooks.Payload{Event: string(hooks.UserPromptSubmit), SessionID: sessionID, Prompt: prompt}); d != nil && d.Blocked {
+		a.holdHookContext(sessionID, promptNotes...)
 		ev(schema.AgentEvent{Type: "notice", Message: "prompt blocked by UserPromptSubmit hook: " + d.Reason})
 		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteDone})
 		return
+	} else if d != nil {
+		promptNotes = append(promptNotes, hookNote(hooks.UserPromptSubmit, "", "output", d.Context))
 	}
 
 	spec := effectiveHarness(opts)
@@ -317,10 +431,15 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		}
 	}()
 
-	// Persist the user message (text + attachment parts).
+	// Persist the user message: prompt text, this turn's runtime context, hook
+	// output, then attachments.
+	cwd := a.cwdFor(sessionID)
 	parts := []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: prompt}}
+	parts = append(parts, schema.Part{ID: newID("part"), Type: schema.PartContext,
+		Text: harness.RuntimeContext(ctx, opts.ProjectDir, *cwd)})
+	parts = append(parts, a.contextParts(sessionID, promptNotes)...)
 	for _, att := range attachments {
-		parts = append(parts, schema.Part{ID: newID("part"), Type: schema.PartAttachment, Path: att.Path, Mime: att.Mime})
+		parts = append(parts, schema.Part{ID: newID("part"), Type: schema.PartAttachment, Path: att.Path, Mime: att.Mime, Text: att.Text})
 	}
 	userMsg := &schema.Message{ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(), Parts: parts}
 	if err := store.AppendMessage(userMsg); err != nil {
@@ -359,6 +478,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 	// Memory is loaded once per session run.
 	var memText string
+	var rootMemory map[string]bool
 	memoryLoaded := false
 
 	maxTokens := opts.MaxTokens
@@ -368,6 +488,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			maxTokens = 8192
 		}
 	}
+	memBudget := afercontext.ComputeContextBudget(price.ContextWindow, maxTokens)
 
 	modelID := opts.Model
 	if _, mid := ai.ParseModelRef(opts.Model); mid != "" {
@@ -375,21 +496,34 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	}
 
 	tctx := &tools.Context{
+		SupportsImages:    price.SupportsAttachments,
+		ExecutionContext:  ctx,
+		OutputDir:         filepath.Join(paths.DataDir(), "tool-output"),
 		Root:              opts.ProjectDir,
 		SessionID:         sessionID,
-		Cwd:               a.cwd,
+		Cwd:               cwd,
 		Ask:               opts.Ask,
 		Diagnostics:       opts.Diagnostics,
 		OnBeforeFileWrite: opts.OnBeforeFileWrite,
 		OnFileWrite:       opts.OnFileWrite,
-		OnFileTouch:       a.touchFile,
+		OnFileTouch:       func(p string) { a.touchFile(sessionID, p) },
 		Todos: func(todosJSON string) error {
 			return store.SetSessionTodos(sessionID, todosJSON)
 		},
 		Shells: a.shells,
 	}
+	if opts.Perm != nil {
+		tctx.AdditionalDirs = opts.Perm.AdditionalDirsList()
+		tctx.CheckRedirect = opts.Perm.CheckFetchRedirect
+		tctx.CanReadPath = opts.Perm.ReadPathAllowed
+	}
+
 	if !opts.IsSubagent {
-		if opts.TaskWithParent != nil {
+		if opts.TaskWithContext != nil {
+			tctx.Task = func(description, taskPrompt, agentName string) (string, error) {
+				return opts.TaskWithContext(ctx, sessionID, turnID, description, taskPrompt, agentName)
+			}
+		} else if opts.TaskWithParent != nil {
 			tctx.Task = func(description, taskPrompt, agentName string) (string, error) {
 				return opts.TaskWithParent(sessionID, turnID, description, taskPrompt, agentName)
 			}
@@ -403,6 +537,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	var contextTokens int64
 	lastErrTool := ""
 	errToolStreak := 0
+	stopHookActive := false
 
 	for round := 1; round <= opts.MaxRounds; round++ {
 		if ctx.Err() != nil {
@@ -421,54 +556,54 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			memoryLoaded = true
 			files, merr := opts.MemoryLoader(opts.ProjectDir)
 			if merr == nil {
-				budget := afercontext.ComputeContextBudget(price.ContextWindow, maxTokens)
-				memText = afercontext.Render(files, budget)
+				memText = afercontext.Render(files, memBudget)
+				rootMemory = map[string]bool{}
+				for _, f := range files {
+					rootMemory[memoryKey(f.Path)] = true
+				}
 			}
 		}
-		planMode := a.isPlanMode()
+		// The system prompt depends only on configuration, harness files and
+		// root memory, so it stays byte-identical across rounds and turns.
+		// Memory discovered later (subtrees, hooks) goes into the stored
+		// message stream instead.
+		composeOpts := harness.ComposeOptions{
+			Model:        opts.Model,
+			PlanMode:     a.isPlanMode(),
+			BaseOverride: opts.System,
+			Append:       opts.SystemAppend,
+			Memory:       memText,
+		}
 		var system string
 		if spec != nil {
-			system = spec.Compose(harness.ComposeOptions{
-				Model:          opts.Model,
-				PlanMode:       planMode,
-				BaseOverride:   opts.System,
-				Append:         opts.SystemAppend,
-				IncludeDefault: true,
-			})
+			composeOpts.IncludeDefault = true
+			system = spec.Compose(composeOpts)
 		} else {
-			system = harness.DefaultSpec().Compose(harness.ComposeOptions{
-				Model:        opts.Model,
-				PlanMode:     planMode,
-				BaseOverride: opts.System,
-				Append:       opts.SystemAppend,
-			})
+			system = harness.DefaultSpec().Compose(composeOpts)
 		}
-		if memText != "" {
-			if system != "" {
-				system += "\n\n"
-			}
-			system += memText
-		}
-		if sub := a.renderSubtrees(); sub != "" {
-			if system != "" {
-				system += "\n\n"
-			}
-			system += sub
-		}
-
 		msgs, err := store.History(sessionID, false)
 		if err != nil {
 			ev(schema.AgentEvent{Type: "error", Message: err.Error()})
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
 			return
 		}
+		msgs = ai.PruneToolHistory(msgs, price.ContextWindow)
+		// The round-budget warning rides on the newest message (request only,
+		// never stored) so the cached system prompt and history prefix stay
+		// byte-identical between rounds.
+		if remaining := opts.MaxRounds - round + 1; remaining <= 3 {
+			msgs = appendRequestContext(msgs, fmt.Sprintf("[Turn budget: %d model round(s) remain, including this one. Finish with a useful final answer; clearly identify any unfinished work.]", remaining))
+		}
 
 		req := ai.ChatRequest{
-			Model:     modelID,
-			Messages:  msgs,
-			System:    system,
-			Tools:     a.toolDefs(),
-			MaxTokens: maxTokens,
+			Model:           modelID,
+			Messages:        msgs,
+			System:          system,
+			Tools:           a.toolDefs(),
+			MaxTokens:       maxTokens,
+			ReasoningEffort: opts.ReasoningEffort,
+			ThinkingBudget:  ai.ThinkingBudget(opts.ReasoningEffort, maxTokens),
+			CacheKey:        "affer-" + sessionID,
 			OnRetry: func(info ai.RetryInfo) {
 				retries++
 				waitStr := info.Wait.Round(100 * time.Millisecond).String()
@@ -501,12 +636,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		}
 
 		var text strings.Builder
-		var textExtra any
-		type reasonChunk struct {
-			text  string
-			extra any
-		}
-		var reasoning []reasonChunk
+		var streamedParts []schema.Part
 		var calls []schema.ToolCallData
 		var usage *schema.Usage
 		stopReason := schema.StopEndTurn
@@ -523,13 +653,13 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 					ev(schema.AgentEvent{Type: "status", Status: schema.PhaseGenerating})
 				}
 				text.WriteString(ae.Text)
-				if ae.ExtraContent != nil {
-					textExtra = ae.ExtraContent
+				if ae.Text != "" || ae.ExtraContent != nil {
+					streamedParts = append(streamedParts, schema.Part{Type: schema.PartText, Text: ae.Text, ExtraContent: ae.ExtraContent})
 				}
 				ev(schema.AgentEvent{Type: "text_delta", Text: ae.Text})
 			case "reasoning_delta":
 				if ae.Text != "" || ae.ExtraContent != nil {
-					reasoning = append(reasoning, reasonChunk{text: ae.Text, extra: ae.ExtraContent})
+					streamedParts = append(streamedParts, schema.Part{Type: schema.PartReasoning, Text: ae.Text, ExtraContent: ae.ExtraContent})
 				}
 				if ae.Text != "" {
 					if curPhase != schema.PhaseThinking {
@@ -609,18 +739,18 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		}
 
 		// Extract closed think tags outside fenced code blocks.
-		cleanText, extracted := extractThinking(text.String())
-		var allReason []reasonChunk
-		for _, r := range extracted {
-			if r != "" {
-				allReason = append(allReason, reasonChunk{text: r})
-			}
-		}
-		allReason = append(allReason, reasoning...)
+		cleanText, _ := extractThinking(text.String())
 		text.Reset()
 		text.WriteString(cleanText)
+		hasReplayContent := false
+		for _, part := range streamedParts {
+			if part.ExtraContent != nil || (part.Type == schema.PartReasoning && part.Text != "") {
+				hasReplayContent = true
+				break
+			}
+		}
 
-		if len(calls) == 0 && strings.TrimSpace(cleanText) == "" && len(allReason) == 0 && stopReason == schema.StopTruncated {
+		if len(calls) == 0 && strings.TrimSpace(cleanText) == "" && !hasReplayContent && stopReason == schema.StopTruncated {
 			opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
 				ModelRef:   opts.Model,
 				ErrorKind:  "stream_drop",
@@ -649,24 +779,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		})
 
 		// Persist the assistant turn atomically.
-		var aparts []schema.Part
-		if cleanText != "" {
-			aparts = append(aparts, schema.Part{ID: newID("part"), Type: schema.PartText, Text: cleanText, ExtraContent: textExtra})
-		}
-		// Coalesce contiguous reasoning chunks while preserving signature ExtraContent.
-		if len(allReason) > 0 {
-			var rBuf strings.Builder
-			var rExtra any
-			for _, rc := range allReason {
-				rBuf.WriteString(rc.text)
-				if rc.extra != nil {
-					rExtra = rc.extra
-				}
-			}
-			if rBuf.Len() > 0 || rExtra != nil {
-				aparts = append(aparts, schema.Part{ID: newID("part"), Type: schema.PartReasoning, Text: rBuf.String(), ExtraContent: rExtra})
-			}
-		}
+		aparts := coalesceStreamParts(streamedParts)
 		for _, c := range calls {
 			aparts = append(aparts, schema.Part{ID: newID("part"), Type: schema.PartToolCall, CallID: c.CallID, Tool: c.Tool, Args: c.Args, InvalidArgs: c.InvalidArgs, ExtraContent: c.ExtraContent})
 		}
@@ -683,13 +796,19 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
 			return
 		}
+		if usage != nil {
+			u := *usage
+			u.PricingUnknown = u.PricingUnknown || price.PricingUnknown
+			u.Cost = u.ComputeCost(price)
+			usage = &u
+		}
 		ev(schema.AgentEvent{Type: "round_end", MessageID: asstMsg.ID, Usage: usage})
 
 		// Record usage for this round (updateLastInput=true).
 		if usage != nil {
 			roundCost := usage.ComputeCost(price)
-			store.AddUsage(sessionID, int64(usage.Input), int64(usage.Output), int64(usage.CacheRead), roundCost, true)
-			contextTokens = int64(usage.Input)
+			store.AddUsageRecord(sessionID, *usage, true)
+			contextTokens = int64(usage.ContextTokens())
 			turnInTok += int64(usage.Input)
 			turnOutTok += int64(usage.Output)
 			turnCacheTok += int64(usage.CacheRead)
@@ -698,7 +817,9 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 		if len(calls) == 0 {
 			// Stop hook may continue the loop.
-			if d := hookDispatch(ctx, a, hooks.Stop, hooks.Payload{Event: string(hooks.Stop), SessionID: sessionID, Prompt: cleanText}); d != nil && d.Blocked {
+			d := hookDispatch(ctx, a, hooks.Stop, hooks.Payload{Event: string(hooks.Stop), SessionID: sessionID, Prompt: cleanText, StopHookActive: stopHookActive})
+			if d != nil && d.Blocked {
+				stopHookActive = true
 				opts.Telemetry.RecordFailureSignal(telemetry.FailureSignalInput{
 					FailureClass:   "hook_block",
 					ModelRef:       opts.Model,
@@ -709,16 +830,19 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				fb := &schema.Message{
 					ID: newID("msg"), SessionID: sessionID, Role: schema.RoleUser,
 					TimeCreated: time.Now().UnixMilli(),
-					Parts:       []schema.Part{{ID: newID("part"), Type: schema.PartText, Text: "[Stop Hook Feedback]: " + d.Reason}},
+					Parts: append([]schema.Part{{ID: newID("part"), Type: schema.PartText, Text: "[Stop Hook Feedback]: " + d.Reason}},
+						a.contextParts(sessionID, nil)...),
 				}
 				store.AppendMessage(fb)
 				ev(schema.AgentEvent{Type: "notice", Message: "[Stop Hook Feedback]: " + d.Reason})
 				continue
+			} else if d != nil {
+				a.holdHookContext(sessionID, hookNote(hooks.Stop, "", "output", d.Context))
 			}
 
 			// Auto-compact check.
 			if usage != nil {
-				contextTokens = int64(usage.Input)
+				contextTokens = int64(usage.ContextTokens())
 			}
 			if sess, err := store.GetSession(sessionID); err == nil && sess.LastInputTokens > contextTokens {
 				contextTokens = sess.LastInputTokens
@@ -728,7 +852,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				ev(schema.AgentEvent{Type: "status", Status: schema.PhaseThinking})
 				if _, cerr := compact.Compact(ctx, compact.Options{
 					Store: store, SessionID: sessionID, ContextWindow: price.ContextWindow,
-					Summarizer: opts.CompactSummarizer, SummarizerUsage: usage, Price: price,
+					Summarizer: opts.CompactSummarizer, Price: price,
 				}); cerr != nil {
 					ev(schema.AgentEvent{Type: "error", Message: "auto-compact failed: " + cerr.Error()})
 				} else {
@@ -755,7 +879,9 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			turnStatus = "completed"
 			finalReason = string(schema.CompleteDone)
 			store.SetSessionFinishedAt(sessionID, time.Now().UnixMilli())
-			hookDispatch(ctx, a, hooks.SessionEnd, hooks.Payload{Event: string(hooks.SessionEnd), SessionID: sessionID})
+			if d := hookDispatch(ctx, a, hooks.SessionEnd, hooks.Payload{Event: string(hooks.SessionEnd), SessionID: sessionID}); d != nil {
+				a.holdHookContext(sessionID, hookNote(hooks.SessionEnd, "", "output", d.Context))
+			}
 			ev(schema.AgentEvent{Type: "status", Status: schema.PhaseDone})
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteDone})
 			return
@@ -774,8 +900,11 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 
 		results := a.executeCalls(ctx, ch, sessionID, calls, tctx)
 
-		// Feed results back as a user message.
-		var rparts []schema.Part
+		// Feed results back as a user message. Attachments (e.g. images
+		// returned by read) go after every tool_result: Anthropic rejects a
+		// user turn whose tool_result blocks are not all at the start.
+		var rparts, attachParts []schema.Part
+		var hookNotes []string
 		allDenied := len(results) > 0
 		for _, r := range results {
 			turnToolCalls++
@@ -814,9 +943,22 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				errToolStreak = 0
 			}
 			rparts = append(rparts, schema.Part{ID: newID("part"), Type: schema.PartToolResult, CallID: r.callID, Tool: r.tool, Output: r.output, IsError: r.isError})
+			for _, image := range r.attachments {
+				attachParts = append(attachParts, schema.Part{ID: newID("part"), Type: schema.PartAttachment, Path: image.Path, Mime: image.Mime, Text: image.Text})
+			}
+			hookNotes = append(hookNotes, r.hookNotes...)
 			if !r.denied {
 				allDenied = false
 			}
+		}
+		// Host context follows the results in the same stored message, in a
+		// fixed position: hook output in call order, then subtree memory
+		// first seen this round. Nothing is added to earlier messages or to
+		// the system prompt, so the cached prefix stays valid.
+		rparts = append(rparts, attachParts...)
+		rparts = append(rparts, a.contextParts(sessionID, hookNotes)...)
+		if sub := a.subtreeContext(sessionID, msgs, rootMemory, memBudget); sub != "" {
+			rparts = append(rparts, schema.Part{ID: newID("part"), Type: schema.PartContext, Text: sub})
 		}
 		if len(results) == 0 {
 			allDenied = false
@@ -850,9 +992,23 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	}
 
 	// Max rounds exhausted.
-	turnStatus = "completed"
+	turnStatus = "error"
 	finalReason = string(schema.CompleteMaxRounds)
-	ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteMaxRounds, Message: "max rounds reached"})
+	ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteMaxRounds,
+		Message: fmt.Sprintf("stopped after %d model rounds; the task may be incomplete. Continue the session to resume.", opts.MaxRounds)})
+}
+
+// appendRequestContext adds host context to the newest message of an
+// outgoing request without mutating the stored transcript. A trailing user
+// message gains a context part; otherwise a new user message is appended.
+func appendRequestContext(msgs []schema.Message, text string) []schema.Message {
+	part := schema.Part{ID: newID("part"), Type: schema.PartContext, Text: text}
+	out := append([]schema.Message(nil), msgs...)
+	if n := len(out); n > 0 && out[n-1].Role == schema.RoleUser {
+		out[n-1].Parts = append(append([]schema.Part(nil), out[n-1].Parts...), part)
+		return out
+	}
+	return append(out, schema.Message{ID: newID("msg"), Role: schema.RoleUser, TimeCreated: time.Now().UnixMilli(), Parts: []schema.Part{part}})
 }
 
 func (a *Agent) finishAborted(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, ev func(schema.AgentEvent)) {
@@ -864,6 +1020,8 @@ func (a *Agent) finishAborted(ctx context.Context, ch chan<- schema.AgentEvent, 
 // --- tool execution ---
 
 type execResult struct {
+	attachments      []schema.AttachmentData
+	hookNotes        []string
 	callID           string
 	tool             string
 	output           string
@@ -912,6 +1070,9 @@ func (a *Agent) toolDefs() []ai.ToolDef {
 // sequentially.
 func (a *Agent) executeCalls(ctx context.Context, ch chan<- schema.AgentEvent, sessionID string, calls []schema.ToolCallData, tctx *tools.Context) []execResult {
 	ev := func(e schema.AgentEvent) { e.SessionID = sessionID; a.emit(ch, e) }
+	if a.opts.Perm != nil {
+		tctx.SetAdditionalDirs(a.opts.Perm.AdditionalDirsList())
+	}
 
 	allRead := len(calls) > 0
 	allTask := len(calls) > 0
@@ -970,20 +1131,26 @@ func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, ses
 	}
 
 	// PreToolUse hook may block.
-	if d := hookDispatch(ctx, a, hooks.PreToolUse, hooks.Payload{Event: string(hooks.PreToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap}); d != nil && d.Blocked {
-		out := "[PreToolUse Hook Blocked]: " + d.Reason
+	pre := hookDispatch(ctx, a, hooks.PreToolUse, hooks.Payload{Event: string(hooks.PreToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap})
+	if pre != nil && pre.Blocked {
+		out := "[PreToolUse Hook Blocked]: " + pre.Reason
 		ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
 		return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, failClass: "hook_block", failSig: out}
+	}
+	var notes []string
+	if pre != nil {
+		notes = appendNote(notes, hookNote(hooks.PreToolUse, call.Tool, "output", pre.Context))
 	}
 
 	// Permission evaluation (AskFn inside the engine is serialized via
 	// the wrapped AskFn; an interactive denial cancels the rest of the round,
 	// whereas plan mode blocks mutating tools without canceling allowed read-only calls).
+	var allowedPaths []string
 	if a.opts.Perm != nil {
 		if a.roundDeniedLocked() {
 			out := "[permission denied]: another call in this round was denied"
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out}
+			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, failClass: "plan_mode_denial", failSig: out, hookNotes: notes}
 		}
 		d := a.opts.Perm.Evaluate(permissions.ToolCall{Tool: call.Tool, Args: argsMap}, previewFor(call))
 		if d.Tier == permissions.TierDeny || d.Tier == permissions.TierAsk {
@@ -995,14 +1162,24 @@ func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, ses
 			}
 			out := "[permission denied]: " + d.Reason
 			ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: out, IsError: true})
-			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: cls, failSig: out}
+			return execResult{callID: call.CallID, tool: call.Tool, output: out, isError: true, denied: true, finishPermDenied: true, failClass: cls, failSig: out, hookNotes: notes}
 		}
+		allowedPaths = d.AllowedPaths
 	}
 
-	res := a.runTool(ctx, tctx, call)
+	res := a.runTool(ctx, tctx, call, allowedPaths)
 
-	// PostToolUse hook (non-blocking).
-	hookDispatch(ctx, a, hooks.PostToolUse, hooks.Payload{Event: string(hooks.PostToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap})
+	// PostToolUse hook cannot undo the call. Its output, or a blocking hook's
+	// reason (exit 2 / "decision":"block"), is passed to the model with the
+	// result, as Claude Code does.
+	if post := hookDispatch(ctx, a, hooks.PostToolUse, hooks.Payload{Event: string(hooks.PostToolUse), ToolName: call.Tool, SessionID: sessionID, Args: argsMap,
+		Output: map[string]any{"output": res.Output, "is_error": res.IsErr}}); post != nil {
+		if post.Blocked {
+			notes = appendNote(notes, hookNote(hooks.PostToolUse, call.Tool, "feedback", post.Reason))
+		} else {
+			notes = appendNote(notes, hookNote(hooks.PostToolUse, call.Tool, "output", post.Context))
+		}
+	}
 
 	ev(schema.AgentEvent{Type: "tool_result", Tool: call.Tool, CallID: call.CallID, Output: res.Output, IsError: res.IsErr})
 	var failClass, failSig string
@@ -1015,25 +1192,24 @@ func (a *Agent) executeOne(ctx context.Context, ch chan<- schema.AgentEvent, ses
 			failSig = res.Output
 		}
 	}
-	return execResult{callID: call.CallID, tool: call.Tool, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig}
+	return execResult{callID: call.CallID, tool: call.Tool, output: res.Output, isError: res.IsErr, failClass: failClass, failSig: failSig, attachments: res.Attachments, hookNotes: notes}
+}
+
+func appendNote(notes []string, note string) []string {
+	if note == "" {
+		return notes
+	}
+	return append(notes, note)
 }
 
 func previewFor(call schema.ToolCallData) string {
 	if m, ok := call.Args.(map[string]any); ok {
-		if c, ok := m["content"].(string); ok {
-			return c
-		}
-		if t, ok := m["newText"].(string); ok {
-			return t
-		}
-		if t, ok := m["new_string"].(string); ok {
-			return t
-		}
+		return tools.Preview(call.Tool, m)
 	}
 	return ""
 }
 
-func (a *Agent) runTool(ctx context.Context, tctx *tools.Context, call schema.ToolCallData) tools.Result {
+func (a *Agent) runTool(ctx context.Context, tctx *tools.Context, call schema.ToolCallData, allowedPaths []string) tools.Result {
 	raw := ""
 	if call.InvalidArgs != "" {
 		raw = call.InvalidArgs
@@ -1053,37 +1229,122 @@ func (a *Agent) runTool(ctx context.Context, tctx *tools.Context, call schema.To
 	// Lazy-load subtree memory for path-like args.
 	if m, ok := call.Args.(map[string]any); ok {
 		if p, ok := m["path"].(string); ok && p != "" {
-			a.touchFile(p)
+			a.touchFile(tctx.SessionID, p)
 		}
 	}
-	return a.opts.Registry.Run(tctx, call.Tool, raw)
+	return a.opts.Registry.RunWithAllowedPaths(tctx, call.Tool, raw, allowedPaths)
 }
 
-func (a *Agent) touchFile(path string) {
-	if a.opts.SubtreeLoader == nil {
-		return
-	}
-	a.subtreeMu.Lock()
-	if _, ok := a.subtrees[path]; ok {
-		a.subtreeMu.Unlock()
+// subtreeMarker opens each memory file section rendered by afercontext.Render
+// for Source "subtree"; deliveredSubtrees uses it to find files already sent.
+const subtreeMarker = "<!-- subtree: "
+
+// touchFile records the subtree memory (AFFER.md/CLAUDE.md between the
+// project root and path) for delivery with the session's next tool results.
+func (a *Agent) touchFile(sessionID, path string) {
+	if a.opts.SubtreeLoader == nil || path == "" {
 		return
 	}
 	files := a.opts.SubtreeLoader(a.opts.ProjectDir, path)
-	a.subtrees[path] = files
-	a.subtreeMu.Unlock()
-	a.publish("agent", "lazy-loaded subtree memory for "+path)
-}
-
-func (a *Agent) renderSubtrees() string {
-	a.subtreeMu.Lock()
-	defer a.subtreeMu.Unlock()
-	var b strings.Builder
-	for _, files := range a.subtrees {
-		for _, f := range files {
-			b.WriteString("<!-- subtree: " + f.Path + " -->\n" + f.Content + "\n\n")
+	if len(files) == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := a.stateLocked(sessionID)
+	if st.subtrees == nil {
+		st.subtrees = map[string]afercontext.MemoryFile{}
+	}
+	for _, f := range files {
+		if key := memoryKey(f.Path); key != "" {
+			if _, ok := st.subtrees[key]; !ok {
+				st.subtrees[key] = f
+			}
 		}
 	}
-	return strings.TrimSpace(b.String())
+}
+
+// subtreeContext renders the subtree memory discovered since the last call
+// that is not already in history or root memory, then clears the pending
+// set. history is the request history (messages since the last compaction),
+// so memory a compaction dropped is delivered again on the next touch.
+func (a *Agent) subtreeContext(sessionID string, history []schema.Message, rootMemory map[string]bool, budget int) string {
+	a.mu.Lock()
+	st := a.stateLocked(sessionID)
+	pending := st.subtrees
+	st.subtrees = nil
+	a.mu.Unlock()
+	if len(pending) == 0 {
+		return ""
+	}
+	delivered := deliveredSubtrees(history)
+	var files []afercontext.MemoryFile
+	for key, f := range pending {
+		if !delivered[key] && !rootMemory[key] && strings.TrimSpace(f.Content) != "" {
+			files = append(files, f)
+		}
+	}
+	if len(files) == 0 {
+		return ""
+	}
+	// Root-most first, then by path: parallel tool calls touch files in any
+	// order, but the stored text must not depend on it.
+	sort.Slice(files, func(i, j int) bool {
+		di, dj := pathDepth(files[i].Path), pathDepth(files[j].Path)
+		if di != dj {
+			return di < dj
+		}
+		return files[i].Path < files[j].Path
+	})
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = f.Path
+		files[i].Source = "subtree"
+	}
+	a.publish("agent", "loaded subtree memory: "+strings.Join(names, ", "))
+	return "[Directory instructions: memory files for directories the tools above touched. Follow them for work in those directories.]\n\n" +
+		afercontext.Render(files, budget)
+}
+
+// deliveredSubtrees returns the memory keys of subtree files already present
+// in history's context parts.
+func deliveredSubtrees(history []schema.Message) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range history {
+		if m.Role != schema.RoleUser {
+			continue
+		}
+		for _, p := range m.Parts {
+			if p.Type != schema.PartContext || !strings.Contains(p.Text, subtreeMarker) {
+				continue
+			}
+			for _, line := range strings.Split(p.Text, "\n") {
+				if rest, ok := strings.CutPrefix(line, subtreeMarker); ok {
+					if path, ok := strings.CutSuffix(strings.TrimRight(rest, "\r"), " -->"); ok {
+						out[memoryKey(path)] = true
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// memoryKey normalizes a memory file path for de-duplication; Windows paths
+// are case-insensitive.
+func memoryKey(p string) string {
+	if p == "" {
+		return ""
+	}
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+func pathDepth(p string) int {
+	return strings.Count(filepath.ToSlash(p), "/")
 }
 
 // --- round-denied coordination (serialized with AskFn) ---

@@ -49,11 +49,11 @@ func TestParseJSONCTrailingCommaObject(t *testing.T) {
 
 func TestNumberParsing(t *testing.T) {
 	cases := map[string]float64{
-		`{"n": 0}`:        0,
-		`{"n": -1.5}`:     -1.5,
-		`{"n": 1.25e3}`:   1250,
-		`{"n": -2e-2}`:    -0.02,
-		`{"n": 42}`:       42,
+		`{"n": 0}`:      0,
+		`{"n": -1.5}`:   -1.5,
+		`{"n": 1.25e3}`: 1250,
+		`{"n": -2e-2}`:  -0.02,
+		`{"n": 42}`:     42,
 	}
 	for src, want := range cases {
 		n, err := ParseJSONC(src)
@@ -79,6 +79,20 @@ func TestCostMath(t *testing.T) {
 	want2 := 3*1.25 + 3*0.10
 	if got := u2.ComputeCost(p); math.Abs(got-want2) > 1e-9 {
 		t.Errorf("cache cost = %v want %v", got, want2)
+	}
+}
+
+func TestUnknownPricingPreservesTokenAccounting(t *testing.T) {
+	price := ModelPrice{Input: 3, Output: 15, PricingUnknown: true}
+	usage := Usage{Input: 100, Output: 50, CacheRead: 40, CacheCreation: 20, PricingUnknown: true}
+	if got := usage.ComputeCost(price); got != 0 {
+		t.Fatalf("unverified pricing contributed %v to the known cost", got)
+	}
+	if got := usage.ContextTokens(); got != 160 {
+		t.Fatalf("context tokens = %d, want 160", got)
+	}
+	if got := usage.ComputeCost(ModelPrice{}); got != 0 {
+		t.Fatalf("verified free model cost = %v", got)
 	}
 }
 

@@ -145,5 +145,11 @@ ALTER TABLE sessions ADD COLUMN harness_version TEXT NOT NULL DEFAULT '';
 ALTER TABLE session_turns ADD COLUMN harness_version TEXT NOT NULL DEFAULT '';
 `,
 		},
+		migration{
+			name: "0009_pricing_unknown",
+			sql: `
+ALTER TABLE sessions ADD COLUMN pricing_unknown INTEGER NOT NULL DEFAULT 0;
+`,
+		},
 	)
 }

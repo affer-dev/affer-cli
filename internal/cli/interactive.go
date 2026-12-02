@@ -13,6 +13,7 @@ import (
 // config into internal/tui.RunInteractive.
 func (c *CLI) cmdTUI(args []string) int {
 	var sessionID string
+	var prompt []string
 	var continueLast, ephemeral bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -33,11 +34,16 @@ func (c *CLI) cmdTUI(args []string) int {
 				fmt.Fprintf(c.err(), "affer tui: unknown flag %q\n", a)
 				return ExitUsage
 			}
+			prompt = append(prompt, a)
 		}
 	}
 	cfg, err := c.loadConfig()
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	cfg, ok := c.ensureFolderTrust(cfg)
+	if !ok {
 		return ExitError
 	}
 	if continueLast && sessionID == "" {
@@ -53,10 +59,11 @@ func (c *CLI) cmdTUI(args []string) int {
 		cfg = &cp
 	}
 	opts := tui.Options{
-		Config:    cfg,
-		DataDir:   c.DataDir,
-		SessionID: sessionID,
-		Ephemeral: ephemeral,
+		Config:        cfg,
+		DataDir:       c.DataDir,
+		SessionID:     sessionID,
+		Ephemeral:     ephemeral,
+		InitialPrompt: strings.Join(prompt, " "),
 	}
 	if err := tui.RunInteractive(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "affer: %v\n", err)

@@ -116,17 +116,47 @@ func (m *Manager) GetDiagnostics(path string) string {
 	sort.Strings(names)
 
 	type entry struct {
-		server   string
-		path     string
-		severity int
-		text     string
+		server       string
+		path         string
+		severity     int
+		text         string
+		line, column int
 	}
 	byPath := map[string][]entry{}
+	var pending []string
+	selectedPath := ""
+	if path != "" {
+		selectedPath = NormalizeToRel(m.root, path)
+	}
 	for _, name := range names {
 		c := conns[name]
-		for rel, diags := range c.AllDiagnostics() {
+		diagnostics, statuses := c.diagnosticSnapshot()
+		if path != "" {
+			if _, ok := statuses[selectedPath]; !ok {
+				pending = append(pending, fmt.Sprintf("<diagnostic_status server=\"%s\" path=\"%s\">No diagnostic recheck received for this file; its state is unknown.</diagnostic_status>\n", xmlEscape(name), xmlEscape(selectedPath)))
+			}
+		} else if len(statuses) == 0 {
+			pending = append(pending, fmt.Sprintf("<diagnostic_status server=\"%s\">No diagnostic results received; project state is unknown.</diagnostic_status>\n", xmlEscape(name)))
+		}
+		var statusPaths []string
+		for rel := range statuses {
+			statusPaths = append(statusPaths, rel)
+		}
+		sort.Strings(statusPaths)
+		for _, rel := range statusPaths {
+			s := statuses[rel]
+			if s.fresh || path != "" && rel != selectedPath {
+				continue
+			}
+			message := fmt.Sprintf("Awaiting diagnostic recheck for document version %d; do not infer that the file is error-free.", s.version)
+			if s.received {
+				message = fmt.Sprintf("Unversioned diagnostics received for document version %d; freshness is unverified. Recheck before inferring that the file is error-free.", s.version)
+			}
+			pending = append(pending, fmt.Sprintf("<diagnostic_status server=\"%s\" path=\"%s\">%s</diagnostic_status>\n", xmlEscape(name), xmlEscape(rel), message))
+		}
+		for rel, diags := range diagnostics {
 			for _, d := range diags {
-				byPath[rel] = append(byPath[rel], entry{name, rel, d.Severity, d.Message})
+				byPath[rel] = append(byPath[rel], entry{name, rel, d.Severity, d.Message, d.Range.Start.Line + 1, d.Range.Start.Character + 1})
 			}
 		}
 	}
@@ -139,16 +169,27 @@ func (m *Manager) GetDiagnostics(path string) string {
 	sort.Strings(allPaths)
 
 	var b strings.Builder
+	if len(conns) == 0 {
+		pending = append(pending, "<diagnostic_status>No language servers are connected; diagnostic state is unknown.</diagnostic_status>\n")
+	}
+	for _, status := range pending {
+		b.WriteString(status)
+	}
 	total := 0
 
-	// file_diagnostics for the requested path (if any)
+	// Include actionable locations and messages for the requested file, or
+	// every affected file when inspecting the whole project.
 	fileTotal := 0
+	selected := allPaths
 	if path != "" {
 		rel := NormalizeToRel(m.root, path)
+		selected = []string{rel}
+	}
+	for _, rel := range selected {
 		if entries, ok := byPath[rel]; ok {
 			for _, e := range entries {
-				fmt.Fprintf(&b, "<file_diagnostics>\n<path>%s</path>\n<severity>%s</severity>\n<text>%s</text>\n</file_diagnostics>\n",
-					xmlEscape(e.path), severityName(e.severity), xmlEscape(e.text))
+				fmt.Fprintf(&b, "<file_diagnostics>\n<path>%s</path>\n<line>%d</line>\n<column>%d</column>\n<severity>%s</severity>\n<text>%s</text>\n</file_diagnostics>\n",
+					xmlEscape(e.path), e.line, e.column, severityName(e.severity), xmlEscape(e.text))
 			}
 			fileTotal = len(entries)
 		}
@@ -156,11 +197,15 @@ func (m *Manager) GetDiagnostics(path string) string {
 
 	b.WriteString("<project_diagnostics>\n")
 	if len(allPaths) == 0 {
-		b.WriteString("(no diagnostics)\n")
+		if len(pending) > 0 {
+			b.WriteString("(no verified current diagnostics available)\n")
+		} else {
+			b.WriteString("(no diagnostics)\n")
+		}
 	} else {
 		for _, p := range allPaths {
 			n := len(byPath[p])
-			fmt.Fprintf(&b, "<file path=%q count=\"%d\"/>\n", p, n)
+			fmt.Fprintf(&b, "<file path=\"%s\" count=\"%d\"/>\n", xmlEscape(p), n)
 		}
 	}
 	b.WriteString("</project_diagnostics>\n")
@@ -173,8 +218,12 @@ func (m *Manager) GetDiagnostics(path string) string {
 		total = fileTotal
 	}
 
-	fmt.Fprintf(&b, "<diagnostic_summary>%d diagnostic(s)%s</diagnostic_summary>\n",
-		total, diagScope(path))
+	statusNote := ""
+	if len(pending) > 0 {
+		statusNote = "; recheck pending or unverified"
+	}
+	fmt.Fprintf(&b, "<diagnostic_summary>%d diagnostic(s)%s%s</diagnostic_summary>\n",
+		total, diagScope(path), statusNote)
 	return b.String()
 }
 

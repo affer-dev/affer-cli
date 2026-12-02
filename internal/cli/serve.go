@@ -54,7 +54,7 @@ func (c *CLI) cmdServe(args []string) int {
 
 	root := projectDir()
 	model := c.resolveModel(cfg, "", st)
-	perm := buildPermissionEngine(cfg, nil)
+	perm := buildPermissionEngine(cfg, nil, root)
 	bus := eventbus.NewBus()
 	defer bus.Close()
 	if c.telemetry == nil {
@@ -62,6 +62,7 @@ func (c *CLI) cmdServe(args []string) int {
 	}
 	tel := c.telemetry
 	registry := tools.NewRegistry()
+	registerTaskProfiles(registry, root)
 	ctx := context.Background()
 	mcpClient := startMCPServers(ctx, cfg, "", registry)
 	if mcpClient != nil {
@@ -90,7 +91,9 @@ func (c *CLI) cmdServe(args []string) int {
 	ag := agent.New(agent.Options{
 		Model:             model,
 		TitleModel:        cfg.Agents["title"].Model.String(),
-		System:            "You are affer, a coding assistant running in HTTP server mode.",
+		SystemAppend:      "You are running in HTTP server mode.",
+		MaxTokens:         cfg.AgentTuning("main").MaxTokens,
+		ReasoningEffort:   cfg.AgentTuning("main").ReasoningEffort,
 		HarnessLoader:     func() *harness.Spec { return harness.LoadForProject(root) },
 		ProjectDir:        root,
 		Store:             st,
@@ -111,10 +114,11 @@ func (c *CLI) cmdServe(args []string) int {
 			_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
 			lspOnWriteFn(lspMgr)(p)
 		},
-		Task:           makeTaskFn(root, model, st, bus, perm, registry, resolver, tel),
-		TaskWithParent: makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, tel),
-		Telemetry:      tel,
-		SessionKind:    "serve",
+		Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
+		TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
+		TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
+		Telemetry:       tel,
+		SessionKind:     "serve",
 		AskPermission: func(call permissions.ToolCall, preview string) (permissions.Tier, error) {
 			return permissions.TierDeny, server.ErrPermissionRequired
 		},

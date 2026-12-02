@@ -73,18 +73,18 @@ func (s *Store) CreateSession(sess *schema.Session) (*schema.Session, error) {
 	if _, err := s.db.Exec(`INSERT INTO sessions(
 		id, parent_id, title, project_dir, time_created, time_updated,
 		parent_session_id, summary_message_id, model,
-		prompt_tokens, completion_tokens, cache_read_tokens, cost, finished_at,
+		prompt_tokens, completion_tokens, cache_read_tokens, cost, pricing_unknown, finished_at,
 		todos_json, last_input_tokens,
 		session_id, forked_from_id, rollout_path, history_mode,
 		source, originator, cli_version, first_user_message, preview,
 		archived, archived_at, is_pinned, recency_at,
 		git_branch, git_sha, agent_role, agent_nickname, agent_depth, ephemeral,
 		permission_mode, session_allowed_tools, harness_version)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		sess.ID, nullString(sess.ParentID), sess.Title, sess.ProjectDir,
 		sess.TimeCreated, sess.TimeUpdated,
 		nullString(sess.ParentSessionID), nullString(sess.SummaryMessageID), nullString(sess.Model),
-		sess.PromptTokens, sess.CompletionTokens, sess.CacheReadTokens, sess.Cost,
+		sess.PromptTokens, sess.CompletionTokens, sess.CacheReadTokens, sess.Cost, boolInt(sess.PricingUnknown),
 		nullInt64(sess.FinishedAt), nullString(sess.TodosJSON), sess.LastInputTokens,
 		sess.SessionID, sess.ForkedFromID, sess.RolloutPath, sess.HistoryMode,
 		sess.Source, sess.Originator, sess.CLIVersion, sess.FirstUserMessage, sess.Preview,
@@ -632,17 +632,17 @@ func (s *Store) ForkSession(srcID, newID, newTitle string) error {
 	if _, err := tx.Exec(`INSERT INTO sessions(
 			id, parent_id, title, project_dir, time_created, time_updated,
 			parent_session_id, summary_message_id, model,
-			prompt_tokens, completion_tokens, cache_read_tokens, cost, finished_at,
+			prompt_tokens, completion_tokens, cache_read_tokens, cost, pricing_unknown, finished_at,
 			todos_json, last_input_tokens,
 			session_id, forked_from_id, rollout_path, history_mode,
 			source, originator, cli_version, first_user_message, preview,
 			archived, archived_at, is_pinned, recency_at,
 			git_branch, git_sha, agent_role, agent_nickname, agent_depth, ephemeral,
 			permission_mode, session_allowed_tools, harness_version)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		newID, src.ID, newTitle, src.ProjectDir, src.TimeUpdated, src.TimeUpdated,
 		src.ID, nil, src.Model,
-		0, 0, 0, 0.0, nil,
+		0, 0, 0, 0.0, boolInt(src.PricingUnknown), nil,
 		nullString(src.TodosJSON), src.LastInputTokens,
 		rootID, src.ID, newRolloutPath, "paginated",
 		src.Source, src.Originator, src.CLIVersion, src.FirstUserMessage, src.Preview,
@@ -756,4 +756,11 @@ func nullInt64(n int64) any {
 		return nil
 	}
 	return n
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }

@@ -3,16 +3,19 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func pythonBinary() string {
@@ -226,24 +229,256 @@ func TestConnectAllBudget(t *testing.T) {
 }
 
 func TestTruncateLongOutput(t *testing.T) {
-	if got := truncateForTest(); !strings.Contains(got, "truncated") {
-		t.Errorf("truncation marker missing")
+	conn := httpFixture(t, "long", func(method string, params map[string]any) any {
+		return map[string]any{"content": []any{map[string]any{"type": "text", "text": strings.Repeat("界", maxTruncate/3+100)}}}
+	})
+	got, err := conn.CallTool(context.Background(), "long", nil)
+	if err != nil || !strings.Contains(got, "truncated") || len(got) > maxTruncate || !utf8.ValidString(got) {
+		t.Fatalf("invalid bounded result: bytes=%d valid=%v err=%v", len(got), utf8.ValidString(got), err)
 	}
 }
 
-func truncateForTest() string {
-	long := make([]byte, 40_000)
-	for i := range long {
-		long[i] = 'x'
+func httpFixture(t *testing.T, name string, handler func(string, map[string]any) any) *Conn {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     *int64         `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		var result any
+		switch req.Method {
+		case "initialize":
+			result = map[string]any{"capabilities": map[string]any{"prompts": map[string]any{}}}
+		default:
+			result = handler(req.Method, req.Params)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": *req.ID, "result": result})
+	}))
+	t.Cleanup(srv.Close)
+	conn, err := Connect(context.Background(), ServerConfig{Name: name, Transport: "http", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
 	}
-	c := &Conn{}
-	_ = c
-	// reuse the same logic via CallTool against a fixture is heavy; test helper:
-	text := string(long)
-	if len(text) > maxTruncate {
-		text = text[:maxTruncate*2/3] + "\n[... truncated ...]\n" + text[len(text)-maxTruncate/3:]
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+func TestDiscoveryPaginationStableNamesAndRouting(t *testing.T) {
+	long := strings.Repeat("tool", 30)
+	conn := httpFixture(t, "odd.server/name", func(method string, params map[string]any) any {
+		switch method {
+		case "tools/list":
+			if params["cursor"] == "tools-next" {
+				return map[string]any{"tools": []any{map[string]any{"name": "a_b"}, map[string]any{"name": long}}}
+			}
+			return map[string]any{"tools": []any{map[string]any{"name": "z"}, map[string]any{"name": "a.b"}}, "nextCursor": "tools-next"}
+		case "prompts/list":
+			if params["cursor"] == "prompts-next" {
+				return map[string]any{"prompts": []any{map[string]any{"name": "a"}}}
+			}
+			return map[string]any{"prompts": []any{map[string]any{"name": "z"}}, "nextCursor": "prompts-next"}
+		default:
+			return map[string]any{"content": []any{map[string]any{"type": "text", "text": params["name"]}}}
+		}
+	})
+	client := NewClient()
+	client.conns[conn.cfg.Name] = conn
+	if len(client.Tools()) != 4 || len(conn.Prompts()) != 2 || conn.Prompts()[0].Name != "a" {
+		t.Fatalf("incomplete discovery: %+v / %+v", client.Tools(), conn.Prompts())
 	}
-	return text
+	valid := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	names := map[string]bool{}
+	for i, tool := range client.Tools() {
+		if !valid.MatchString(tool.Name) || names[tool.Name] {
+			t.Fatalf("invalid or repeated tool name %q", tool.Name)
+		}
+		names[tool.Name] = true
+		if i > 0 && conn.Tools()[i-1].OriginalName > tool.OriginalName {
+			t.Fatal("tool order is not stable")
+		}
+		out, err := client.CallTool(context.Background(), tool.Name, nil)
+		if err != nil || out != tool.OriginalName {
+			t.Fatalf("wrong routing for %q: %q %v", tool.Name, out, err)
+		}
+	}
+}
+
+func TestCrossServerToolNameCollision(t *testing.T) {
+	client := NewClient()
+	for _, pair := range [][2]string{{"a__b", "c"}, {"a", "b__c"}} {
+		name, original := pair[0], pair[1]
+		client.conns[name] = httpFixture(t, name, func(method string, params map[string]any) any {
+			if method == "tools/list" {
+				return map[string]any{"tools": []any{map[string]any{"name": original}}}
+			}
+			return map[string]any{"content": []any{map[string]any{"type": "text", "text": name + "/" + original}}}
+		})
+	}
+	tools := client.Tools()
+	if len(tools) != 2 || tools[0].Name == tools[1].Name {
+		t.Fatalf("collision unresolved: %+v", tools)
+	}
+	for _, tool := range tools {
+		out, err := client.CallTool(context.Background(), tool.Name, nil)
+		if err != nil || out != tool.Server+"/"+tool.OriginalName {
+			t.Fatalf("collision routed incorrectly: %q %v", out, err)
+		}
+	}
+}
+
+func TestListCursorCycleFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     *int64 `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		result := map[string]any{}
+		if req.Method == "tools/list" {
+			result["nextCursor"] = "same"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": *req.ID, "result": result})
+	}))
+	defer srv.Close()
+	_, err := Connect(context.Background(), ServerConfig{Transport: "http", URL: srv.URL})
+	if err == nil || !strings.Contains(err.Error(), "repeated cursor") {
+		t.Fatalf("cycle not rejected: %v", err)
+	}
+}
+
+func TestMultimodalToolContent(t *testing.T) {
+	conn := httpFixture(t, "content", func(method string, params map[string]any) any {
+		if method != "tools/call" {
+			return map[string]any{}
+		}
+		return map[string]any{"isError": true, "content": []any{
+			map[string]any{"type": "text", "text": "first"},
+			map[string]any{"type": "text", "text": "second"},
+			map[string]any{"type": "image", "mimeType": "image/png", "data": "aGVsbG8="},
+			map[string]any{"type": "resource", "resource": map[string]any{"uri": "file:///notes", "text": "resource text"}},
+			map[string]any{"type": "resource_link", "name": "next", "uri": "https://example.invalid/next"},
+		}, "structuredContent": map[string]any{"answer": 42}}
+	})
+	result, err := conn.CallToolResult(context.Background(), "content", nil)
+	if err == nil || !result.IsError || len(result.Content) != 5 || result.Content[2].Data != "aGVsbG8=" {
+		t.Fatalf("lost multimodal/error content: %+v %v", result, err)
+	}
+	text := result.Text()
+	for _, want := range []string{"first\n\nsecond", "resource text", "image/png", "https://example.invalid/next", `"answer":42`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in %s", want, text)
+		}
+	}
+	if strings.Contains(text, "aGVsbG8=") {
+		t.Fatal("base64 injected into text")
+	}
+}
+
+func TestCancellationNotifiesServerAndClearsPending(t *testing.T) {
+	notified := make(chan int64, 1)
+	started := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     *int64         `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "notifications/cancelled" {
+			notified <- int64(req.Params["requestId"].(float64))
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if req.ID == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if req.Method == "tools/call" {
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": *req.ID, "result": map[string]any{}})
+	}))
+	defer srv.Close()
+	conn, err := Connect(context.Background(), ServerConfig{Transport: "http", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := conn.CallTool(ctx, "slow", nil); done <- err }()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancellation lost: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("call did not cancel")
+	}
+	select {
+	case id := <-notified:
+		if id <= 0 {
+			t.Fatal("missing cancellation request ID")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("server not notified")
+	}
+	conn.pendMu.Lock()
+	n := len(conn.pending)
+	conn.pendMu.Unlock()
+	if n != 0 {
+		t.Fatalf("leaked %d pending calls", n)
+	}
+}
+
+func TestStdioEOFIncludesStderrAndRejectsFutureCalls(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "crash.py")
+	err := os.WriteFile(script, []byte(`import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if 'id' not in r: continue
+ if r['method']=='tools/call':
+  sys.stderr.write('x'*5000+' CRASH_MARKER\n');sys.stderr.flush();sys.exit(3)
+ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':{}}),flush=True)
+`), 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := Connect(context.Background(), ServerConfig{Name: "crash", Command: pythonBinary(), Args: []string{script}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err = conn.CallTool(ctx, "crash", nil)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "CRASH_MARKER") || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("call %d hid crash or waited for timeout: %v", i, err)
+		}
+	}
+	if len(conn.stderr.String(false)) > stderrTailBytes {
+		t.Fatal("stderr tail unbounded")
+	}
 }
 
 func TestHTTPTransportPromptsDiscoveryAndGet(t *testing.T) {

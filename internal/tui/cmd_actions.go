@@ -158,8 +158,14 @@ func (a *App) DoctorSummary() string {
 
 // InitProjectFile scaffolds a tailored AFFER.md in the project root by
 // inspecting project manifests and top-level layout.
+// Forced regeneration backs up existing guidance first.
 func (a *App) InitProjectFile(force bool) (string, error) {
 	target := filepath.Join(a.Root, "AFFER.md")
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("refusing to replace a symlink at %s", target)
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
 	if !force {
 		if _, err := os.Stat(target); err == nil {
 			return fmt.Sprintf("AFFER.md already exists at %s (run `/init --force` to regenerate)", target), nil
@@ -224,10 +230,75 @@ func (a *App) InitProjectFile(force bool) (string, error) {
 	b.WriteString("- Keep changes minimal, well-tested, and consistent with existing code style.\n")
 	b.WriteString("- Run tests after modifying logic and verify edge cases.\n")
 
-	if err := os.WriteFile(target, []byte(b.String()), 0o644); err != nil {
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	var backup string
+	if force {
+		var err error
+		backup, err = backupProjectInstructions(target)
+		if err != nil {
+			return "", fmt.Errorf("back up %s before regenerating: %w", target, err)
+		}
+		if backup != "" {
+			flags = os.O_WRONLY | os.O_TRUNC
+		}
+	}
+	f, err := os.OpenFile(target, flags, 0o644)
+	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("created %s (stack: %s)", target, strings.Join(stack, ", ")), nil
+	_, writeErr := f.WriteString(b.String())
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	msg := fmt.Sprintf("created %s (stack: %s)", target, strings.Join(stack, ", "))
+	if backup != "" {
+		msg += fmt.Sprintf("; backed up existing instructions to %s", backup)
+	}
+	return msg, nil
+}
+
+// backupProjectInstructions saves existing guidance without replacing any backup.
+func backupProjectInstructions(target string) (string, error) {
+	data, err := os.ReadFile(target)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for n := 0; ; n++ {
+		backup := target + ".bak"
+		if n > 0 {
+			backup = fmt.Sprintf("%s.bak.%d", target, n)
+		}
+		f, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			// Windows can report an existing directory as a different error.
+			if _, statErr := os.Lstat(backup); statErr == nil {
+				continue
+			}
+			return "", err
+		}
+		_, err = f.Write(data)
+		if err == nil {
+			err = f.Sync()
+		}
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = os.Remove(backup)
+			return "", err
+		}
+		return backup, nil
+	}
 }
 
 // RewindPoint represents a restorable turn or file checkpoint for /rewind.

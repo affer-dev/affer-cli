@@ -23,7 +23,10 @@ func newOpenAIProvider(cfg ProviderConfig) *openaiProvider {
 
 // Chat streams one openai-compatible /chat/completions completion.
 func (p *openaiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	price := p.cfg.Models[req.Model]
+	price, priced := p.cfg.Models[req.Model]
+	if !priced {
+		price.PricingUnknown = true
+	}
 
 	maxTok, errEv := p.precheck(req, price)
 	ch := make(chan schema.AiEvent, maxStreamEventSize)
@@ -228,6 +231,7 @@ func (st *openaiStream) handle(payload string) bool {
 		st.usage.Input = in
 		st.usage.CacheRead = cached
 		st.usage.Output = chunk.Usage.CompletionTokens
+		st.usage.PricingUnknown = st.price.PricingUnknown
 		u := st.usage
 		u.Cost = u.ComputeCost(st.price)
 		sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "usage", Usage: &u})
@@ -398,6 +402,20 @@ func (p *openaiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 		"stream":         true,
 		"stream_options": map[string]any{"include_usage": true},
 	}
+	if p.cfg.Name == "openai" && req.CacheKey != "" {
+		body["prompt_cache_key"] = req.CacheKey
+	}
+	if p.cfg.Name == "openrouter" && strings.HasPrefix(strings.ToLower(req.Model), "anthropic/claude") {
+		// OpenRouter forwards this automatic cache breakpoint to Anthropic.
+		body["cache_control"] = map[string]any{"type": "ephemeral"}
+	}
+	if effort := openAIReasoningEffort(p.cfg.Name, req.Model, req.ReasoningEffort); effort != "" {
+		if p.cfg.Name == "openrouter" {
+			body["reasoning"] = map[string]any{"effort": effort}
+		} else {
+			body["reasoning_effort"] = effort
+		}
+	}
 
 	var wireMsgs []map[string]any
 	if req.System != "" {
@@ -412,7 +430,7 @@ func (p *openaiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 			var toolCalls []map[string]any
 			for _, part := range m.Parts {
 				switch part.Type {
-				case schema.PartText:
+				case schema.PartText, schema.PartContext:
 					text.WriteString(part.Text)
 				case schema.PartToolCall:
 					toolCalls = append(toolCalls, map[string]any{
@@ -439,7 +457,7 @@ func (p *openaiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 			hasToolResult := false
 			for _, part := range m.Parts {
 				switch part.Type {
-				case schema.PartText:
+				case schema.PartText, schema.PartContext:
 					plain.WriteString(part.Text)
 					textParts = append(textParts, map[string]any{"type": "text", "text": part.Text})
 				case schema.PartToolResult:
@@ -450,6 +468,11 @@ func (p *openaiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 						"content":      capReplay(part.Output),
 					})
 				case schema.PartAttachment:
+					if strings.HasPrefix(part.Mime, "text/") {
+						hasImage = true
+						textParts = append(textParts, map[string]any{"type": "text", "text": "[Attached file: " + part.Path + "]\n" + part.Text})
+						continue
+					}
 					data, err := os.ReadFile(part.Path)
 					if err != nil {
 						return nil, err

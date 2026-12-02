@@ -9,6 +9,10 @@ import (
 	"strings"
 )
 
+// DefaultMaxRounds leaves enough room for substantial research while keeping
+// an explicit bound. Named profiles may choose their own positive limit.
+const DefaultMaxRounds = 50
+
 // Definition is one agent profile parsed from frontmatter + body.
 type Definition struct {
 	Name        string   `json:"name"`
@@ -26,8 +30,8 @@ func Builtin() Definition {
 	return Definition{
 		Name:        "task",
 		Description: "General-purpose subagent for research and multi-step read-only tasks.",
-		Tools:       []string{"read", "glob", "grep", "ls", "todo", "bash_output"},
-		MaxRounds:   10,
+		Tools:       []string{"read", "glob", "grep", "ls", "todo"},
+		MaxRounds:   DefaultMaxRounds,
 		Source:      "builtin",
 	}
 }
@@ -93,13 +97,11 @@ func parseContent(text, source string) *Definition {
 		Model:       meta["model"],
 		System:      strings.TrimSpace(body),
 		Source:      source,
+		MaxRounds:   DefaultMaxRounds,
 	}
 	if v, ok := meta["maxRounds"]; ok {
 		var n int
 		fmt.Sscanf(v, "%d", &n)
-		if n > 10 {
-			n = 10
-		}
 		if n > 0 {
 			d.MaxRounds = n
 		}
@@ -162,9 +164,6 @@ func Get(userDir, projectDir, name string) (*Definition, bool) {
 func Save(dir string, d Definition) error {
 	if err := validateAgentName(d.Name); err != nil {
 		return err
-	}
-	if d.MaxRounds > 10 {
-		d.MaxRounds = 10
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

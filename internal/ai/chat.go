@@ -42,7 +42,7 @@ var (
 	streamWaitNoticeAfter   = 4 * time.Second
 )
 
-var newHTTPClient = func() *http.Client {
+var sharedHTTPClient = func() *http.Client {
 	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -56,7 +56,10 @@ var newHTTPClient = func() *http.Client {
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
 	return &http.Client{Transport: tr}
-}
+}()
+
+// Share the connection pool across requests and provider instances.
+var newHTTPClient = func() *http.Client { return sharedHTTPClient }
 
 func (b *baseProvider) hasAuthHeader() bool {
 	for k, v := range b.cfg.Headers {
@@ -129,7 +132,12 @@ func estimateInputTokens(req ChatRequest) int {
 	n := len(req.System)
 	for _, m := range req.Messages {
 		for _, p := range m.Parts {
-			n += len(p.Text) + len(p.Output) + len(p.InvalidArgs)
+			n += len(p.Text) + len(p.InvalidArgs)
+			if p.Type == schema.PartToolResult {
+				n += len(capReplay(p.Output))
+			} else {
+				n += len(p.Output)
+			}
 			if p.Args != nil {
 				if b, err := json.Marshal(p.Args); err == nil {
 					n += len(b)

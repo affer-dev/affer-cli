@@ -10,27 +10,62 @@ import (
 // AddUsage increments the session's cumulative token and cost counters.
 // When updateLastInput is true, last_input_tokens is overwritten with
 // the prompt count; otherwise it is left untouched.
-func (s *Store) AddUsage(sessionID string, prompt, completion, cacheRead int64, cost float64, updateLastInput bool) error {
+func (s *Store) AddUsage(sessionID string, prompt, completion, cacheRead int64, cost float64, updateLastInput bool, cacheCreation ...int64) error {
+	var cacheWrite int64
+	if len(cacheCreation) > 0 {
+		cacheWrite = cacheCreation[0]
+	}
+	return s.AddUsageRecord(sessionID, schema.Usage{
+		Input:         int(prompt),
+		Output:        int(completion),
+		CacheRead:     int(cacheRead),
+		CacheCreation: int(cacheWrite),
+		Cost:          cost,
+	}, updateLastInput)
+}
+
+// AddUsageRecord atomically adds one usage record to a session. PricingUnknown
+// is sticky: once any round has unverified pricing, the session remains marked
+// uncertain even when later rounds have known rates. When updateLastInput is
+// true, last_input_tokens is replaced with the record's full context size.
+func (s *Store) AddUsageRecord(sessionID string, usage schema.Usage, updateLastInput bool) error {
+	if s == nil || sessionID == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: add usage: %w", err)
+	}
+	defer tx.Rollback()
+	unknown := 0
+	if usage.PricingUnknown {
+		unknown = 1
+	}
 	if updateLastInput {
-		_, err := s.db.Exec(`UPDATE sessions SET
+		_, err = tx.Exec(`UPDATE sessions SET
 			prompt_tokens = prompt_tokens + ?,
 			completion_tokens = completion_tokens + ?,
 			cache_read_tokens = cache_read_tokens + ?,
 			cost = cost + ?,
+			pricing_unknown = CASE WHEN pricing_unknown != 0 OR ? != 0 THEN 1 ELSE 0 END,
 			last_input_tokens = ?
-			WHERE id = ?`, prompt, completion, cacheRead, cost, prompt, sessionID)
-		if err != nil {
-			return fmt.Errorf("store: add usage: %w", err)
-		}
-		return nil
+			WHERE id = ?`,
+			usage.Input, usage.Output, usage.CacheRead, usage.Cost, unknown,
+			usage.ContextTokens(), sessionID)
+	} else {
+		_, err = tx.Exec(`UPDATE sessions SET
+			prompt_tokens = prompt_tokens + ?,
+			completion_tokens = completion_tokens + ?,
+			cache_read_tokens = cache_read_tokens + ?,
+			cost = cost + ?,
+			pricing_unknown = CASE WHEN pricing_unknown != 0 OR ? != 0 THEN 1 ELSE 0 END
+			WHERE id = ?`,
+			usage.Input, usage.Output, usage.CacheRead, usage.Cost, unknown, sessionID)
 	}
-	_, err := s.db.Exec(`UPDATE sessions SET
-		prompt_tokens = prompt_tokens + ?,
-		completion_tokens = completion_tokens + ?,
-		cache_read_tokens = cache_read_tokens + ?,
-		cost = cost + ?
-		WHERE id = ?`, prompt, completion, cacheRead, cost, sessionID)
 	if err != nil {
+		return fmt.Errorf("store: add usage: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("store: add usage: %w", err)
 	}
 	return nil

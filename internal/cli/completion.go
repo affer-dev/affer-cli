@@ -25,7 +25,7 @@ func (c *CLI) cmdCompletion(args []string) int {
 	return ExitOK
 }
 
-const afferCommands = "run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config telemetry doctor serve upgrade completion version help"
+const afferCommands = "run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config trust untrust telemetry doctor serve upgrade completion version help"
 
 const bashCompletion = `# affer bash completion
 _affer_completions() {
@@ -53,7 +53,7 @@ _affer_completions() {
     auth)
       COMPREPLY=( $(compgen -W "login logout status list" -- "$cur") ) ;;
     run)
-      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --dangerously-skip-permissions --config" -- "$cur") ) ;;
+      COMPREPLY=( $(compgen -W "--resume --fork --continue --last --ephemeral --name --session-id --print --quiet --usage --output-format --input-format --max-turns --model --permission-mode --image --dangerously-skip-permissions --config" -- "$cur") ) ;;
     resume)
       COMPREPLY=( $(compgen -W "--last --all --archived --print --model --json" -- "$cur") ) ;;
     fork)
@@ -73,7 +73,7 @@ const zshCompletion = `#compdef affer
 # affer zsh completion
 _affer() {
   local -a commands
-  commands=(run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config telemetry doctor serve upgrade completion version help)
+  commands=(run tui resume fork archive unarchive delete queue migrate-rollouts sessions rsi models mcp auth config trust untrust telemetry doctor serve upgrade completion version help)
   _arguments -C \
     '--config[extra config path]' \
     '--data-dir[override data directory]' \

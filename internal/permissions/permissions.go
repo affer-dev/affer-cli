@@ -2,14 +2,18 @@
 package permissions
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/bmatcuk/doublestar/v4"
 
+	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/tools"
 )
 
@@ -70,6 +74,10 @@ type Config struct {
 	BashAllow      []string        // bash prefix patterns considered safe
 	ToolModes      map[string]Mode // per-tool fallback mode
 	AdditionalDirs []string
+	// Root is the canonical project root. Path rules match both the canonical
+	// repo-relative and canonical absolute form, and resolved paths outside
+	// Root (and AdditionalDirs) require explicit approval.
+	Root string
 }
 
 // ToolCall describes what a tool wants to do.
@@ -84,6 +92,9 @@ type ToolCall struct {
 type Decision struct {
 	Tier   Tier
 	Reason string
+	// AllowedPaths grants only this call access through the tool-side
+	// workspace backstop. It must not be persisted as AdditionalDirs.
+	AllowedPaths []string
 }
 
 // Session holds in-memory session-scoped allows.
@@ -128,7 +139,7 @@ func (e *Engine) IsPlanMode() bool {
 
 // AddSessionAllow records a tool as allowed for the remainder of the session.
 func (e *Engine) AddSessionAllow(tool string) {
-	if e == nil || strings.TrimSpace(tool) == "" {
+	if e == nil || strings.TrimSpace(tool) == "" || strings.EqualFold(tool, "bash") || strings.EqualFold(tool, "run_shell") {
 		return
 	}
 	e.mu.Lock()
@@ -147,6 +158,9 @@ func (e *Engine) SetSessionAllowed(allowed []string) {
 	next := make(map[string]bool, len(allowed))
 	for _, t := range allowed {
 		if k := strings.ToLower(strings.TrimSpace(t)); k != "" {
+			if k == "bash" || k == "run_shell" {
+				continue
+			}
 			next[k] = true
 		}
 	}
@@ -194,6 +208,15 @@ var aliasMap = map[string]string{
 	"agent":           "task",
 	"askuserquestion": "ask",
 	"view":            "read",
+	"run_shell":       "bash",
+}
+
+func canonicalTool(tool string) string {
+	tool = strings.ToLower(strings.TrimSpace(tool))
+	if alias, ok := aliasMap[tool]; ok {
+		return alias
+	}
+	return tool
 }
 
 // parseRule splits `Tool(spec)` and applies case-insensitive aliases.
@@ -205,29 +228,139 @@ func parseRule(rule string) (tool, spec string) {
 	} else {
 		tool = strings.ToLower(rule)
 	}
-	if a, ok := aliasMap[tool]; ok {
-		tool = a
+	return canonicalTool(tool), spec
+}
+
+// matchEnv carries the canonical workspace roots used when evaluating path
+// rules.
+type matchEnv struct {
+	root    string
+	addDirs []string
+}
+
+func newMatchEnv(root string, addDirs []string) matchEnv {
+	env := matchEnv{}
+	if root != "" {
+		env.root = paths.CanonicalPath(root)
 	}
-	return tool, spec
+	for _, d := range addDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		env.addDirs = append(env.addDirs, paths.CanonicalPath(d))
+	}
+	return env
+}
+
+// pathForms returns every representation a path rule may legitimately match:
+// the cleaned input, the canonical absolute path, and the canonical
+// repo-relative path. Canonicalization resolves symlinks (and the nearest
+// existing ancestor for paths that do not exist yet), so ././.env,
+// dir/../.env, absolute paths and symlinked escapes all hit the same rule.
+func (m matchEnv) pathForms(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	forms := []string{filepath.ToSlash(filepath.Clean(raw))}
+	canon := tools.ResolvePath(m.root, raw)
+	canon = paths.CanonicalPath(canon)
+	forms = append(forms, filepath.ToSlash(canon))
+	if m.root != "" {
+		if rel, err := filepath.Rel(m.root, canon); err == nil && !isOutsideRel(rel) {
+			forms = append(forms, filepath.ToSlash(rel))
+		}
+	}
+	return forms
+}
+
+func (m matchEnv) globAny(pattern string, raws []string) bool {
+	for _, raw := range raws {
+		for _, form := range m.pathForms(raw) {
+			if globMatch(pattern, form) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isOutsideRel(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel)
+}
+
+// inside reports whether canonical p is inside canonical base.
+func inside(base, p string) bool {
+	rel, err := filepath.Rel(base, p)
+	return err == nil && !isOutsideRel(rel)
+}
+
+func (m matchEnv) allowsPath(canon string) bool {
+	if inside(m.root, canon) {
+		return true
+	}
+	for _, d := range m.addDirs {
+		if inside(d, canon) {
+			return true
+		}
+	}
+	return false
+}
+
+// boundaryPaths lists the path arguments a call touches.
+func boundaryPaths(call ToolCall) []string {
+	var out []string
+	if p := argStr(call.Args, "path"); p != "" {
+		out = append(out, p)
+	}
+	if strings.EqualFold(call.Tool, "patch") {
+		out = append(out, patchPathsForCall(call)...)
+	}
+	if canonicalTool(call.Tool) == "glob" {
+		if base, _ := tools.SplitAbsoluteGlob(argStr(call.Args, "pattern")); base != "" {
+			out = append(out, base)
+		}
+	}
+	return out
+}
+
+// outsidePaths returns every path argument that resolves outside the
+// workspace (Root plus AdditionalDirs).
+func (e *Engine) outsidePaths(call ToolCall, env matchEnv) []string {
+	if env.root == "" {
+		return nil
+	}
+	var outside []string
+	seen := map[string]bool{}
+	for _, raw := range boundaryPaths(call) {
+		canon := tools.ResolvePath(env.root, raw)
+		if canonicalTool(call.Tool) == "read" && tools.IsToolOutputFile(canon) {
+			continue
+		}
+		canon = paths.CanonicalPath(canon)
+		if !env.allowsPath(canon) && !seen[canon] {
+			outside = append(outside, canon)
+			seen[canon] = true
+		}
+	}
+	return outside
 }
 
 // matchRule reports whether a rule applies to the call and, when the rule
 // has a spec, whether the spec matched.
-func matchRule(ruleTool, ruleSpec string, call ToolCall) (applies bool, specMatched bool) {
-	callLower := strings.ToLower(call.Tool)
+func matchRule(env matchEnv, ruleTool, ruleSpec string, call ToolCall) (applies bool, specMatched bool) {
+	callLower := canonicalTool(call.Tool)
 	if ruleTool == strings.ToLower(strings.TrimSpace(call.Tool)) || ruleTool == callLower {
 		if ruleSpec == "" {
 			return true, true
 		}
-		return true, specMatches(ruleTool, ruleSpec, call)
+		return true, specMatches(env, ruleTool, ruleSpec, call)
 	}
 	// mcp__server prefix matching
-	if strings.HasPrefix(ruleTool, "mcp__") && strings.HasPrefix(callLower, ruleTool) {
+	if strings.HasPrefix(ruleTool, "mcp__") && strings.HasPrefix(callLower, strings.TrimSuffix(ruleTool, "__")+"__") {
 		return true, true
 	}
 	return false, false
 }
-
 func hasBashChain(cmd string) bool {
 	var inS, inD bool
 	for i := 0; i < len(cmd); i++ {
@@ -246,6 +379,108 @@ func hasBashChain(cmd string) bool {
 	return false
 }
 
+// bashDenyMatches reports whether any single command in a shell chain matches
+// a Bash(...) deny prefix. Deny rules must catch "echo ok && rm -rf /" even
+// though Allow rules deliberately refuse chained commands.
+func bashDenyMatches(prefix, cmd string) bool {
+	for _, argv := range tools.ShellInvocations(cmd) {
+		if bashPrefixMatches(prefix, strings.Join(argv, " ")) {
+			return true
+		}
+	}
+	return false
+}
+
+// shellNestedCommand returns the script passed to a shell -c flag or eval.
+func shellNestedCommand(seg string) string {
+	f := strings.Fields(seg)
+	if len(f) < 2 {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(f[0]))
+	switch base {
+	case "bash", "sh", "zsh", "dash", "ksh", "fish":
+		pos := len(f[0])
+		skipNext := false
+		for _, a := range f[1:] {
+			idx := strings.Index(seg[pos:], a)
+			if idx >= 0 {
+				pos += idx + len(a)
+			}
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if a == "--rcfile" || a == "--init-file" {
+				skipNext = true
+				continue
+			}
+			if !strings.HasPrefix(a, "-") || a == "--" {
+				break
+			}
+			isCmdFlag := (len(a) >= 2 && a[1] != '-' && strings.ContainsRune(a[1:], 'c')) || a == "--command"
+			if !isCmdFlag {
+				continue
+			}
+			return strings.Trim(strings.TrimSpace(seg[pos:]), "\"'")
+		}
+	case "eval":
+		return strings.Trim(strings.TrimSpace(seg[len(f[0]):]), "\"'")
+	}
+	return ""
+}
+
+// splitShellSegments breaks cmd at top-level separators (; | & newline) and
+// extracts command-substitution bodies ($(...) and backticks) so every command
+// in a chain is checked on its own.
+func splitShellSegments(cmd string) []string {
+	if strings.TrimSpace(cmd) == "" {
+		return nil
+	}
+	var segs []string
+	var cur strings.Builder
+	inS, inD := false, false
+	flush := func() {
+		s := strings.TrimSpace(cur.String())
+		cur.Reset()
+		for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") && len(s) > 1 {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		}
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		switch {
+		case !inS && c == '$' && i+1 < len(cmd) && cmd[i+1] == '(':
+			flush()
+			i++
+		case !inS && c == 0x60:
+			flush()
+		case c == '\\' && !inS:
+			if i+1 < len(cmd) {
+				cur.WriteByte(cmd[i+1])
+				i++
+			}
+		case c == '\'' && !inD:
+			inS = !inS
+			cur.WriteByte(c)
+		case c == '"' && !inS:
+			inD = !inD
+			cur.WriteByte(c)
+		case inS || inD:
+			cur.WriteByte(c)
+		case c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r' || c == ')':
+			flush()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+	return segs
+}
+
 func bashPrefixMatches(prefix, cmd string) bool {
 	prefix = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(prefix, ":*"), "*"))
 	if prefix == "" {
@@ -262,7 +497,6 @@ func bashPrefixMatches(prefix, cmd string) bool {
 	}
 	return len(cLow) > len(pLow) && strings.HasPrefix(cLow, pLow) && isSpaceOrTab(rune(cLow[len(pLow)]))
 }
-
 func patchPathsForCall(call ToolCall) []string {
 	if len(call.PatchPaths) > 0 {
 		return call.PatchPaths
@@ -295,20 +529,14 @@ func patchPathsForCall(call ToolCall) []string {
 	return out
 }
 
-func specMatches(tool, spec string, call ToolCall) bool {
+func specMatches(env matchEnv, tool, spec string, call ToolCall) bool {
 	switch {
 	case tool == "bash" || tool == "run_shell":
 		// Bash(prefix:*) enforces a word boundary and rejects chained commands.
 		return bashPrefixMatches(spec, argStr(call.Args, "command"))
 	case tool == "patch":
 		// any path matching for deny/ask; caller decides allow semantics
-		g := spec
-		for _, p := range patchPathsForCall(call) {
-			if globMatch(g, p) {
-				return true
-			}
-		}
-		return false
+		return env.globAny(spec, patchPathsForCall(call))
 	case tool == "fetch":
 		domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(spec, "domain:"), "."))
 		u := argStr(call.Args, "url")
@@ -318,12 +546,11 @@ func specMatches(tool, spec string, call ToolCall) bool {
 		host := extractHost(u)
 		return host == domain || strings.HasSuffix(host, "."+domain)
 	case tool == "read":
-		return globMatch(spec, argStr(call.Args, "path"))
+		return env.globAny(spec, []string{argStr(call.Args, "path")})
 	default:
-		return globMatch(spec, argStr(call.Args, "path"))
+		return env.globAny(spec, []string{argStr(call.Args, "path")})
 	}
 }
-
 func isSpaceOrTab(r rune) bool { return r == ' ' || r == '\t' }
 
 func argStr(args map[string]any, k string) string {
@@ -340,6 +567,9 @@ func globMatch(pattern, path string) bool {
 	}
 	p := strings.TrimPrefix(filepath.ToSlash(pattern), "./")
 	t := strings.TrimPrefix(filepath.ToSlash(path), "./")
+	if runtime.GOOS == "windows" {
+		p, t = strings.ToLower(p), strings.ToLower(t)
+	}
 	ok, _ := matchesDoublestar(p, t)
 	return ok
 }
@@ -361,6 +591,62 @@ func extractHost(u string) string {
 	return strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 }
 
+// AdditionalDirsList returns a copy of the configured additional directories.
+func (e *Engine) AdditionalDirsList() []string {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return append([]string(nil), e.Cfg.AdditionalDirs...)
+}
+
+// ReadPathAllowed applies read restrictions to each file selected by a search.
+func (e *Engine) ReadPathAllowed(path string) bool {
+	if e == nil {
+		return true
+	}
+	e.mu.RLock()
+	rules := append(append([]string(nil), e.Cfg.Rules.Deny...), e.Cfg.Rules.Ask...)
+	env := newMatchEnv(e.Cfg.Root, e.Cfg.AdditionalDirs)
+	e.mu.RUnlock()
+	for _, rule := range rules {
+		tool, spec := parseRule(rule)
+		if tool == "read" && (spec == "" || env.globAny(spec, []string{path})) {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckFetchRedirect re-validates a redirect target against deny and ask
+// rules. Redirects are never separately approved by the user, so both block.
+func (e *Engine) CheckFetchRedirect(rawURL string) error {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	rules := e.Cfg.Rules
+	root := e.Cfg.Root
+	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
+	e.mu.RUnlock()
+	env := newMatchEnv(root, addDirs)
+	call := ToolCall{Tool: "fetch", Args: map[string]any{"url": rawURL}}
+	for _, r := range rules.Deny {
+		rt, rs := parseRule(r)
+		if applies, matched := matchRule(env, rt, rs, call); applies && (rs == "" || matched) {
+			return fmt.Errorf("blocked by deny rule %q", r)
+		}
+	}
+	for _, r := range rules.Ask {
+		rt, rs := parseRule(r)
+		if applies, matched := matchRule(env, rt, rs, call); applies && (rs == "" || matched) {
+			return fmt.Errorf("redirect requires approval (%s) and cannot prompt", r)
+		}
+	}
+	return nil
+}
+
 // Evaluate runs the engine for one call.
 func (e *Engine) Evaluate(call ToolCall, preview string) Decision {
 	return e.evaluate(call, preview, true)
@@ -371,29 +657,91 @@ func (e *Engine) EvaluateNonInteractive(call ToolCall, preview string) Decision 
 	return e.evaluate(call, preview, false)
 }
 
-func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) Decision {
+func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) (decision Decision) {
+	call.Tool = canonicalTool(call.Tool)
+	var allowedPaths []string
+	defer func() {
+		if decision.Tier >= TierAllowOnce {
+			decision.AllowedPaths = allowedPaths
+		}
+	}()
 	e.mu.RLock()
 	mode := normalizeMode(e.Cfg.Mode)
 	rules := e.Cfg.Rules
 	bashAllow := e.Cfg.BashAllow
 	toolModes := e.Cfg.ToolModes
+	root := e.Cfg.Root
+	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
 	sessionAllowed := false
 	if e.Session != nil {
-		sessionAllowed = e.Session.Allowed[strings.ToLower(call.Tool)]
+		sessionAllowed = e.Session.Allowed[sessionCallKey(call)]
 	}
 	askFn := e.AskFn
 	e.mu.RUnlock()
 	if !allowAsk {
 		askFn = nil
 	}
+	env := newMatchEnv(root, addDirs)
 
 	// 1. Explicit deny rules always apply, including bypassPermissions.
 	// Bypass removes prompts and sandbox friction; it must not silently
 	// override a user's explicit prohibition.
 	for _, r := range rules.Deny {
 		rt, rs := parseRule(r)
-		if applies, matched := matchRule(rt, rs, call); applies && (rs == "" || matched) {
+		rt = restrictedTool(rt, call.Tool)
+		if applies, _ := matchRule(env, rt, "", call); !applies {
+			continue
+		}
+		if rs == "" {
 			return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
+		}
+		// Bash deny rules inspect every segment of a chained command; path
+		// deny rules match canonical relative and absolute forms.
+		if rt == "bash" || rt == "run_shell" {
+			if bashDenyMatches(rs, argStr(call.Args, "command")) {
+				return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
+			}
+			continue
+		}
+		if specMatches(env, rt, rs, call) {
+			return Decision{Tier: TierDeny, Reason: "matched deny rule: " + r}
+		}
+	}
+	// A boundary prompt must never turn a plan-mode mutation into an allow.
+	if mode == ModePlan && !readOnly(call.Tool) {
+		return Decision{Tier: TierDeny, Reason: "plan mode denies mutating tools"}
+	}
+
+	// 1b. Workspace boundary: a resolved path outside Root (and outside any
+	// additional directory) needs explicit approval; without a prompt it is
+	// denied. This runs before bypassPermissions: bypass removes prompts, it
+	// does not widen the workspace.
+	if outside := e.outsidePaths(call, env); len(outside) > 0 {
+		allGranted := true
+		e.mu.RLock()
+		for _, path := range outside {
+			if e.Session == nil || !e.Session.Allowed[outsidePathKey(call.Tool, path)] {
+				allGranted = false
+				break
+			}
+		}
+		e.mu.RUnlock()
+		if allGranted {
+			allowedPaths = outside
+		} else {
+			if askFn != nil {
+				if tier, err := askFn(call, preview); err == nil && tier >= TierAllowOnce {
+					allowedPaths = outside
+					if tier == TierAllowSession {
+						for _, path := range outside {
+							e.AddSessionAllow(outsidePathKey(call.Tool, path))
+						}
+						e.AllowSessionCall(call)
+					}
+					return Decision{Tier: tier, Reason: "outside workspace (approved for this call): " + outside[0]}
+				}
+			}
+			return Decision{Tier: TierDeny, Reason: "path outside workspace: " + outside[0]}
 		}
 	}
 
@@ -414,17 +762,21 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) Decision
 	// 4. Explicit ask rules (deny was handled above).
 	for _, r := range rules.Ask {
 		rt, rs := parseRule(r)
-		if applies, matched := matchRule(rt, rs, call); applies && (rs == "" || matched) && !injection {
+		rt = restrictedTool(rt, call.Tool)
+		if applies, matched := matchRule(env, rt, rs, call); applies && (rs == "" || matched) && !injection {
 			if askFn != nil {
 				return e.askInteractive(askFn, call, preview, "matched ask rule: "+r)
 			}
 			return Decision{Tier: TierAsk, Reason: "matched ask rule: " + r}
 		}
 	}
+	if call.Tool == "read" && tools.IsToolOutputFile(tools.ResolvePath(root, argStr(call.Args, "path"))) {
+		return Decision{Tier: TierAllowOnce, Reason: "saved tool output"}
+	}
 	// allow rules: for patch, require ALL paths matched; injection bypasses allow
 	for _, r := range rules.Allow {
 		rt, rs := parseRule(r)
-		applies, matched := matchRule(rt, rs, call)
+		applies, matched := matchRule(env, rt, rs, call)
 		if !applies || (rs != "" && !matched) {
 			continue
 		}
@@ -432,7 +784,7 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) Decision
 			continue // injection forces a prompt, bypassing allow rules
 		}
 		if rt == "patch" && len(patchPathsForCall(call)) > 0 {
-			if allPatchPathsAllowed(r, call) {
+			if allPatchPathsAllowed(env, r, call) {
 				return Decision{Tier: TierAllowOnce, Reason: "matched allow rule (all paths): " + r}
 			}
 			continue
@@ -482,23 +834,54 @@ func (e *Engine) evaluate(call ToolCall, preview string, allowAsk bool) Decision
 	return e.askInteractive(askFn, call, preview, "user decision")
 }
 
+// Restrictive capability rules cover alternate tools for the same operation.
+func restrictedTool(rule, actual string) string {
+	if rule == "edit" && (actual == "write" || actual == "patch") ||
+		rule == "read" && (actual == "grep" || actual == "glob" || actual == "ls") {
+		return actual
+	}
+	return rule
+}
+
 func (e *Engine) askInteractive(askFn func(call ToolCall, preview string) (Tier, error), call ToolCall, preview, reason string) Decision {
 	tier, err := askFn(call, preview)
 	if err != nil {
 		return Decision{Tier: TierDeny, Reason: "ask failed: " + err.Error()}
 	}
 	if tier == TierAllowSession {
-		e.AddSessionAllow(call.Tool)
+		e.AllowSessionCall(call)
 	}
 	return Decision{Tier: tier, Reason: reason}
 }
 
 // allPatchPathsAllowed parses the rule's glob and requires EVERY patch path match.
-func allPatchPathsAllowed(rule string, call ToolCall) bool {
+func sessionCallKey(call ToolCall) string {
+	tool := canonicalTool(call.Tool)
+	if tool == "bash" || tool == "run_shell" {
+		sum := sha256.Sum256([]byte(argStr(call.Args, "command")))
+		return fmt.Sprintf("bash:%x", sum[:])
+	}
+	return tool
+}
+
+func outsidePathKey(tool, path string) string {
+	if runtime.GOOS == "windows" {
+		path = strings.ToLower(path)
+	}
+	sum := sha256.Sum256([]byte(path))
+	return fmt.Sprintf("outside:%s:%x", canonicalTool(tool), sum[:])
+}
+
+// AllowSessionCall persists the exact shell command, never a global bash grant.
+func (e *Engine) AllowSessionCall(call ToolCall) {
+	e.AddSessionAllow(sessionCallKey(call))
+}
+
+func allPatchPathsAllowed(env matchEnv, rule string, call ToolCall) bool {
 	_, spec := parseRule(rule)
 	paths := patchPathsForCall(call)
 	for _, p := range paths {
-		if !globMatch(spec, p) {
+		if !env.globAny(spec, []string{p}) {
 			return false
 		}
 	}

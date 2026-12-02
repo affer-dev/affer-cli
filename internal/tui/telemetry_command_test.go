@@ -25,8 +25,14 @@ func TestTelemetrySlashCommandPersistsGlobalOptOut(t *testing.T) {
 	}
 	defer app.Close()
 
-	if app.telemetry == nil || !app.telemetry.Enabled() {
-		t.Fatal("expected telemetry enabled by default")
+	if app.telemetry == nil || app.telemetry.Enabled() {
+		t.Fatal("expected telemetry disabled by default (opt-in)")
+	}
+
+	// Enable first, then verify /telemetry off persists the opt-out.
+	Dispatch(ParseInput("/telemetry on"), app)
+	if !app.telemetry.Enabled() {
+		t.Fatal("expected /telemetry on to enable recording")
 	}
 
 	Dispatch(ParseInput("/telemetry off"), app)

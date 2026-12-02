@@ -21,7 +21,7 @@ import (
 const sessionColsAll = `
 	id, parent_id, title, project_dir, time_created, time_updated,
 	parent_session_id, summary_message_id, model,
-	prompt_tokens, completion_tokens, cache_read_tokens, cost, finished_at,
+	prompt_tokens, completion_tokens, cache_read_tokens, cost, pricing_unknown, finished_at,
 	todos_json, last_input_tokens,
 	session_id, forked_from_id, rollout_path, history_mode,
 	source, originator, cli_version, first_user_message, preview,
@@ -33,18 +33,18 @@ const sessionColsAll = `
 func scanSessionFull(scanner interface{ Scan(...any) error }) (*schema.Session, error) {
 	var s schema.Session
 	var (
-		parentID, title, parentSessionID, summaryID, model, todos     sql.NullString
-		sessionID, forkedFromID, rolloutPath, historyMode             sql.NullString
-		source, originator, cliVersion, firstUserMsg, preview         sql.NullString
-		gitBranch, gitSHA, agentRole, agentNickname                   sql.NullString
-		permMode, allowedTools, harnessVersion                        sql.NullString
-		finishedAt, archivedAt, recencyAt                             sql.NullInt64
-		archivedInt, pinnedInt, agentDepth, ephInt                    sql.NullInt64
+		parentID, title, parentSessionID, summaryID, model, todos sql.NullString
+		sessionID, forkedFromID, rolloutPath, historyMode         sql.NullString
+		source, originator, cliVersion, firstUserMsg, preview     sql.NullString
+		gitBranch, gitSHA, agentRole, agentNickname               sql.NullString
+		permMode, allowedTools, harnessVersion                    sql.NullString
+		pricingUnknown, finishedAt, archivedAt, recencyAt         sql.NullInt64
+		archivedInt, pinnedInt, agentDepth, ephInt                sql.NullInt64
 	)
 	err := scanner.Scan(
 		&s.ID, &parentID, &title, &s.ProjectDir, &s.TimeCreated, &s.TimeUpdated,
 		&parentSessionID, &summaryID, &model,
-		&s.PromptTokens, &s.CompletionTokens, &s.CacheReadTokens, &s.Cost, &finishedAt,
+		&s.PromptTokens, &s.CompletionTokens, &s.CacheReadTokens, &s.Cost, &pricingUnknown, &finishedAt,
 		&todos, &s.LastInputTokens,
 		&sessionID, &forkedFromID, &rolloutPath, &historyMode,
 		&source, &originator, &cliVersion, &firstUserMsg, &preview,
@@ -60,6 +60,7 @@ func scanSessionFull(scanner interface{ Scan(...any) error }) (*schema.Session, 
 	s.ParentSessionID = parentSessionID.String
 	s.SummaryMessageID = summaryID.String
 	s.Model = model.String
+	s.PricingUnknown = pricingUnknown.Int64 != 0
 	s.FinishedAt = finishedAt.Int64
 	s.TodosJSON = todos.String
 	s.SessionID = sessionID.String
@@ -453,7 +454,7 @@ func projectRecordTx(tx *sql.Tx, sessionID string, rec rollout.Record) error {
 		if err != nil {
 			return err
 		}
-		if p.Role == "user" && p.Content != "" {
+		if p.Role == "user" && p.ItemType == "message" && p.Content != "" {
 			if preview := trimPreview(p.Content); preview != "" {
 				_, _ = tx.Exec(
 					`UPDATE sessions SET
@@ -703,6 +704,9 @@ func partToRolloutPayload(turnID, msgID string, role schema.Role, idx int, p sch
 	}
 	var itemType, inputStr, contentStr, nameStr string
 	switch p.Type {
+	case schema.PartContext:
+		itemType = "context"
+		contentStr = p.Text
 	case schema.PartReasoning:
 		itemType = "reasoning"
 		contentStr = p.Text
@@ -786,6 +790,7 @@ func (s *Store) recordMessageToTurnAndRollout(msg *schema.Message) {
 }
 
 func (s *Store) upsertSessionItemDirect(sessionID string, p rollout.ResponseItemPayload, createdAt int64) {
+	_, _ = s.db.Exec(`UPDATE sessions SET time_updated = MAX(time_updated, ?), recency_at = MAX(recency_at, ?) WHERE id = ?`, createdAt, createdAt, sessionID)
 	var maxOrd int64
 	_ = s.db.QueryRow(`SELECT COALESCE(MAX(ordinal), 0) FROM session_items WHERE session_id = ? AND turn_id = ?`, sessionID, p.TurnID).Scan(&maxOrd)
 	isErr := 0
@@ -1520,14 +1525,14 @@ func (s *Store) BackfillFromRollouts() (*schema.BackfillReport, error) {
 				`INSERT OR IGNORE INTO sessions (
 					id, parent_id, title, project_dir, time_created, time_updated,
 					parent_session_id, summary_message_id, model,
-					prompt_tokens, completion_tokens, cache_read_tokens, cost, finished_at,
+					prompt_tokens, completion_tokens, cache_read_tokens, cost, pricing_unknown, finished_at,
 					todos_json, last_input_tokens,
 					session_id, forked_from_id, rollout_path, history_mode,
 					source, originator, cli_version, first_user_message, preview,
 					archived, archived_at, is_pinned, recency_at,
 					git_branch, git_sha, agent_role, agent_nickname, agent_depth, ephemeral,
 					permission_mode, session_allowed_tools
-				) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 0, 0, 0, NULL, NULL, 0, ?, ?, ?, 'paginated', ?, ?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+				) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, 0, 0, 0, 0, NULL, NULL, 0, ?, ?, ?, 'paginated', ?, ?, ?, '', '', ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
 				id, nullString(meta.ParentID), title, meta.Cwd, created, created,
 				nullString(meta.ParentSessionID), nullString(meta.Model),
 				rootID, meta.ForkedFromID, dr.Path,
@@ -1899,6 +1904,7 @@ func (s *Store) ForkSessionAt(srcID, newID, beforeTurnID, newTitle string) (*sch
 		TimeCreated:         now,
 		TimeUpdated:         now,
 		Model:               src.Model,
+		PricingUnknown:      src.PricingUnknown,
 		SessionID:           src.SessionID,
 		ForkedFromID:        src.ID,
 		HistoryMode:         "paginated",

@@ -35,6 +35,8 @@ import (
 
 // Options carries everything the CLI wiring passes to RunInteractive.
 type Options struct {
+	ShowSessionPicker bool
+	ModelOverride     string
 	// Config is a loaded configuration; nil loads the default layered
 	// config from the current directory.
 	Config *config.Config
@@ -53,16 +55,19 @@ type Options struct {
 
 // App is the live TUI application state; it implements Controller.
 type App struct {
-	Cfg       *config.Config
-	Store     *store.Store
-	Agent     *agent.Agent
-	Theme     Theme
-	VM        *ViewModel
-	sessionID string
-	Root      string
-	Custom    []commands.Command
-	Skills    []skills.Skill
-	Harness   *harness.Spec
+	compacting bool
+	expanding  bool
+	contextTok int
+	Cfg        *config.Config
+	Store      *store.Store
+	Agent      *agent.Agent
+	Theme      Theme
+	VM         *ViewModel
+	sessionID  string
+	Root       string
+	Custom     []commands.Command
+	Skills     []skills.Skill
+	Harness    *harness.Spec
 
 	permEngine *permissions.Engine
 	dataDir    string
@@ -94,6 +99,7 @@ type App struct {
 	sessionTitle    string
 	modelRef        string
 	cost            float64
+	pricingUnknown  bool
 	inTok           int64
 	outTok          int64
 	cacheTok        int64
@@ -108,6 +114,8 @@ type App struct {
 	reqCh     chan uiRequest
 	closedCh  chan struct{}
 	closeOnce sync.Once
+	// Clipboard files from ephemeral sessions are removed on shutdown.
+	clipboardEphemeral map[string][]string
 }
 
 // uiRequest is a blocking question from the agent/tools to the UI.
@@ -167,7 +175,7 @@ func NewApp(opts Options) (*App, error) {
 		sessionID: opts.SessionID,
 		Root:      root,
 		dataDir:   dataDir,
-		catalog:   ai.LoadCatalog(dataDir),
+		catalog:   ai.EffectiveCatalog(dataDir),
 		bus:       eventbus.NewBus(),
 		telemetry: telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion),
 		themeName: cfg.TUI.Theme,
@@ -204,13 +212,16 @@ func NewApp(opts Options) (*App, error) {
 			app.modelRef = sess.Model
 		}
 		app.inTok, app.outTok, app.cacheTok = sess.PromptTokens, sess.CompletionTokens, sess.CacheReadTokens
+		app.contextTok = int(sess.LastInputTokens)
 		app.cost = sess.Cost
+		app.pricingUnknown = sess.PricingUnknown
 		app.sessionTitle = sess.Title
 		if msgs, herr := st.History(app.sessionID, false); herr == nil && len(msgs) > 0 {
 			app.VM = buildViewModelFromHistory(msgs)
 			app.VM.InputTokens = sess.PromptTokens
 			app.VM.OutputTokens = sess.CompletionTokens
 			app.VM.CacheTokens = sess.CacheReadTokens
+			app.VM.PricingUnknown = sess.PricingUnknown
 		}
 	} else {
 		// Defer creating the session row until the user actually starts a
@@ -218,6 +229,9 @@ func NewApp(opts Options) (*App, error) {
 		app.sessionDeferred = true
 	}
 
+	if opts.ModelOverride != "" {
+		app.modelRef = opts.ModelOverride
+	}
 	app.setupPermissions()
 	if loadedSess != nil {
 		app.restoreSessionPermissions(loadedSess)
@@ -237,6 +251,11 @@ func NewApp(opts Options) (*App, error) {
 	}
 
 	registry := tools.NewRegistry()
+	profiles := map[string]string{}
+	for _, def := range subagents.LoadAll(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(root, ".affer", "agents")) {
+		profiles[def.Name] = def.Description
+	}
+	registry.SetTaskProfiles(profiles)
 	if len(cfg.MCPServers) > 0 {
 		app.mcpClient = connectTUIMCP(cfg, registry)
 	}
@@ -254,8 +273,12 @@ func NewApp(opts Options) (*App, error) {
 		lspWriteFn = func(p string) {
 			uri := lsp.PathToURI(p)
 			if b, err := os.ReadFile(p); err == nil {
-				mgr.DidOpenAll(uri, "", string(b))
-				mgr.DidChangeAll(uri, string(b))
+				text, decodeErr := tools.DecodeText(b)
+				if decodeErr != nil {
+					return
+				}
+				mgr.DidOpenAll(uri, "", text)
+				mgr.DidChangeAll(uri, text)
 				mgr.DidSaveAll(uri)
 			}
 		}
@@ -271,6 +294,8 @@ func NewApp(opts Options) (*App, error) {
 	aopts := agent.Options{
 		Model:             app.modelRef,
 		TitleModel:        titleModel,
+		MaxTokens:         cfg.AgentTuning("main").MaxTokens,
+		ReasoningEffort:   cfg.AgentTuning("main").ReasoningEffort,
 		HarnessLoader:     app.loadHarness,
 		ProjectDir:        root,
 		Store:             st,
@@ -292,11 +317,12 @@ func NewApp(opts Options) (*App, error) {
 		OnFileWrite: func(_, p string) {
 			onWriteFn(p)
 		},
-		Task:           app.taskFn(registry),
-		TaskWithParent: app.taskFnWithParent(registry),
-		Telemetry:      app.telemetry,
-		SessionKind:    "tui",
-		Ephemeral:      app.ephemeral,
+		Task:            app.taskFn(registry),
+		TaskWithParent:  app.taskFnWithParent(registry),
+		TaskWithContext: app.taskFnWithContext(registry),
+		Telemetry:       app.telemetry,
+		SessionKind:     "tui",
+		Ephemeral:       app.ephemeral,
 	}
 	app.Agent = agent.New(aopts)
 	app.Custom = commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
@@ -331,6 +357,15 @@ func (a *App) Close() {
 			}
 			a.Store.Close()
 		}
+		a.mu.Lock()
+		clipboardFiles := a.clipboardEphemeral
+		a.clipboardEphemeral = nil
+		a.mu.Unlock()
+		for _, files := range clipboardFiles {
+			for _, path := range files {
+				_ = os.Remove(path)
+			}
+		}
 	})
 }
 
@@ -362,17 +397,38 @@ func connectTUIMCP(cfg *config.Config, registry *tools.Registry) *mcp.Client {
 	c.ConnectAll(ctx, cfgs, 0)
 	for _, t := range c.Tools() {
 		mt := t
-		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(_ *tools.Context, args map[string]any) tools.Result {
-			cctx, cc := context.WithTimeout(context.Background(), 300*time.Second)
+		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(tc *tools.Context, args map[string]any) tools.Result {
+			cctx, cc := context.WithTimeout(tc.GoContext(), 300*time.Second)
 			defer cc()
-			out, err := c.CallTool(cctx, mt.Name, args)
-			if err != nil {
-				return tools.Result{IsErr: true, Output: err.Error()}
-			}
-			return tools.Result{Output: out}
+			callResult, callErr := c.CallToolResult(cctx, mt.Name, args)
+			return materializeMCPToolResult(callResult, callErr, tc.OutputDir, tc.SupportsImages)
 		})
 	}
 	return c
+}
+
+// materializeMCPToolResult is the TUI/registry boundary for MCP content. It
+// deliberately keeps result text and attachments when the server reports an
+// error or binary conversion partially fails, so tools.ReplaySafe can spill
+// the complete text instead of receiving the legacy shortened projection.
+func materializeMCPToolResult(result mcp.ToolResult, callErr error, outputDir string, supportsImages bool) tools.Result {
+	materialized, conversionErr := result.Materialize(outputDir, supportsImages)
+	out := materialized.Output
+	if callErr != nil {
+		if out != "" {
+			out += "\n\n"
+		}
+		out += "MCP call failed: " + callErr.Error()
+	}
+	if conversionErr != nil {
+		if out == "" {
+			out = conversionErr.Error()
+		}
+		if !strings.Contains(out, conversionErr.Error()) {
+			out += "\n\n" + conversionErr.Error()
+		}
+	}
+	return tools.Result{Output: out, Attachments: materialized.Attachments, IsErr: materialized.IsError || callErr != nil || conversionErr != nil}
 }
 
 func startTUILSP(root string, cfg *config.Config) *lsp.Manager {
@@ -411,7 +467,6 @@ func startTUILSP(root string, cfg *config.Config) *lsp.Manager {
 // --- provider resolver ---
 
 func (a *App) providerResolver(dataDir string) func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
-	catalog := ai.LoadCatalog(dataDir)
 	return func(modelRef string) (ai.Provider, schema.ModelPrice, error) {
 		if strings.TrimSpace(modelRef) == "" {
 			return nil, schema.ModelPrice{}, fmt.Errorf("no model connected; run /connect or /model to choose a connected model")
@@ -420,39 +475,48 @@ func (a *App) providerResolver(dataDir string) func(modelRef string) (ai.Provide
 		if modelID == "" {
 			return nil, schema.ModelPrice{}, fmt.Errorf("invalid model ref %q", modelRef)
 		}
-		var pcfg ai.ProviderConfig
+		pcfg, preset := ai.Presets[provName]
 		if cp, ok := a.Cfg.Providers[provName]; ok && cp != nil {
-			base := cp.BaseURL
-			if base == "" {
-				if p, ok := ai.Presets[provName]; ok {
-					base = p.BaseURL
-				}
+			if cp.BaseURL != "" {
+				pcfg.BaseURL = cp.BaseURL
 			}
-			typ := string(cp.Type)
-			if typ == "" {
-				typ = "openai-compatible"
+			if cp.Type != "" {
+				pcfg.Type = string(cp.Type)
 			}
-			pcfg = ai.ProviderConfig{
-				Type: typ, Name: provName, BaseURL: base,
-				Headers:  cp.ResolveHeaders(os.Getenv),
-				Disabled: cp.Disabled,
+			if pcfg.Type == "" {
+				pcfg.Type = "openai-compatible"
 			}
+			pcfg.Name, pcfg.Headers, pcfg.Disabled = provName, cp.ResolveHeaders(os.Getenv), cp.Disabled
 			pcfg.APIKey = config.ResolveKey(provName, a.Cfg, nil, paths.AuthPath()).Key
 		} else {
-			p, ok := ai.Presets[provName]
-			if !ok {
+			if !preset {
 				return nil, schema.ModelPrice{}, fmt.Errorf("unknown provider %q", provName)
 			}
-			pcfg = p
 			if key := config.ResolveKey(provName, a.Cfg, nil, paths.AuthPath()).Key; key != "" {
 				pcfg.APIKey = key
 			}
+		}
+		catalog := ai.EffectiveCatalog(dataDir)
+		a.catalogMu.RLock()
+		catalog = ai.MergeCatalog(catalog, a.catalog)
+		a.catalogMu.RUnlock()
+		pcfg.Models = make(map[string]schema.ModelPrice)
+		for ref, metadata := range catalog {
+			providerName, id := ai.ParseModelRef(ref)
+			if providerName == provName {
+				pcfg.Models[id] = metadata
+			}
+		}
+		price, known := pcfg.Models[modelID]
+		if !known {
+			price.PricingUnknown = !pcfg.NoAuth
+			pcfg.Models[modelID] = price
 		}
 		prov, err := ai.NewProvider(pcfg)
 		if err != nil {
 			return nil, schema.ModelPrice{}, err
 		}
-		return prov, catalog[provName+"/"+modelID], nil
+		return prov, price, nil
 	}
 }
 
@@ -513,6 +577,7 @@ func (a *App) setupPermissions() {
 			BashAllow:      pc.BashAllow,
 			ToolModes:      toolModes,
 			AdditionalDirs: pc.AdditionalDirectories,
+			Root:           a.Root,
 		},
 		Session: &permissions.Session{Allowed: map[string]bool{}},
 	}
@@ -572,7 +637,7 @@ func (a *App) askPermissionFn() func(permissions.ToolCall, string) (permissions.
 			if r.tier == permissions.TierAllowSession {
 				a.mu.Lock()
 				if a.permEngine != nil {
-					a.permEngine.AddSessionAllow(call.Tool)
+					a.permEngine.AllowSessionCall(call)
 				}
 				a.mu.Unlock()
 				a.persistSessionPermissions()
@@ -673,8 +738,15 @@ func (a *App) taskFn(registry *tools.Registry) func(description, prompt, agentNa
 }
 
 func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+	fn := a.taskFnWithContext(registry)
 	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-		def, ok := subagents.Get(paths.GlobalConfigDir(), filepath.Join(a.Root, ".affer", "agents"), agentName)
+		return fn(context.Background(), parentSessionID, parentTurnID, description, prompt, agentName)
+	}
+}
+
+func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, string, string, string, string, string) (string, error) {
+	return func(parentCtx context.Context, parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+		def, ok := subagents.Get(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(a.Root, ".affer", "agents"), agentName)
 		if !ok {
 			b := subagents.Builtin()
 			def = &b
@@ -686,6 +758,7 @@ func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, p
 		child := agent.New(agent.Options{
 			Model:               model,
 			System:              def.System,
+			SystemAppend:        harness.DefaultTaskPrompt,
 			HarnessLoader:       a.loadHarness,
 			ProjectDir:          a.Root,
 			Store:               a.Store,
@@ -693,6 +766,8 @@ func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, p
 			Registry:            registry,
 			ResolveProvider:     a.resolveProv,
 			MaxRounds:           def.MaxRounds,
+			MaxTokens:           a.Cfg.AgentTuning(agentName).MaxTokens,
+			ReasoningEffort:     a.Cfg.AgentTuning(agentName).ReasoningEffort,
 			IsSubagent:          true,
 			SessionAllowedTools: def.Tools,
 			Telemetry:           a.telemetry,
@@ -752,7 +827,7 @@ func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, p
 				CreatedAt:       now,
 			})
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
 		defer cancel()
 		ch, err := child.RunSession(ctx, sessID, prompt, nil)
 		if err != nil {
@@ -769,9 +844,10 @@ func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, p
 			}
 			return "", err
 		}
-		var events []schema.AgentEvent
-		for ev := range ch {
-			events = append(events, ev)
+		summary, taskErr := agent.CollectTaskResult(ch)
+		status := "completed"
+		if taskErr != nil {
+			status = "failed"
 		}
 		if parentSessionID != "" {
 			_ = a.Store.UpsertSpawnEdge(&schema.SpawnEdge{
@@ -781,10 +857,10 @@ func (a *App) taskFnWithParent(registry *tools.Registry) func(parentSessionID, p
 				AgentRole:       agentName,
 				AgentNickname:   description,
 				Depth:           depth,
-				Status:          "completed",
+				Status:          status,
 			})
 		}
-		return Stitch(events).LatestAssistantText(), nil
+		return summary, taskErr
 	}
 }
 
@@ -844,6 +920,25 @@ func (a *App) ensureSessionPersisted() (createdNow bool, err error) {
 // streams events (usage already recorded); it closes when the run ends.
 // Returns (nil, false) if a generation is already running.
 func (a *App) SubmitPrompt(text string) (<-chan schema.AgentEvent, bool) {
+	return a.submitPrompt(text, true)
+}
+
+func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentEvent, bool) {
+	a.mu.Lock()
+	busy := a.running || a.compacting || a.expanding
+	a.mu.Unlock()
+	if busy {
+		return nil, false
+	}
+	var attachments []schema.AttachmentData
+	if resolveFiles {
+		var err error
+		attachments, err = a.resolveAttachments(text)
+		if err != nil {
+			a.Print(err.Error())
+			return nil, false
+		}
+	}
 	createdNow, perr := a.ensureSessionPersisted()
 	if perr != nil {
 		a.Print("session save failed: " + perr.Error())
@@ -851,7 +946,7 @@ func (a *App) SubmitPrompt(text string) (<-chan schema.AgentEvent, bool) {
 	}
 
 	a.mu.Lock()
-	if a.running {
+	if a.running || a.compacting || a.expanding {
 		a.mu.Unlock()
 		return nil, false
 	}
@@ -861,12 +956,13 @@ func (a *App) SubmitPrompt(text string) (<-chan schema.AgentEvent, bool) {
 	a.cancel = cancel
 	a.mu.Unlock()
 
-	rawCh, err := a.Agent.RunSession(ctx, sid, text, nil)
+	rawCh, err := a.Agent.RunSession(ctx, sid, text, attachments)
 	if err != nil {
 		a.mu.Lock()
 		a.running = false
 		a.mu.Unlock()
 		cancel()
+		a.Print("generation failed: " + err.Error())
 		return nil, false
 	}
 	out := make(chan schema.AgentEvent, 256)
@@ -895,7 +991,24 @@ func (a *App) SubmitPrompt(text string) (<-chan schema.AgentEvent, bool) {
 			a.mu.Lock()
 			a.cancel = curCancel
 			a.mu.Unlock()
-			nextCh, nerr := a.Agent.RunSession(curCtx, sid, qi.Prompt, nil)
+			prompt := qi.Prompt
+			attachmentPrompt := prompt
+			if p := ParseInput(prompt); p.Kind == InputSlash && !IsBuiltin(p.Name) {
+				if cmd, found := commands.Find(a.CustomCommandDefs(), p.Name); found {
+					attachmentPrompt = p.Args
+					prompt, qerr = a.expandCustomCommand(curCtx, cmd, p.Args)
+				}
+			}
+			queuedAttachments, aerr := a.resolveAttachments(attachmentPrompt)
+			if qerr != nil || aerr != nil {
+				curCancel()
+				if qerr == nil {
+					qerr = aerr
+				}
+				out <- schema.AgentEvent{Type: "error", SessionID: sid, Message: "queued prompt failed: " + qerr.Error()}
+				break
+			}
+			nextCh, nerr := a.Agent.RunSession(curCtx, sid, prompt, queuedAttachments)
 			if nerr != nil {
 				curCancel()
 				out <- schema.AgentEvent{Type: "error", SessionID: sid, Message: "queued run failed: " + nerr.Error()}
@@ -924,7 +1037,7 @@ func (a *App) SubmitPrompt(text string) (<-chan schema.AgentEvent, bool) {
 	return out, true
 }
 
-// recordUsage accumulates cost/tokens and persists to the session without opening providers.
+// recordUsage updates UI counters. The agent owns persistence, exactly once.
 func (a *App) recordUsage(ev schema.AgentEvent) {
 	if ev.Type != "round_end" || ev.Usage == nil {
 		return
@@ -941,8 +1054,9 @@ func (a *App) recordUsage(ev schema.AgentEvent) {
 	a.outTok += int64(ev.Usage.Output)
 	a.cacheTok += int64(ev.Usage.CacheRead)
 	a.cost += cost
+	a.pricingUnknown = a.pricingUnknown || ev.Usage.PricingUnknown || price.PricingUnknown
+	a.contextTok = ev.Usage.ContextTokens()
 	a.mu.Unlock()
-	a.Store.AddUsage(a.sessionID, int64(ev.Usage.Input), int64(ev.Usage.Output), int64(ev.Usage.CacheRead), cost, false)
 }
 
 // Interrupt cancels the running generation.
@@ -958,7 +1072,7 @@ func (a *App) Interrupt() {
 func (a *App) IsRunning() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.running
+	return a.running || a.compacting || a.expanding
 }
 
 // --- Controller impl ---
@@ -1235,7 +1349,7 @@ func (a *App) DeleteSessionByID(id string) error {
 // user starts a conversation.
 func (a *App) NewSession() {
 	a.mu.Lock()
-	if a.running {
+	if a.running || a.compacting || a.expanding {
 		a.mu.Unlock()
 		a.Print("cannot start a new session while generation is running")
 		return
@@ -1248,7 +1362,9 @@ func (a *App) NewSession() {
 	a.inTok = 0
 	a.outTok = 0
 	a.cacheTok = 0
+	a.contextTok = 0
 	a.cost = 0
+	a.pricingUnknown = false
 	a.queuedCount = 0
 	modelRef := a.modelRef
 	if a.permEngine != nil {
@@ -1272,9 +1388,14 @@ func (a *App) ForkSession() error {
 	}
 	title := store.SuggestForkTitle(base)
 	newSID := store.NewUUIDv7()
-	if err := a.Store.ForkSession(a.sessionID, newSID, title); err != nil {
+	sourceID := a.sessionID
+	if err := a.Store.ForkSession(sourceID, newSID, title); err != nil {
 		return err
 	}
+	// A durable fork retains its source attachments, even from an ephemeral run.
+	a.mu.Lock()
+	delete(a.clipboardEphemeral, sourceID)
+	a.mu.Unlock()
 	a.sessionID = newSID
 	a.sessionTitle = title
 	a.ephemeral = false
@@ -1306,21 +1427,68 @@ func (a *App) ExportTranscript(path string) error {
 }
 
 func (a *App) CompactSession() error {
-	_, price, err := a.resolveProv(a.modelRef)
+	run, err := a.prepareCompact()
 	if err != nil {
 		return err
 	}
+	return run()
+}
+
+// Reserve the session before scheduling the asynchronous work on the UI loop.
+func (a *App) prepareCompact() (func() error, error) {
+	a.mu.Lock()
+	if a.running || a.compacting || a.expanding {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("session is busy")
+	}
+	a.compacting = true
+	ref, sid := a.modelRef, a.sessionID
 	summarizerModel := a.Cfg.SmallModel.String()
 	if ag, ok := a.Cfg.Agents["summarizer"]; ok && !ag.Model.IsZero() {
 		summarizerModel = ag.Model.String()
-	} else if sp, _ := ai.ParseModelRef(summarizerModel); !a.HasProviderAuth(sp) {
-		summarizerModel = a.modelRef
 	}
-	_, err = compact.Compact(context.Background(), compact.Options{
-		Store: a.Store, SessionID: a.sessionID, ContextWindow: price.ContextWindow,
-		Summarizer: a.makeSummarizer(summarizerModel), Price: price,
-	})
-	return err
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancel = cancel
+	a.mu.Unlock()
+	return func() error {
+		defer func() { cancel(); a.mu.Lock(); a.compacting = false; a.cancel = nil; a.mu.Unlock() }()
+		provider, price, err := a.resolveProv(ref)
+		if err != nil {
+			return err
+		}
+		provider.Close()
+		if sp, _ := ai.ParseModelRef(summarizerModel); !a.HasProviderAuth(sp) {
+			summarizerModel = ref
+		}
+		_, err = compact.Compact(ctx, compact.Options{
+			Store: a.Store, SessionID: sid, ContextWindow: price.ContextWindow,
+			Summarizer: a.makeSummarizer(summarizerModel), Price: price,
+		})
+		if err == nil {
+			if sess, serr := a.Store.GetSession(sid); serr == nil {
+				a.mu.Lock()
+				a.contextTok = int(sess.LastInputTokens)
+				a.mu.Unlock()
+			}
+		}
+		return err
+	}, nil
+}
+
+func (a *App) ContextUsage() (used, limit int, cost float64) {
+	a.mu.Lock()
+	used, cost, ref := a.contextTok, a.cost, a.modelRef
+	a.mu.Unlock()
+	a.catalogMu.RLock()
+	limit = a.catalog[ref].ContextWindow
+	a.catalogMu.RUnlock()
+	return used, limit, cost
+}
+
+func (a *App) PricingUnknown() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pricingUnknown
 }
 
 func (a *App) ToolNames() []string {
@@ -1335,7 +1503,7 @@ func (a *App) ToolNames() []string {
 }
 
 func (a *App) SubagentNames() []string {
-	defs := subagents.LoadAll(paths.GlobalConfigDir(), filepath.Join(a.Root, ".affer", "agents"))
+	defs := subagents.LoadAll(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(a.Root, ".affer", "agents"))
 	names := make([]string, 0, len(defs))
 	for _, d := range defs {
 		names = append(names, d.Name)
@@ -1522,6 +1690,8 @@ func (a *App) CustomCommands() []string {
 }
 
 func (a *App) CustomCommandDefs() []commands.Command {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	return append([]commands.Command(nil), a.Custom...)
 }
 
@@ -1754,13 +1924,26 @@ func (a *App) RunCustomCommand(name, args string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	out, err := commands.Expand(cmd, commands.ExpandOptions{
-		ProjectRoot:  a.Root,
-		Args:         args,
-		ConfirmShell: a.confirmCustomShell,
-	})
+	out, err := a.expandCustomCommand(context.Background(), cmd, args)
 	if err != nil {
 		return "command expansion failed: " + err.Error(), true
 	}
 	return out, true
+}
+
+func (a *App) expandCustomCommand(ctx context.Context, cmd commands.Command, args string) (string, error) {
+	return commands.Expand(cmd, commands.ExpandOptions{
+		ProjectRoot:  a.Root,
+		Args:         args,
+		ConfirmShell: a.confirmCustomShell,
+		Context:      ctx,
+	})
+}
+
+func (a *App) resolveAttachments(prompt string) ([]schema.AttachmentData, error) {
+	var canRead func(string) bool
+	if a.permEngine != nil {
+		canRead = a.permEngine.ReadPathAllowed
+	}
+	return tools.ResolveAttachments(a.Root, prompt, nil, canRead)
 }

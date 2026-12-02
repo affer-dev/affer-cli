@@ -14,6 +14,7 @@ const (
 	InputPrompt
 	InputMultiline
 	InputSlash
+	InputShell
 )
 
 // ParsedInput is the classified result of one submitted input.
@@ -32,11 +33,14 @@ type ParsedInput struct {
 // ParseInput classifies raw submitted input: empty, single-line prompt,
 // multi-line prompt, or a slash command ("/name args...").
 func ParseInput(raw string) ParsedInput {
-	s := strings.TrimRight(raw, "\n")
+	s := strings.TrimRight(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	if strings.TrimSpace(s) == "" {
 		return ParsedInput{Kind: InputEmpty}
 	}
 	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "!") && !strings.HasPrefix(trimmed, "!`") {
+		return ParsedInput{Kind: InputShell, Text: strings.TrimSpace(trimmed[1:])}
+	}
 	if strings.HasPrefix(trimmed, "/") {
 		rest := trimmed[1:]
 		name, args := rest, ""

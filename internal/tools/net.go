@@ -2,13 +2,16 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -16,20 +19,26 @@ const (
 	fetchMaxBytes = 5 * 1024 * 1024
 	fetchCacheTTL = 15 * time.Minute
 	fetchCacheMax = 64
-	fetchUA       = "affer/0.0.1"
+	fetchUA       = "affer/0.0.2"
 )
+
+// ErrBlockedFetchAddr is returned when a fetch target is, or resolves to, a
+// loopback, link-local, or private address. The fetch tool never talks to
+// those by default: they host local services and cloud metadata endpoints.
+var ErrBlockedFetchAddr = errors.New("fetch: target address is loopback, link-local, or private")
 
 // fetchCache is a tiny LRU with TTL.
 type fetchCache struct {
-	mu       sync.Mutex
-	entries  map[string]fetchEntry
-	order    []string
+	mu      sync.Mutex
+	entries map[string]fetchEntry
+	order   []string
 }
 
 type fetchEntry struct {
-	body  string
-	mime  string
-	stamp time.Time
+	body      string
+	mime      string
+	stamp     time.Time
+	redirects []string
 }
 
 var fetchLRU = &fetchCache{entries: map[string]fetchEntry{}}
@@ -56,26 +65,26 @@ func (c *fetchCache) sweepExpiredLocked() {
 	c.order = kept
 }
 
-func (c *fetchCache) get(key string) (string, string, bool) {
+func (c *fetchCache) get(key string) (string, string, []string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[key]
 	if !ok || time.Since(e.stamp) > fetchCacheTTL {
 		delete(c.entries, key)
 		c.removeOrderKeyLocked(key)
-		return "", "", false
+		return "", "", nil, false
 	}
 	c.removeOrderKeyLocked(key)
 	c.order = append(c.order, key)
-	return e.body, e.mime, true
+	return e.body, e.mime, append([]string(nil), e.redirects...), true
 }
 
-func (c *fetchCache) put(key, body, mime string) {
+func (c *fetchCache) put(key, body, mime string, redirects ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sweepExpiredLocked()
 	c.removeOrderKeyLocked(key)
-	c.entries[key] = fetchEntry{body: body, mime: mime, stamp: time.Now()}
+	c.entries[key] = fetchEntry{body: body, mime: mime, stamp: time.Now(), redirects: append([]string(nil), redirects...)}
 	c.order = append(c.order, key)
 	for len(c.entries) > fetchCacheMax && len(c.order) > 0 {
 		oldest := c.order[0]
@@ -129,14 +138,82 @@ func htmlToMarkdown(html string) string {
 	return strings.TrimSpace(s)
 }
 
+func blockedFetchIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsPrivate()
+}
+
+func blockedFetchHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(strings.SplitN(h, "%", 2)[0]); ip != nil {
+		return blockedFetchIP(ip)
+	}
+	return false
+}
+
+// fetchDialControl rejects connections to blocked IPs after DNS resolution.
+func fetchDialControl(network, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	if ip := net.ParseIP(strings.SplitN(host, "%", 2)[0]); ip != nil && blockedFetchIP(ip) {
+		return ErrBlockedFetchAddr
+	}
+	return nil
+}
+
+// newFetchClient builds the fetch HTTP client: a dialer-level SSRF guard plus
+// a redirect policy that re-validates scheme, host, and permission rules on
+// every hop (at most 5).
+func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *http.Client {
+	dialer := &net.Dialer{Timeout: timeout, Control: fetchDialControl}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			ResponseHeaderTimeout: timeout,
+			DialContext:           dialer.DialContext,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("stopped after 5 redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("redirect to non-http(s) scheme %q", req.URL.Scheme)
+			}
+			if blockedFetchHost(req.URL.Hostname()) {
+				return ErrBlockedFetchAddr
+			}
+			if checkRedirect != nil {
+				if err := checkRedirect(req.URL.String()); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+}
+
 func registerFetch(r *Registry) {
 	r.add(Def{
 		Name: "fetch",
 		Description: "Fetch a URL over HTTP/HTTPS (5MB cap, markdown/text/html formats, 15m cache). " +
 			"Returns extracted content or raw HTML.",
 		Params: objSchema(map[string]any{
-			"url":      strP("http(s) URL"),
-			"format":   map[string]any{"type": "string", "enum": []any{"markdown", "text", "html"}},
+			"url":       strP("http(s) URL"),
+			"format":    map[string]any{"type": "string", "enum": []any{"markdown", "text", "html"}},
 			"timeout_s": map[string]any{"type": "integer", "description": "1..120 (default 30)"},
 		}, "url"),
 	}, func(ctx *Context, args map[string]any) Result {
@@ -149,15 +226,25 @@ func registerFetch(r *Registry) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 			return Result{IsErr: true, Output: "only http/https URLs are allowed"}
 		}
+		if blockedFetchHost(u.Hostname()) {
+			return Result{IsErr: true, Output: ErrBlockedFetchAddr.Error()}
+		}
 		timeout := 30 * time.Second
 		if v, ok := argInt(args, "timeout_s"); ok && v >= 1 && v <= 120 {
 			timeout = time.Duration(v) * time.Second
 		}
 		key := format + "|" + rawURL
-		if body, _, ok := fetchLRU.get(key); ok {
+		if body, _, redirects, ok := fetchLRU.get(key); ok {
+			for _, target := range redirects {
+				if ctx.CheckRedirect != nil {
+					if err := ctx.CheckRedirect(target); err != nil {
+						return Result{IsErr: true, Output: "cached redirect blocked: " + err.Error()}
+					}
+				}
+			}
 			return Result{Output: fmt.Sprintf("[cached]\n%s", body)}
 		}
-		cctx, cancel := context.WithTimeout(context.Background(), timeout)
+		cctx, cancel := context.WithTimeout(ctx.GoContext(), timeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, rawURL, nil)
 		if err != nil {
@@ -165,12 +252,17 @@ func registerFetch(r *Registry) {
 		}
 		req.Header.Set("User-Agent", fetchUA)
 		req.Header.Set("Accept", "text/html,application/json,text/plain,*/*")
-		client := &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: timeout,
-			},
-		}
+		var redirects []string
+		client := newFetchClient(timeout, func(target string) error {
+			if ctx.CheckRedirect != nil {
+				if err := ctx.CheckRedirect(target); err != nil {
+					return err
+				}
+			}
+			redirects = append(redirects, target)
+			return nil
+		})
+		defer client.CloseIdleConnections()
 		resp, err := client.Do(req)
 		if err != nil {
 			return Result{IsErr: true, Output: err.Error()}
@@ -202,9 +294,7 @@ func registerFetch(r *Registry) {
 			}
 		}
 		out := fmt.Sprintf("HTTP %d (%s)\n%s%s", resp.StatusCode, resp.Header.Get("Content-Type"), body, truncatedNote)
-		fetchLRU.put(key, out, "")
+		fetchLRU.put(key, out, "", redirects...)
 		return Result{Output: out}
 	})
 }
-
-

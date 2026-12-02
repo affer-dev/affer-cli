@@ -1,7 +1,12 @@
 package permissions
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/affer-dev/affer/internal/tools"
 )
 
 func engine(cfg Config) *Engine {
@@ -123,7 +128,7 @@ func TestAcceptEdits(t *testing.T) {
 
 func TestSessionAllow(t *testing.T) {
 	e := engine(Config{})
-	e.Session.AddSessionAllow("bash")
+	e.AllowSessionCall(bashCall("make build"))
 	if d := e.Evaluate(bashCall("make build"), ""); d.Tier != TierAllowSession {
 		t.Errorf("session allow failed: %v (%s)", d.Tier, d.Reason)
 	}
@@ -188,5 +193,268 @@ func TestInteractivePromptPersistence(t *testing.T) {
 	}
 	if d := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": "x", "content": "y"}}, ""); d.Tier != TierAllowSession {
 		t.Errorf("user session-allow failed: %v", d.Tier)
+	}
+}
+
+// Deny rules must catch a banned command anywhere in a shell chain, even when
+// the chain as a whole is not a prefix match and even in bypass mode.
+func TestBashDenyMatchesChainedSegments(t *testing.T) {
+	for _, mode := range []Mode{ModeDefault, ModeBypass} {
+		e := engine(Config{Mode: mode, Rules: Rules{Deny: []string{"Bash(rm:*)"}}})
+		for _, cmd := range []string{
+			"echo ok && rm -rf /",
+			"bash -c 'rm -rf /'",
+			"bash --norc -c 'rm -rf /'",
+			"bash --rcfile /tmp/rc -c 'rm -rf /'",
+			"echo ok && sh -c 'rm file'",
+			"eval 'rm -rf /'",
+			"echo ok; rm file",
+			"$(rm file)",
+			"`rm file`",
+			"echo ok || rm file",
+			"echo ok | rm file",
+			"echo ok & rm file",
+			"echo ok\nrm file",
+		} {
+			d := e.Evaluate(bashCall(cmd), "")
+			if d.Tier != TierDeny || !strings.Contains(d.Reason, "matched deny rule") {
+				t.Errorf("mode %v: %q must be denied, got %v (%s)", mode, cmd, d.Tier, d.Reason)
+			}
+		}
+		// A chain that never invokes the banned command stays allowed.
+		if d := e.Evaluate(bashCall("echo ok && ls -la"), ""); strings.Contains(d.Reason, "matched deny rule") {
+			t.Errorf("mode %v: harmless chain hit the deny rule: %s", mode, d.Reason)
+		}
+	}
+}
+
+// A resolved path outside Root (and outside AdditionalDirs) is denied, and
+// bypassPermissions does not widen the workspace.
+func TestWorkspaceBoundary(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	escaped := filepath.Join(outside, "x.txt")
+	relEscape := filepath.Join("..", filepath.Base(outside), "x.txt")
+
+	e := engine(Config{Root: root})
+	for _, raw := range []string{escaped, relEscape} {
+		d := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": raw}}, "")
+		if d.Tier != TierDeny || !strings.Contains(d.Reason, "path outside workspace") {
+			t.Errorf("%q must be outside the workspace, got %v (%s)", raw, d.Tier, d.Reason)
+		}
+	}
+	if d := e.Evaluate(ToolCall{Tool: "patch", PatchPaths: []string{relEscape}}, ""); d.Tier != TierDeny || !strings.Contains(d.Reason, "path outside workspace") {
+		t.Errorf("patch escape must be denied, got %v (%s)", d.Tier, d.Reason)
+	}
+	inside := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join("sub", "ok.txt")}}, "")
+	if strings.Contains(inside.Reason, "path outside workspace") {
+		t.Errorf("inside path wrongly treated as escape: %s", inside.Reason)
+	}
+
+	bypass := engine(Config{Mode: ModeBypass, Root: root})
+	if d := bypass.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": escaped}}, ""); d.Tier != TierDeny {
+		t.Errorf("bypass must not allow an escape, got %v (%s)", d.Tier, d.Reason)
+	}
+
+	withDir := engine(Config{Root: root, AdditionalDirs: []string{outside}})
+	if d := withDir.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": escaped}}, ""); strings.Contains(d.Reason, "path outside workspace") {
+		t.Errorf("AdditionalDirs entry must be allowed, got %v (%s)", d.Tier, d.Reason)
+	}
+}
+
+// Rules written relative to the repo must match an absolute call path, and
+// traversal segments must not fool them.
+func TestPathRulesMatchCanonicalForms(t *testing.T) {
+	root := t.TempDir()
+	e := engine(Config{Root: root, Rules: Rules{Allow: []string{"Write(src/**)"}}})
+	for _, raw := range []string{
+		filepath.Join(root, "src", "a.go"),
+		filepath.Join("src", "a.go"),
+		filepath.Join("src", "..", "src", "a.go"),
+	} {
+		d := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": raw}}, "")
+		if d.Tier != TierAllowOnce {
+			t.Errorf("%q should match Write(src/**), got %v (%s)", raw, d.Tier, d.Reason)
+		}
+	}
+	if d := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join(root, "src", "..", "other", "a.go")}}, ""); d.Tier == TierAllowOnce {
+		t.Error("path outside src must not match Write(src/**)")
+	}
+
+	deny := engine(Config{Root: root, Rules: Rules{Deny: []string{"Write(src/secret/**)"}}})
+	if d := deny.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join(root, "src", "secret", "key")}}, ""); d.Tier != TierDeny {
+		t.Errorf("absolute path must match relative deny rule, got %v (%s)", d.Tier, d.Reason)
+	}
+}
+
+// A symlinked directory pointing outside the workspace must not launder an
+// escape into an apparently relative path.
+func TestWorkspaceBoundarySymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	e := engine(Config{Root: root})
+	d := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join("link", "x.txt")}}, "")
+	if d.Tier != TierDeny || !strings.Contains(d.Reason, "path outside workspace") {
+		t.Errorf("symlink escape must be denied, got %v (%s)", d.Tier, d.Reason)
+	}
+}
+
+func TestCheckFetchRedirect(t *testing.T) {
+	e := engine(Config{Rules: Rules{Deny: []string{"Fetch(domain:evil.example)"}}})
+	if err := e.CheckFetchRedirect("https://evil.example/x"); err == nil {
+		t.Error("deny rule must block a redirect target")
+	}
+	if err := e.CheckFetchRedirect("https://good.example/x"); err != nil {
+		t.Errorf("unrelated redirect blocked: %v", err)
+	}
+	ask := engine(Config{Rules: Rules{Ask: []string{"Fetch(domain:ask.example)"}}})
+	if err := ask.CheckFetchRedirect("https://ask.example/x"); err == nil {
+		t.Error("ask rule must block an unattended redirect")
+	}
+}
+
+func TestWorkspaceApprovalReturnsOnlyCallPaths(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	e := engine(Config{Root: root})
+	e.AskFn = func(call ToolCall, preview string) (Tier, error) { return TierAllowOnce, nil }
+	d := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join(outside, "x.txt")}}, "")
+	if d.Tier != TierAllowOnce || !strings.Contains(d.Reason, "outside workspace") {
+		t.Fatalf("approval did not allow the path: %v (%s)", d.Tier, d.Reason)
+	}
+	if len(e.AdditionalDirsList()) != 0 || len(d.AllowedPaths) != 1 || d.AllowedPaths[0] != filepath.Join(outside, "x.txt") {
+		t.Fatalf("one-time approval widened persistent directories or lost the exact grant: %+v dirs=%v", d, e.AdditionalDirsList())
+	}
+	e.AskFn = nil
+	if got := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join(outside, "x.txt")}}, ""); got.Tier != TierDeny {
+		t.Fatalf("one-time outside grant was silently reused: %+v", got)
+	}
+}
+
+func TestSessionShellAllowIsCommandScoped(t *testing.T) {
+	e := engine(Config{})
+	prompts := 0
+	e.AskFn = func(ToolCall, string) (Tier, error) { prompts++; return TierAllowSession, nil }
+	e.Evaluate(bashCall("go test ./internal/tools"), "")
+	e.Evaluate(bashCall("go test ./internal/tools"), "")
+	if prompts != 1 {
+		t.Fatalf("exact command was not remembered: prompts=%d", prompts)
+	}
+	e.Evaluate(bashCall("go test ./..."), "")
+	if prompts != 2 {
+		t.Fatalf("allow for one command authorized a different command: prompts=%d", prompts)
+	}
+	e.SetSessionAllowed([]string{"bash", "run_shell"})
+	if len(e.SessionAllowedList()) != 0 {
+		t.Fatal("global shell grants must not be restored")
+	}
+}
+
+func TestRestrictiveRulesCoverEquivalentTools(t *testing.T) {
+	for _, rule := range []string{"Edit(.env)", "Read(.env)", "Bash(rm:*)"} {
+		var calls []ToolCall
+		switch rule {
+		case "Edit(.env)":
+			calls = []ToolCall{{Tool: "write", Args: map[string]any{"path": ".env"}}, {Tool: "patch", PatchPaths: []string{".env"}}}
+		case "Read(.env)":
+			calls = []ToolCall{{Tool: "view", Args: map[string]any{"path": ".env"}}, {Tool: "grep", Args: map[string]any{"path": ".env"}}}
+		case "Bash(rm:*)":
+			calls = []ToolCall{{Tool: "run_shell", Args: map[string]any{"command": "rm file"}}}
+		}
+		for _, call := range calls {
+			e := engine(Config{Mode: ModeBypass, Rules: Rules{Deny: []string{rule}}})
+			if got := e.Evaluate(call, ""); got.Tier != TierDeny {
+				t.Errorf("%s did not deny %s: %+v", rule, call.Tool, got)
+			}
+			ask := engine(Config{Mode: ModeAcceptEdits, Rules: Rules{Ask: []string{rule}}})
+			if got := ask.Evaluate(call, ""); got.Tier != TierAsk {
+				t.Errorf("%s did not require approval for %s: %+v", rule, call.Tool, got)
+			}
+		}
+	}
+	for _, command := range []string{"if true; then rm file; fi", "{ rm file; }", ">out rm file", "r\\m file", "sudo -n rm file"} {
+		e := engine(Config{Mode: ModeBypass, Rules: Rules{Deny: []string{"Bash(rm:*)"}}})
+		if got := e.Evaluate(bashCall(command), ""); got.Tier != TierDeny {
+			t.Errorf("explicit deny was bypassed by %q: %+v", command, got)
+		}
+	}
+}
+
+func TestAbsoluteGlobAndPlanBoundary(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	e := engine(Config{Root: root, Mode: ModeBypass})
+	call := ToolCall{Tool: "glob", Args: map[string]any{"pattern": filepath.ToSlash(filepath.Join(outside, "**", "*.txt"))}}
+	if got := e.Evaluate(call, ""); got.Tier != TierDeny || !strings.Contains(got.Reason, "outside workspace") {
+		t.Fatalf("absolute glob bypassed workspace approval: %+v", got)
+	}
+	plan := engine(Config{Root: root, Mode: ModePlan})
+	prompted := false
+	plan.AskFn = func(ToolCall, string) (Tier, error) { prompted = true; return TierAllowOnce, nil }
+	if got := plan.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join(outside, "new.txt")}}, ""); got.Tier != TierDeny || prompted {
+		t.Fatalf("boundary approval overrode plan mode: %+v, prompted=%v", got, prompted)
+	}
+}
+
+func TestSavedOutputCanBeReadWithoutWideningWorkspace(t *testing.T) {
+	root, output := t.TempDir(), t.TempDir()
+	registry := tools.NewRegistry()
+	registry.Add(tools.Def{Name: "external"}, func(*tools.Context, map[string]any) tools.Result {
+		return tools.Result{Output: strings.Repeat("recoverable line\n", 3000)}
+	})
+	ctx := &tools.Context{Root: root, OutputDir: output}
+	result := registry.Run(ctx, "external", "{}")
+	if result.IsErr || !strings.Contains(result.Output, "saved to ") {
+		t.Fatalf("output was not saved: %+v", result)
+	}
+	files, err := os.ReadDir(output)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one saved result, files=%d err=%v", len(files), err)
+	}
+	path := filepath.Join(output, files[0].Name())
+	e := engine(Config{Root: root})
+	call := ToolCall{Tool: "read", Args: map[string]any{"path": path}}
+	if got := e.Evaluate(call, ""); got.Tier != TierAllowOnce || got.Reason != "saved tool output" {
+		t.Fatalf("saved output needs an unrelated workspace prompt: %+v", got)
+	}
+	if !e.ReadPathAllowed(path) {
+		t.Fatal("saved output failed the read callback")
+	}
+	if got := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": path}}, ""); got.Tier != TierDeny {
+		t.Fatalf("saved-output exception granted writes: %+v", got)
+	}
+	e.Cfg.Rules.Deny = []string{"Read"}
+	if got := e.Evaluate(call, ""); got.Tier != TierDeny {
+		t.Fatalf("saved-output exception overrode explicit read deny: %+v", got)
+	}
+}
+
+func TestMcpPrefixRequiresServerBoundary(t *testing.T) {
+	e := engine(Config{Rules: Rules{Allow: []string{"mcp__server"}}})
+	if got := e.Evaluate(ToolCall{Tool: "mcp__server_evil__tool"}, ""); got.Tier == TierAllowOnce {
+		t.Fatalf("server prefix authorized another server: %+v", got)
+	}
+}
+
+func TestSessionOutsideApprovalDoesNotGrantSiblings(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	path := filepath.Join(outside, "allowed.txt")
+	e := engine(Config{Root: root})
+	e.AskFn = func(ToolCall, string) (Tier, error) { return TierAllowSession, nil }
+	call := ToolCall{Tool: "write", Args: map[string]any{"path": path}}
+	if got := e.Evaluate(call, ""); got.Tier != TierAllowSession || len(got.AllowedPaths) != 1 {
+		t.Fatalf("missing initial scoped grant: %+v", got)
+	}
+	e.AskFn = nil
+	if got := e.Evaluate(call, ""); got.Tier != TierAllowSession || len(got.AllowedPaths) != 1 || got.AllowedPaths[0] != path {
+		t.Fatalf("exact outside grant was not remembered: %+v", got)
+	}
+	if got := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join(outside, "sibling.txt")}}, ""); got.Tier != TierDeny {
+		t.Fatalf("session grant authorized an unapproved sibling: %+v", got)
+	}
+	if len(e.AdditionalDirsList()) != 0 {
+		t.Fatal("session call approval changed persistent workspace roots")
 	}
 }

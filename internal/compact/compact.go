@@ -56,7 +56,7 @@ func messageChars(msg schema.Message) string {
 	var parts []string
 	for _, p := range msg.Parts {
 		switch p.Type {
-		case schema.PartText:
+		case schema.PartText, schema.PartContext:
 			parts = append(parts, p.Text)
 		case schema.PartReasoning:
 			// reasoning is never replayed; skip
@@ -70,7 +70,7 @@ func messageChars(msg schema.Message) string {
 		case schema.PartToolResult:
 			parts = append(parts, fmt.Sprintf("[tool_result %s]: %s", p.CallID, p.Output))
 		case schema.PartAttachment:
-			parts = append(parts, fmt.Sprintf("[attachment %s]", p.Path))
+			parts = append(parts, fmt.Sprintf("[attachment %s] %s", p.Path, p.Text))
 		}
 	}
 	text := string(msg.Role) + ": " + strings.Join(parts, "\n")
@@ -285,24 +285,33 @@ func Compact(ctx context.Context, opts Options) (string, error) {
 	return compactMessages(ctx, opts, msgs)
 }
 
-func isToolResultOnly(m schema.Message) bool {
-	if m.Role != schema.RoleUser || len(m.Parts) == 0 {
+// isUserTurn reports whether m carries user input. A user-role message that
+// holds only tool results, attachments returned by tools, and/or host context
+// (PartContext: runtime snapshot, hook output, subtree memory) is not a turn.
+func isUserTurn(m schema.Message) bool {
+	if m.Role != schema.RoleUser {
 		return false
 	}
-	hasTR := false
+	hasResult, hasAttachment := false, false
 	for _, p := range m.Parts {
-		if p.Type == schema.PartToolResult {
-			hasTR = true
-		} else if p.Type == schema.PartText && strings.TrimSpace(p.Text) != "" {
-			return false
+		switch p.Type {
+		case schema.PartText:
+			if strings.TrimSpace(p.Text) != "" {
+				return true
+			}
+		case schema.PartToolResult:
+			hasResult = true
+		case schema.PartAttachment:
+			hasAttachment = true
 		}
 	}
-	return hasTR
+	return hasAttachment && !hasResult
 }
 
-// RecoverContext compacts everything except the last non-tool-result user
-// turn (keepLastUserTurn=true). After compaction those trailing messages are
-// re-appended so the next provider round still sees the full active turn.
+// RecoverContext compacts everything except the last user turn
+// (keepLastUserTurn=true), skipping messages that hold only tool results or
+// host context. After compaction those trailing messages are re-appended so
+// the next provider round still sees the full active turn.
 func RecoverContext(ctx context.Context, opts Options) (string, error) {
 	msgs, err := opts.Store.History(opts.SessionID, true)
 	if err != nil {
@@ -310,7 +319,7 @@ func RecoverContext(ctx context.Context, opts Options) (string, error) {
 	}
 	lastUser := -1
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == schema.RoleUser && !isToolResultOnly(msgs[i]) {
+		if isUserTurn(msgs[i]) {
 			lastUser = i
 			break
 		}
@@ -377,8 +386,10 @@ func compactMessages(ctx context.Context, opts Options, msgs []schema.Message) (
 		return msg.ID, err
 	}
 	if opts.SummarizerUsage != nil {
-		u := opts.SummarizerUsage
-		opts.Store.AddUsage(opts.SessionID, int64(u.Input), int64(u.Output), int64(u.CacheRead), u.ComputeCost(opts.Price), false)
+		u := *opts.SummarizerUsage
+		u.PricingUnknown = u.PricingUnknown || opts.Price.PricingUnknown
+		u.Cost = u.ComputeCost(opts.Price)
+		opts.Store.AddUsageRecord(opts.SessionID, u, false)
 	}
 	opts.Store.SetLastInputTokens(opts.SessionID, EstimateTokens(summary))
 	return msg.ID, nil

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,7 +16,7 @@ import (
 
 // Command is a loaded custom command.
 type Command struct {
-	Name        string `json:"name"`  // e.g. "project:sub:fix"
+	Name        string `json:"name"` // e.g. "project:sub:fix"
 	Description string `json:"description,omitempty"`
 	ArgHint     string `json:"argumentHint,omitempty"`
 	Agent       string `json:"agent,omitempty"`
@@ -118,6 +119,8 @@ type ExpandOptions struct {
 	// ConfirmShell gates !`cmd` execution; nil = refuse.
 	ConfirmShell func(cmd string) bool
 	ShellTimeout time.Duration
+	// Context cancels running !`cmd` lines; nil means context.Background.
+	Context context.Context
 }
 
 // SplitArgs tokenizes command arguments respecting single/double quotes and
@@ -130,7 +133,7 @@ func SplitArgs(raw string) []string {
 	for i := 0; i < len(raw); i++ {
 		ch := raw[i]
 		if quote != 0 {
-			if ch == '\\' && quote == '"' && i+1 < len(raw) {
+			if ch == '\\' && quote == '"' && i+1 < len(raw) && (raw[i+1] == '"' || raw[i+1] == '\\') {
 				i++
 				cur.WriteByte(raw[i])
 				continue
@@ -154,9 +157,11 @@ func SplitArgs(raw string) []string {
 			quote = ch
 		case '\\':
 			inToken = true
-			if i+1 < len(raw) {
+			if i+1 < len(raw) && strings.ContainsRune(" \t\r\n\\\"'", rune(raw[i+1])) {
 				i++
 				cur.WriteByte(raw[i])
+			} else {
+				cur.WriteByte(ch)
 			}
 		default:
 			inToken = true
@@ -215,10 +220,15 @@ func findMaxPositional(body string) int {
 	return maxN
 }
 
-// Expand substitutes $ARGUMENTS, $1..$N, $NAME, KEY=VAL placeholders with strict
-// identifier boundaries, @file (root-bounded), and !`cmd` in a single variable pass
-// so inserted values never undergo recursive or regex expansion.
+// Expand fills a command template. @file and !`cmd` directives are taken only
+// from the template itself and their output is inserted verbatim. $ARGUMENTS,
+// $1..$N, $NAME and KEY=VAL placeholders are substituted afterwards, only on
+// the remaining template lines, so arguments can never create a directive and
+// inserted values never undergo recursive or regex expansion.
 func Expand(cmd Command, opts ExpandOptions) (string, error) {
+	if opts.Context != nil && opts.Context.Err() != nil {
+		return "", opts.Context.Err()
+	}
 	tokens := SplitArgs(opts.Args)
 	kvMap := map[string]string{}
 	for _, kv := range tokens {
@@ -226,31 +236,74 @@ func Expand(cmd Command, opts ExpandOptions) (string, error) {
 			kvMap[strings.ToUpper(kv[:idx])] = kv[idx+1:]
 		}
 	}
-	maxPos := findMaxPositional(cmd.Body)
+	lines := strings.Split(cmd.Body, "\n")
+	directive := make([]bool, len(lines))
+	var plain []string
+	for i, line := range lines {
+		if opts.Context != nil && opts.Context.Err() != nil {
+			return "", opts.Context.Err()
+		}
+		directive[i] = isFileDirective(line) || len(shellDirectives(line)) > 0
+		if !directive[i] {
+			plain = append(plain, line)
+		}
+	}
+	maxPos := findMaxPositional(strings.Join(plain, "\n"))
 
-	var out strings.Builder
 	usedArgs := false
-	rawBody := cmd.Body
-	for i := 0; i < len(rawBody); {
-		if rawBody[i] == '$' && i+1 < len(rawBody) && isIdentStart(rawBody[i+1]) {
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		if opts.Context != nil && opts.Context.Err() != nil {
+			return "", opts.Context.Err()
+		}
+		if directive[i] {
+			out[i] = expandDirective(line, opts)
+			if opts.Context != nil && opts.Context.Err() != nil {
+				return "", opts.Context.Err()
+			}
+			continue
+		}
+		var used bool
+		out[i], used = substitute(line, cmd.Name, opts.Args, tokens, kvMap, maxPos)
+		usedArgs = usedArgs || used
+	}
+
+	body := strings.Join(out, "\n")
+	if !usedArgs && strings.TrimSpace(opts.Args) != "" {
+		trimmed := strings.TrimSpace(body)
+		if trimmed == "" {
+			body = strings.TrimSpace(opts.Args)
+		} else {
+			body = trimmed + "\n\n" + strings.TrimSpace(opts.Args)
+		}
+	}
+	return body, nil
+}
+
+// substitute replaces placeholders in one template line.
+func substitute(line, name, args string, tokens []string, kvMap map[string]string, maxPos int) (string, bool) {
+	var out strings.Builder
+	used := false
+	for i := 0; i < len(line); {
+		if line[i] == '$' && i+1 < len(line) && isIdentStart(line[i+1]) {
 			j := i + 2
-			for j < len(rawBody) && isIdentChar(rawBody[j]) {
+			for j < len(line) && isIdentChar(line[j]) {
 				j++
 			}
-			ident := rawBody[i+1 : j]
+			ident := line[i+1 : j]
 			switch {
 			case ident == "ARGUMENTS":
-				out.WriteString(opts.Args)
-				usedArgs = true
+				out.WriteString(args)
+				used = true
 				i = j
 				continue
 			case ident == "NAME":
-				out.WriteString(cmd.Name)
+				out.WriteString(name)
 				i = j
 				continue
 			default:
 				if pos, ok := parsePositiveInt(ident); ok {
-					usedArgs = true
+					used = true
 					idx := pos - 1
 					if idx < len(tokens) {
 						if pos == maxPos {
@@ -264,65 +317,96 @@ func Expand(cmd Command, opts ExpandOptions) (string, error) {
 				}
 				if val, ok := kvMap[ident]; ok {
 					out.WriteString(val)
-					usedArgs = true
+					used = true
 					i = j
 					continue
 				}
 			}
 		}
-		out.WriteByte(rawBody[i])
+		out.WriteByte(line[i])
 		i++
 	}
+	return out.String(), used
+}
 
-	body := out.String()
-	if !usedArgs && strings.TrimSpace(opts.Args) != "" {
-		trimmed := strings.TrimSpace(body)
-		if trimmed == "" {
-			body = strings.TrimSpace(opts.Args)
+// isFileDirective reports a whole-line @path import.
+func isFileDirective(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return len(trimmed) > 1 && trimmed[0] == '@' && !strings.ContainsAny(trimmed, " \t")
+}
+
+type shellSpan struct{ start, end int } // byte range of !`cmd`, end exclusive
+
+// shellDirectives finds every non-empty inline !`cmd` span in line.
+func shellDirectives(line string) []shellSpan {
+	var spans []shellSpan
+	for from := 0; from < len(line); {
+		i := strings.Index(line[from:], "!`")
+		if i < 0 {
+			break
+		}
+		start := from + i
+		j := strings.IndexByte(line[start+2:], '`')
+		if j < 0 {
+			break
+		}
+		end := start + 2 + j + 1
+		if strings.TrimSpace(line[start+2:end-1]) != "" {
+			spans = append(spans, shellSpan{start, end})
+		}
+		from = end
+	}
+	return spans
+}
+
+// expandDirective resolves the directives of one template line. The leading
+// text and indentation of an inline !`cmd` line are kept.
+func expandDirective(line string, opts ExpandOptions) string {
+	if isFileDirective(line) {
+		target := strings.TrimPrefix(strings.TrimSpace(line), "@")
+		if runtime.GOOS == "windows" && strings.HasPrefix(target, "/") {
+			return "[file import refused: outside project root]"
+		}
+		full := target
+		if !filepath.IsAbs(target) {
+			full = filepath.Join(opts.ProjectRoot, target)
+		}
+		if !within(opts.ProjectRoot, full) {
+			return "[file import refused: outside project root]"
+		}
+		file, err := os.Open(full)
+		if err != nil {
+			return line
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			return "[file import refused: not a regular file]"
+		}
+		const maxImportBytes = 256 * 1024
+		data, err := io.ReadAll(io.LimitReader(file, maxImportBytes+1))
+		if err != nil {
+			return "[file import failed: " + err.Error() + "]"
+		}
+		if len(data) > maxImportBytes {
+			return "[file import refused: exceeds 256 KiB]"
+		}
+		return strings.TrimRight(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	}
+	var b strings.Builder
+	last := 0
+	for _, sp := range shellDirectives(line) {
+		b.WriteString(line[last:sp.start])
+		shellCmd := strings.TrimSpace(line[sp.start+2 : sp.end-1])
+		if opts.ConfirmShell == nil || !opts.ConfirmShell(shellCmd) {
+			b.WriteString("[shell expansion declined: " + shellCmd + "]")
 		} else {
-			body = trimmed + "\n\n" + strings.TrimSpace(opts.Args)
+			b.WriteString(runShell(opts.Context, shellCmd, opts.ProjectRoot, opts.ShellTimeout))
 		}
+		last = sp.end
 	}
-	// @file expansion, bounded by project root
-	var lines []string
-	for _, line := range strings.Split(body, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "@") && !strings.Contains(trimmed, " ") {
-			target := strings.TrimPrefix(trimmed, "@")
-			if runtime.GOOS == "windows" && strings.HasPrefix(target, "/") {
-				lines = append(lines, "[file import refused: outside project root]")
-				continue
-			}
-			full := target
-			if !filepath.IsAbs(target) {
-				full = filepath.Join(opts.ProjectRoot, target)
-			}
-			if !within(opts.ProjectRoot, full) {
-				lines = append(lines, "[file import refused: outside project root]")
-				continue
-			}
-			data, err := os.ReadFile(full)
-			if err != nil {
-				lines = append(lines, line)
-				continue
-			}
-			lines = append(lines, string(data))
-			continue
-		}
-		// !`cmd` shell expansion
-		if idx := strings.Index(trimmed, "!`"); idx >= 0 && strings.HasSuffix(trimmed, "`") {
-			shellCmd := trimmed[idx+2 : len(trimmed)-1]
-			if opts.ConfirmShell == nil || !opts.ConfirmShell(shellCmd) {
-				lines = append(lines, "[shell expansion declined: "+shellCmd+"]")
-				continue
-			}
-			out := runShell(shellCmd, opts.ProjectRoot, opts.ShellTimeout)
-			lines = append(lines, line[:idx]+out)
-			continue
-		}
-		lines = append(lines, line)
-	}
-	return strings.Join(lines, "\n"), nil
+	b.WriteString(line[last:])
+	return b.String()
 }
 
 func resolveExistingSymlinks(p string) string {
@@ -366,23 +450,35 @@ func within(root, target string) bool {
 }
 
 type syncOut struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+	mu        sync.Mutex
+	b         bytes.Buffer
+	truncated bool
 }
 
 func (s *syncOut) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.b.Write(p)
+	n := len(p)
+	const maxShellBytes = 256 * 1024
+	if room := maxShellBytes - s.b.Len(); len(p) > room {
+		p = p[:max(0, room)]
+		s.truncated = true
+	}
+	_, _ = s.b.Write(p)
+	return n, nil
 }
 
-func runShell(command, dir string, timeout time.Duration) string {
+func runShell(parent context.Context, command, dir string, timeout time.Duration) string {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	c := shellExec(ctx, command, dir)
+	c.WaitDelay = time.Second
 	var out syncOut
 	c.Stdout = &out
 	c.Stderr = &out
@@ -391,5 +487,9 @@ func runShell(command, dir string, timeout time.Duration) string {
 	}
 	out.mu.Lock()
 	defer out.mu.Unlock()
-	return strings.TrimRight(out.b.String(), "\r\n")
+	text := strings.ToValidUTF8(strings.TrimRight(out.b.String(), "\r\n"), "�")
+	if out.truncated {
+		text += "\n[command output truncated at 256 KiB]"
+	}
+	return text
 }

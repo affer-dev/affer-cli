@@ -11,6 +11,9 @@ import (
 // TestGate5ThemeRegistry verifies exactly 4 built-in themes with
 // mutually distinct palettes.
 func TestGate5ThemeRegistry(t *testing.T) {
+	// Palette completeness is a registry check; NO_COLOR intentionally zeros
+	// palette fields for rendering and is covered by the next test.
+	t.Setenv("NO_COLOR", "0")
 	names := tui.ThemeNames()
 	if len(names) != 4 {
 		t.Fatalf("ThemeNames() = %v, want exactly 4 themes", names)

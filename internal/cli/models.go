@@ -57,30 +57,38 @@ func (c *CLI) cmdModels(args []string) int {
 		return ExitOK
 	}
 
-	catalog := ai.LoadCatalog(cfg.Data.Directory)
+	catalog := ai.EffectiveCatalog(cfg.Data.Directory)
 	if catalog == nil {
 		catalog = map[string]schema.ModelPrice{}
 	}
-	if all {
-		for k, v := range ai.AllBuiltinCatalog() {
-			if _, ok := catalog[k]; !ok {
-				catalog[k] = v
+	// Configured custom IDs are discoverable even when the provider has no
+	// builtin catalog entry. Their price remains explicitly unknown.
+	if provider != "" {
+		if p := cfg.Providers[provider]; p != nil {
+			for _, id := range p.Models {
+				id = strings.TrimSpace(id)
+				if id == "" {
+					continue
+				}
+				if pref, bare := ai.ParseModelRef(id); pref == provider && bare != "" {
+					id = bare
+				}
+				ref := provider + "/" + id
+				if _, ok := catalog[ref]; !ok {
+					catalog[ref] = schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192, PricingUnknown: true}
+				}
 			}
 		}
 	}
 	if refresh || len(catalog) == 0 {
 		fetched := c.fetchCatalog(cfg, provider)
-		for k, v := range fetched {
-			catalog[k] = v
+		if len(fetched) > 0 {
+			// /models commonly omits rates and capability fields. Merge partial
+			// records so refresh cannot erase authoritative builtin/cache data or
+			// turn a known paid model into a free one.
+			catalog = ai.MergeCatalog(catalog, fetched)
+			_ = ai.SaveCatalog(cfg.Data.Directory, catalog)
 		}
-		// Always include the builtin preset entries so `affer models`
-		// works offline; the fetch result is merged on top.
-		for k, v := range ai.BuiltinCatalog(provider) {
-			if _, ok := catalog[k]; !ok {
-				catalog[k] = v
-			}
-		}
-		_ = ai.SaveCatalog(cfg.Data.Directory, catalog)
 	}
 
 	var keys []string
@@ -112,6 +120,10 @@ func (c *CLI) cmdModels(args []string) int {
 	}
 	for _, k := range keys {
 		p := catalog[k]
+		if p.PricingUnknown {
+			fmt.Fprintf(c.out(), "%s  ctx=%d  pricing=unknown\n", k, p.ContextWindow)
+			continue
+		}
 		fmt.Fprintf(c.out(), "%s  ctx=%d  in=$%.2f/1M  out=$%.2f/1M\n", k, p.ContextWindow, p.Input, p.Output)
 	}
 	return ExitOK

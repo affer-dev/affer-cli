@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -40,13 +41,17 @@ func (c *CLI) cmdUpgrade(args []string) int {
 		return ExitOK
 	}
 	fmt.Fprintf(c.out(), "update available: affer %s -> %s\n", Version, latest)
-	fmt.Fprintln(c.out(), "download the new release from https://github.com/affer-dev/affer/releases/latest")
+	fmt.Fprintln(c.out(), "download the new release from https://github.com/affer-dev/affer-cli/releases/latest")
 	return ExitError
 }
 
+// githubAPIBase is the GitHub API root; a variable so tests can point it at a
+// local server.
+var githubAPIBase = "https://api.github.com"
+
 // fetchLatestRelease queries the GitHub releases API for the latest tag.
 func fetchLatestRelease() string {
-	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/affer-dev/affer/releases/latest", nil)
+	req, err := http.NewRequest(http.MethodGet, githubAPIBase+"/repos/affer-dev/affer-cli/releases/latest", nil)
 	if err != nil {
 		return ""
 	}
@@ -63,7 +68,7 @@ func fetchLatestRelease() string {
 	var body struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&body); err != nil {
 		return ""
 	}
 	return strings.TrimPrefix(strings.TrimSpace(body.TagName), "v")

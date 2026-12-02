@@ -1,66 +1,52 @@
-# Model Pricing — Rationale for Cuts
+# Model pricing and cost estimates
 
-## Summary
+The built-in catalog records provider-published standard token rates checked
+on December 1, 2026. Updating this catalog changes affer's local cost estimate.
+The provider determines the actual bill.
 
-This document explains why we are reducing the per-token prices defined in
-`internal/ai/catalog.go` (`BuiltinCatalog`) and how the change affects cost
-accounting.
+## Catalog and units
 
-## Where prices are defined
+`internal/ai/catalog.go` defines preset model IDs, default models, prices,
+context windows, output defaults, and reasoning and attachment capabilities.
+`Input`, `Output`, `CacheIn` (cache writes), and `CacheOut` (cache reads) are
+USD per million tokens.
 
-All preset model prices live in one place:
+`EffectiveCatalog` combines built-ins with cached discovery through
+`MergeCatalog`. Sparse model-list responses preserve verified prices and
+capabilities. Legacy cache entries for known models use the current built-in
+metadata. OpenRouter discovery can supply published live token rates.
 
-- `internal/ai/catalog.go` → `BuiltinCatalog(provider string)` returns a
-  `map[string]schema.ModelPrice` per provider (anthropic, openai, gemini,
-  groq, deepseek, openrouter, ollama).
-- Prices are **USD per 1M tokens** (`Input`, `Output`, optional `CacheIn`,
-  `CacheOut`), plus metadata (`ContextWindow`, `DefaultMaxTokens`,
-  `CanReason`, `SupportsAttachments`).
+`PricingUnknown` distinguishes missing rates from verified zero-cost models.
+Unknown-priced usage keeps its token counts and contributes zero to the
+known-dollar subtotal. Usage and session records retain the uncertainty flag,
+and the CLI and TUI identify the incomplete cost estimate.
 
-Cost is computed in `internal/schema/schema.go` → `Usage.ComputeCost`:
+## Calculation and coverage
+
+`internal/schema/schema.go` calculates the covered text-token subtotal.
 
 ```
 cost = (input*Input + output*Output + cacheW*CacheIn + cacheR*CacheOut) / 1e6
 ```
 
-Cache rates fall back to `Input*1.25` (write) and `Input*0.10` (read) when
-`CacheIn`/`CacheOut` are zero.
+Missing cache rates retain the legacy `Input*1.25` write and `Input*0.10`
+read fallbacks. Current built-in entries supply explicit published cache
+rates where available.
 
-## Why we are cutting prices
+The scalar rates cover the standard base or short-prompt paid tier. They do
+not calculate prompt-length premiums, batch or fast-mode prices, regional
+charges, or separate tool, storage, audio, and image fees. Published temporary
+Gemini Flash rates switch on their documented expiration date. These limits
+apply even when all text-token rates are known.
 
-1. **Competitive positioning.** Several preset prices are above the current
-   market rate for equivalent models. Aligning them keeps affer attractive
-   versus competing coding agents.
-2. **Cheaper defaults drive adoption.** New users pick the default model per
-   provider (`DefaultModelForProvider`). Lowering the default model's price
-   reduces first-run sticker shock and improves conversion.
-3. **Cache economics.** Cache reads/writes are a large share of real spend in
-   long agent sessions. Explicit, lower `CacheIn`/`CacheOut` values reward
-   prompt caching and cut session cost more than headline input/output cuts.
-4. **Premium tier sanity.** Opus / Sonnet / GPT-4o class models dominate cost
-   per session. Trimming these has the highest absolute impact while budget
-   models (flash-lite, groq, deepseek-chat) stay untouched to preserve a free
-   / cheap tier.
-5. **Single source of truth.** Keeping every price in `BuiltinCatalog` means a
-   price change is one localized edit, not a scattered search-and-replace.
+## Sources and verification
 
-## Scope of the change
+- [OpenAI model specifications](https://developers.openai.com/api/docs/models)
+- [Claude model specifications and pricing](https://platform.claude.com/docs/en/models/overview)
+- [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing)
+- [OpenRouter model discovery](https://openrouter.ai/api/v1/models)
 
-- Edit only the `Input` / `Output` (and optionally `CacheIn` / `CacheOut`)
-  fields inside `BuiltinCatalog` in `internal/ai/catalog.go`.
-- Do **not** change `ComputeCost` or the `ModelPrice` struct — the formula and
-  fallbacks stay as-is so existing sessions and tests remain valid.
-- Metadata fields (`ContextWindow`, `DefaultMaxTokens`, `CanReason`,
-  `SupportsAttachments`) are unchanged.
-
-## Verification
-
-After editing prices:
-
-```bash
-go build ./...
-go test ./...
-```
-
-`internal/schema/schema_test.go` covers the cost math and cache fallbacks;
-`internal/ai/ai_test.go` covers catalog behavior. All must stay green.
+Run `go build ./...`, `go test ./...`, and `go vet ./...` after changing
+catalog or accounting logic. Catalog tests cover current defaults, partial
+discovery, cache upgrades, and unknown pricing. Schema and store tests cover
+cost math and persistent usage totals.

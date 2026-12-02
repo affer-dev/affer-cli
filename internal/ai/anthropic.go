@@ -28,7 +28,10 @@ func newAnthropicProvider(cfg ProviderConfig) *anthropicProvider {
 
 // Chat streams one anthropic /v1/messages completion.
 func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	price := p.cfg.Models[req.Model]
+	price, priced := p.cfg.Models[req.Model]
+	if !priced {
+		price.PricingUnknown = true
+	}
 
 	maxTok, errEv := p.precheck(req, price)
 	ch := make(chan schema.AiEvent, maxStreamEventSize)
@@ -44,7 +47,7 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (chan sch
 		defer close(ch)
 		max := maxTok
 		for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
-			body, err := p.buildBody(req, msgs, max, req.ThinkingBudget > 0)
+			body, err := p.buildBody(req, msgs, max, req.ThinkingBudget > 0 || req.ReasoningEffort != "")
 			if err != nil {
 				emitError(ctx, ch, http.StatusInternalServerError, "ai: anthropic: build request: "+err.Error())
 				return
@@ -244,6 +247,7 @@ func (st *anthropicStream) handle(payload string) bool {
 
 func (st *anthropicStream) emitUsage() {
 	u := st.usage
+	u.PricingUnknown = u.PricingUnknown || st.price.PricingUnknown
 	u.Cost = u.ComputeCost(st.price)
 	sendEvent(st.ctx, st.ch, schema.AiEvent{Type: "usage", Usage: &u})
 }
@@ -317,7 +321,9 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 		body["tools"] = tools
 	}
 
-	if thinking && req.ThinkingBudget > 0 && maxTokens > 1024 {
+	if thinking && claudeAdaptiveThinkingModel(req.Model) {
+		body["thinking"] = map[string]any{"type": "adaptive"}
+	} else if thinking && req.ThinkingBudget > 0 && maxTokens > 1024 {
 		budget := req.ThinkingBudget
 		if budget >= maxTokens {
 			budget = maxTokens - 1024
@@ -329,6 +335,9 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 			body["thinking"] = map[string]any{"type": "enabled", "budget_tokens": budget}
 		}
 	}
+	if effort := claudeOutputEffort(req.Model, req.ReasoningEffort); thinking && effort != "" {
+		body["output_config"] = map[string]any{"effort": effort}
+	}
 
 	// Messages.
 	var wireMsgs []map[string]any
@@ -337,10 +346,10 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 		if m.Role == schema.RoleAssistant {
 			role = "assistant"
 		}
-		var blocks []map[string]any
+		var blocks, resultBlocks []map[string]any
 		for _, part := range m.Parts {
 			switch part.Type {
-			case schema.PartText:
+			case schema.PartText, schema.PartContext:
 				if part.Text == "" {
 					continue
 				}
@@ -361,13 +370,22 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 					"input": jsonArgs(part.Args, part.InvalidArgs),
 				})
 			case schema.PartToolResult:
-				blocks = append(blocks, map[string]any{
+				block := map[string]any{
 					"type":        "tool_result",
 					"tool_use_id": part.CallID,
 					"content":     capReplay(part.Output),
 					"is_error":    part.IsError,
-				})
+				}
+				if role == "user" {
+					resultBlocks = append(resultBlocks, block)
+				} else {
+					blocks = append(blocks, block)
+				}
 			case schema.PartAttachment:
+				if strings.HasPrefix(part.Mime, "text/") {
+					blocks = append(blocks, map[string]any{"type": "text", "text": "[Attached file: " + part.Path + "]\n" + part.Text})
+					continue
+				}
 				data, err := os.ReadFile(part.Path)
 				if err != nil {
 					return nil, fmt.Errorf("read attachment %q: %w", part.Path, err)
@@ -388,6 +406,7 @@ func (p *anthropicProvider) buildBody(req ChatRequest, msgs []schema.Message, ma
 				// reasoning/finish parts are never replayed
 			}
 		}
+		blocks = append(resultBlocks, blocks...)
 		if len(blocks) == 0 {
 			continue
 		}

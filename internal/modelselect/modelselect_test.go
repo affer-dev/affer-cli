@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/config"
 )
 
@@ -70,8 +71,8 @@ func TestPickModelForProviderUsesRecentBeforeStarter(t *testing.T) {
 
 	// Connecting a provider with no recent model falls back to its starter model.
 	gotOpenAI := PickModelForProvider(cfg, dataDir, "openai", nil)
-	if gotOpenAI != "openai/gpt-4o" {
-		t.Fatalf("expected openai starter openai/gpt-4o, got %q", gotOpenAI)
+	if want := ai.DefaultModelForProvider("openai"); gotOpenAI != want {
+		t.Fatalf("expected openai starter %q, got %q", want, gotOpenAI)
 	}
 }
 
@@ -91,7 +92,7 @@ func TestFallsBackToSessionModelsAndConnectedProvider(t *testing.T) {
 
 	// With neither tui-state nor sessions, picks connected provider's starter model.
 	gotStarter := ResolveInitial(ResolveOptions{Cfg: cfg, DataDir: dataDir})
-	if gotStarter != "openrouter/anthropic/claude-sonnet-4.5" {
-		t.Fatalf("expected connected openrouter starter model, got %q", gotStarter)
+	if want := ai.DefaultModelForProvider("openrouter"); gotStarter != want {
+		t.Fatalf("expected connected openrouter starter model %q, got %q", want, gotStarter)
 	}
 }

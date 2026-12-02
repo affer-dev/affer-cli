@@ -60,6 +60,7 @@ type ViewModel struct {
 
 	// Cost/tokens accumulated across rounds (for /cost, /tokens).
 	InputTokens, OutputTokens, CacheTokens int64
+	PricingUnknown                         bool
 	turnOutputTokens                       int64
 	CompleteReason                         schema.CompletionReason
 
@@ -166,6 +167,7 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		}
 	case "round_end":
 		if ev.Usage != nil {
+			vm.PricingUnknown = vm.PricingUnknown || ev.Usage.PricingUnknown
 			m := vm.assistantByID(ev.MessageID)
 			if m != nil {
 				m.Usage = ev.Usage

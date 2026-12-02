@@ -55,6 +55,9 @@ type slashMatch struct {
 	Source  SourceKind
 	Fill    string // full replacement text when IsArg is true
 	IsArg   bool
+	IsFile  bool
+	FileDir bool
+	Cursor  int
 }
 
 type catalogRefreshedMsg struct {
@@ -303,6 +306,9 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 	if matches[0].IsArg {
 		hdrLeft = "Arguments"
 	}
+	if matches[0].IsFile {
+		hdrLeft = "Files"
+	}
 	hdrRight := "esc"
 	if total > vis {
 		hdrRight = fmt.Sprintf("%d/%d · esc", selectedIdx+1, total)
@@ -524,6 +530,8 @@ func formatModelBadge(c ModelChoice) string {
 		}
 	}
 	switch {
+	case c.Price.PricingUnknown:
+		parts = append(parts, "rates unknown")
 	case c.Provider == "ollama":
 		parts = append(parts, "Local")
 	case c.Price.Input == 0 && c.Price.Output == 0:
@@ -554,6 +562,7 @@ var builtinShortcuts = []helpShortcut{
 	{"Ctrl+T", "open theme picker"},
 	{"Ctrl+O", "expand thinking / tool output"},
 	{"Shift+Enter", "insert newline in composer"},
+	{"Ctrl+V / Alt+V", "paste clipboard image or text"},
 	{"PgUp / PgDn", "scroll conversation"},
 }
 
@@ -1296,6 +1305,7 @@ func (m model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			} else {
 				m.renderCache = NewRenderCache()
 				m.scrollOffset = 0
+				m.scrollPinned = false
 			}
 			m.closeModal(false)
 			return m, nil

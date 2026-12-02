@@ -1,17 +1,18 @@
 <div align="center">
 
-<img src="docs/assets/banner.png" alt="affer banner" width="100%" />
+<img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/banner.png" alt="affer banner" width="100%" />
 
 <br />
 
-# affer
+# affer (`@affer-dev/cli`)
 
 **A fast, zero-CGO Go coding agent CLI and interactive terminal UI — with durable sessions, split-pane diffs, extensible MCP/LSP/hooks, and an offline self-improving harness loop.**
 
+[![npm](https://img.shields.io/npm/v/@affer-dev/cli?style=flat-square&logo=npm&logoColor=white&color=CB3837)](https://www.npmjs.com/package/@affer-dev/cli)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
-[![Single Static Binary](https://img.shields.io/badge/CGO-0%20(SQLite%20WAL)-9ECE6A?style=flat-square)](go.mod)
+[![Single Static Binary](https://img.shields.io/badge/CGO-0%20(SQLite%20WAL)-9ECE6A?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/go.mod)
 [![Themes](https://img.shields.io/badge/Themes-4%20Built--in-D97757?style=flat-square)](#themes)
-[![License: MIT](https://img.shields.io/badge/License-MIT-7AA2F7?style=flat-square)](package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-7AA2F7?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/package.json)
 
 [Quick Start](#quick-start) · [Interactive TUI](#interactive-tui) · [Split-Pane Diff](#split-pane-diff-viewer) · [Self-Improvement (RSI)](#recursive-self-improvement-rsi) · [CLI Reference](#cli-reference) · [Architecture](#architecture)
 
@@ -20,7 +21,7 @@
 ---
 
 <p align="center">
-  <img src="docs/assets/tui-workspace.png" alt="affer interactive terminal UI workspace showing welcome card, tool execution, markdown reply, and composer" width="92%" />
+  <img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/tui-workspace.png" alt="affer interactive terminal UI workspace showing welcome card, tool execution, markdown reply, and composer" width="92%" />
 </p>
 
 ## Why affer?
@@ -36,7 +37,27 @@
 
 ## Quick Start
 
-### Install from Source
+### Install via npm (Recommended)
+
+Prebuilt static binaries are published on npm as [`@affer-dev/cli`](https://www.npmjs.com/package/@affer-dev/cli) (requires **Node.js >= 18**; no Go toolchain needed):
+
+```bash
+# Install globally
+npm install -g @affer-dev/cli
+
+# Or run directly without installing globally
+npx @affer-dev/cli
+```
+
+Verify the `affer` command is installed:
+
+```bash
+affer --version
+```
+
+Prebuilt targets bundled in `@affer-dev/cli`: `win32-x64` (Windows x64), `linux-x64`, `linux-arm64`, `darwin-x64` (macOS Intel), and `darwin-arm64` (macOS Apple Silicon).
+
+### Install from Source (Go 1.27+)
 
 ```bash
 git clone https://github.com/affer-dev/affer-cli.git
@@ -48,9 +69,8 @@ Or build locally:
 
 ```bash
 go build -o affer ./cmd/affer    # Windows: affer.exe
+npm run build:npm                # Cross-compile all npm dist/ binaries
 ```
-
-*(Cross-platform npm wrapper packaging is also defined in [package.json](package.json) / [scripts/build-npm.mjs](scripts/build-npm.mjs) as `@affer-dev/cli`.)*
 
 ### Connect a Provider & Launch
 
@@ -65,6 +85,8 @@ affer
 affer run "explain the repository layout"
 ```
 
+On the first launch in a folder, `affer` asks whether you trust it before the TUI starts; choosing **No** exits. Trust is remembered per folder and approves that folder's `affer.json` (hooks, MCP servers, LSPs, providers, permission rules). Non-interactive runs skip the prompt and load the project config in stripped form; pre-approve a workspace with `affer trust`.
+
 Verify your setup anytime with:
 
 ```bash
@@ -75,13 +97,15 @@ affer doctor
 
 ## Telemetry
 
-`affer` ships with **anonymous usage telemetry on by default** so the project can see which workflows, providers, and harness versions actually work in the field. It never sends prompts, model responses, source code, file paths, repository names, API keys, or environment values.
+`affer` ships with **anonymous usage telemetry off by default**. Nothing is exported until you opt in, so the project only sees workflows, providers, and harness versions from users who chose to share them. Telemetry never sends prompts, model responses, source code, file paths, repository names, API keys, or environment values.
+
+Opt in with `affer telemetry enable` (persisted to your global config) or `AFFER_TELEMETRY=remote affer ...` for one process. A project `affer.json` cannot turn telemetry on or redirect it unless you run `affer trust` for that workspace.
 
 **Collected:** CLI / slash-command name, exit code, duration, OS, CPU architecture, CLI version, terminal program, an anonymous random install UUID, provider and model family, token/cost totals, latency, error class, and RSI harness version. Signatures are sanitized (paths, UUIDs, and key-shaped strings stripped) before they leave the process. The collector applies a strict field allowlist, per-IP rate limits, and deletes everything older than **90 days**.
 
 **Never collected:** prompt or response text, source code, file contents, file paths, repository or branch names, hostnames, usernames, API keys, environment variables, IP addresses (only used transiently for rate limiting, never stored).
 
-Turn it off at any time:
+Leave it off — or turn it back off — at any time:
 
 ```text
 /telemetry off                          # TUI — writes telemetry.enabled=false to ~/.config/affer/affer.json
@@ -91,7 +115,7 @@ DO_NOT_TRACK=1 affer ...                # standard privacy env var
 affer --no-telemetry ...                # one invocation
 ```
 
-`/telemetry on`, `/telemetry local`, and `/telemetry remote` switch it back. Full field list and retention details: [PRIVACY.md](PRIVACY.md). To self-host the collector: [telemetry-worker/README.md](telemetry-worker/README.md).
+`/telemetry on`, `/telemetry local`, and `/telemetry remote` switch it back. Full field list and retention details: [PRIVACY.md](https://github.com/affer-dev/affer-cli/blob/main/PRIVACY.md). To self-host the collector: [telemetry-worker/README.md](https://github.com/affer-dev/affer-cli/blob/main/telemetry-worker/README.md).
 
 ---
 
@@ -104,7 +128,7 @@ Launch `affer` (or `affer tui`) in any workspace for the full terminal environme
 Run `/diff` inside a Git repository to open a dedicated two-pane review workspace with tracked hunks, untracked file previews, reviewed checkmarks (`space`), `All` / `File` mode (`tab` / `f`), and horizontal panning (`←` / `→`).
 
 <p align="center">
-  <img src="docs/assets/tui-diff.png" alt="affer interactive split-pane /diff viewer showing sidebar file list, review checkmark, and shaded unified hunks" width="92%" />
+  <img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/tui-diff.png" alt="affer interactive split-pane /diff viewer showing sidebar file list, review checkmark, and shaded unified hunks" width="92%" />
 </p>
 
 ### Built-in Tools & Capabilities
@@ -139,7 +163,7 @@ Run `/diff` inside a Git repository to open a dedicated two-pane review workspac
 `affer` includes an offline, deterministic harness engineering pipeline inside `affer rsi` that turns observed session friction into verified Tier-1 prompt guardrails — with **zero API cost** during evaluation and strict rollback protection:
 
 <p align="center">
-  <img src="docs/assets/rsi-loop.png" alt="affer rsi harness show, loop, and offline deterministic eval gate output" width="92%" />
+  <img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/rsi-loop.png" alt="affer rsi harness show, loop, and offline deterministic eval gate output" width="92%" />
 </p>
 
 1. **Harvest (Phase 1):** `affer rsi harvest` scans SQLite session transcripts into a deduplicated Self-Improvement Memory ledger (`<dataDir>/sim/ledger.jsonl`), classifying signals (`plan_mode_denial`, `permission_denial`, `invalid_tool_args`, `tool_error`, `tool_loop`, `hook_block`, `finish_error`).
@@ -176,8 +200,10 @@ affer rsi loop --from-sim
 | `affer auth <login\|logout\|status\|list>` | Manage provider credentials (`anthropic`, `openai`, `gemini`, `groq`, `deepseek`, `openrouter`, `ollama`) |
 | `affer config <list\|show\|get\|set>` | Inspect or edit JSONC configuration (`~/.config/affer/affer.json` & project `affer.json`) |
 | `affer mcp <list\|add\|remove\|serve-proxy>` | Configure stdio / Streamable HTTP MCP servers |
+| `affer trust` / `affer untrust` | Trust or revoke project `affer.json` in the current folder |
+| `affer telemetry <action>` | Inspect/toggle telemetry (`status`, `enable`, `disable`, `stats`, `rsi`, `inspect`, `clear`, `flush`) |
 | `affer serve [--port 3457]` | Start local REST + NDJSON streaming HTTP API |
-| `affer doctor` / `affer completion` | Environment diagnostics & shell completions (`bash`, `zsh`, `fish`) |
+| `affer doctor` / `affer upgrade` / `affer completion` | Environment checks, release updates, & shell completions (`bash`, `zsh`, `fish`) |
 
 ---
 
@@ -238,4 +264,4 @@ go test -count=1 ./...
 
 ## License
 
-[MIT](package.json)
+[MIT](https://github.com/affer-dev/affer-cli/blob/main/package.json)

@@ -169,7 +169,7 @@ func TestGate4ExitCodes(t *testing.T) {
 	dir := t.TempDir()
 	env := isolatedEnv(t)
 	code, out, _ := runBinary(t, dir, env, "", "--version")
-	if code != 0 || !strings.Contains(out, "0.0.1") {
+	if code != 0 || !strings.Contains(out, cli.Version) {
 		t.Fatalf("--version: exit=%d out=%q", code, out)
 	}
 	code, _, _ = runBinary(t, dir, env, "", "definitely-not-a-command")

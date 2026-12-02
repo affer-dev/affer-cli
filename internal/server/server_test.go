@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -263,3 +264,105 @@ func TestMethodAndPermissionRequired(t *testing.T) {
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }
+
+func TestSessionsAllIgnoredWhenProjectScoped(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "mine", ProjectDir: "/proj", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSession(&schema.Session{ID: "other", ProjectDir: "/other", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	s, tok := newTestServer(t, &fakeAgent{}, st, "/proj")
+	for _, q := range []string{"", "?all=1", "?all=true"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/sessions"+q, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /sessions%s status = %d", q, rec.Code)
+		}
+		var list []*schema.Session
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		for _, sess := range list {
+			if sess.ProjectDir != "/proj" {
+				t.Errorf("GET /sessions%s leaked %s from %s", q, sess.ID, sess.ProjectDir)
+			}
+		}
+	}
+	// Unbound servers still honor ?all=1.
+	all, allTok := newTestServer(t, &fakeAgent{}, st, "")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/sessions?all=1", nil)
+	req.Header.Set("Authorization", "Bearer "+allTok)
+	all.Handler().ServeHTTP(rec, req)
+	var list []*schema.Session
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("unbound ?all=1 should list both sessions, got %d", len(list))
+	}
+}
+
+func TestSessionsLimitClamped(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for i := 0; i < 205; i++ {
+		id := "s" + strings.Repeat("0", 3) + strconv.Itoa(i)
+		if _, err := st.CreateSession(&schema.Session{ID: id, ProjectDir: "/proj", TimeCreated: nowMs() + int64(i), TimeUpdated: nowMs() + int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, tok := newTestServer(t, &fakeAgent{}, st, "/proj")
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/sessions?limit=1000", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Handler().ServeHTTP(rec, req)
+	var list []*schema.Session
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list) > 200 {
+		t.Fatalf("limit must clamp to 200, got %d", len(list))
+	}
+}
+
+func TestPostBodySizeLimit(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "mine", ProjectDir: "/proj", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	s, tok := newTestServer(t, &fakeAgent{}, st, "/proj")
+	huge := strings.Repeat("x", 1<<20+1024)
+	for _, tc := range []struct{ path, body string }{
+		{"/run", `{"session_id":"mine","prompt":"` + huge + `"}`},
+		{"/sessions/mine/queue", `{"prompt":"` + huge + `"}`},
+		{"/sessions/mine/pin", `{"pinned":true,"pad":"` + huge + `"}`},
+		{"/sessions/mine/fork", `{"before_turn_id":"t","title":"` + huge + `"}`},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s with oversized body = %d, want 400", tc.path, rec.Code)
+		}
+	}
+}

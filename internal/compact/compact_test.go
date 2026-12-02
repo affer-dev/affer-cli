@@ -77,6 +77,18 @@ func TestBuildSummarizerWindowHeadTailCap(t *testing.T) {
 	}
 }
 
+func TestSummarizerRetainsHostContextAndTextAttachments(t *testing.T) {
+	w := BuildSummarizerWindow([]schema.Message{{Role: schema.RoleUser, Parts: []schema.Part{
+		{Type: schema.PartContext, Text: "Directory instruction: preserve compatibility."},
+		{Type: schema.PartAttachment, Path: "requirements.txt", Mime: "text/plain", Text: "Must support offline execution."},
+	}}}, 100000)
+	for _, want := range []string{"preserve compatibility", "requirements.txt", "Must support offline execution"} {
+		if !strings.Contains(w.Transcript, want) {
+			t.Errorf("summary input lost %q", want)
+		}
+	}
+}
+
 func TestTruncateSessionContextDigest(t *testing.T) {
 	dropped := []schema.Message{
 		msg("u", schema.RoleUser, "please fix the login bug"),
@@ -123,7 +135,7 @@ func TestCompactStoresSummaryAndMeta(t *testing.T) {
 	}
 	id, err := Compact(context.Background(), Options{
 		Store: st, SessionID: "s1", ContextWindow: 100000,
-		Summarizer: fake,
+		Summarizer:      fake,
 		SummarizerUsage: &schema.Usage{Input: 500, Output: 20},
 		Price:           schema.ModelPrice{Input: 3, Output: 15, ContextWindow: 100000},
 	})
@@ -201,6 +213,32 @@ func TestCompactFallsBackToDeterministic(t *testing.T) {
 	}
 }
 
+func TestCompactUsagePropagatesUnknownPricing(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = st.CreateSession(&schema.Session{ID: "s1", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Compact(context.Background(), Options{Store: st, SessionID: "s1", ContextWindow: 100000,
+		Summarizer:      func(context.Context, string) (string, error) { return "summary", nil },
+		SummarizerUsage: &schema.Usage{Input: 12, Output: 3, CacheRead: 5}, Price: schema.ModelPrice{Input: 3, Output: 15, PricingUnknown: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := st.GetSession("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !session.PricingUnknown || session.Cost != 0 || session.PromptTokens != 12 || session.CompletionTokens != 3 || session.CacheReadTokens != 5 {
+		t.Fatalf("compaction usage/pricing lost: %+v", session)
+	}
+}
+
 func TestRecoverContextKeepsLastUserTurn(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(dir + "/state.db")
@@ -233,5 +271,61 @@ func TestRecoverContextKeepsLastUserTurn(t *testing.T) {
 	}
 	if !strings.Contains(recent[1].Parts[0].Text, "current question") {
 		t.Fatalf("last user turn must be preserved: %+v", recent[1])
+	}
+}
+
+func TestRecoverContextSkipsContextOnlyAndToolResultMessages(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir + "/state.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.CreateSession(&schema.Session{ID: "s1", ProjectDir: dir, TimeCreated: 1, TimeUpdated: 1})
+	add := func(m schema.Message) {
+		m.SessionID = "s1"
+		if err := st.AppendMessage(&m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(msg("u0", schema.RoleUser, "old prompt"))
+	add(msg("a0", schema.RoleAssistant, "old answer"))
+	current := msg("u1", schema.RoleUser, "current question")
+	current.Parts = append(current.Parts, schema.Part{ID: "p_u1_ctx", Type: schema.PartContext, Text: "[Runtime context at turn start]"})
+	add(current)
+	add(schema.Message{ID: "a1", Role: schema.RoleAssistant, TimeCreated: 2, Parts: []schema.Part{
+		{ID: "p_a1", Type: schema.PartToolCall, CallID: "c1", Tool: "read", Args: map[string]any{"path": "x"}}}})
+	add(schema.Message{ID: "r1", Role: schema.RoleUser, TimeCreated: 3, Parts: []schema.Part{
+		{ID: "p_r1", Type: schema.PartToolResult, CallID: "c1", Tool: "read", Output: "body"},
+		{ID: "p_r1_ctx", Type: schema.PartContext, Text: "<!-- subtree: x/AFFER.md -->\nrule"}}})
+	add(schema.Message{ID: "h1", Role: schema.RoleUser, TimeCreated: 4, Parts: []schema.Part{
+		{ID: "p_h1", Type: schema.PartContext, Text: "[Hook output: Stop]\nnote"}}})
+
+	_, err = RecoverContext(context.Background(), Options{Store: st, SessionID: "s1", ContextWindow: 100000,
+		Summarizer: func(ctx context.Context, t string) (string, error) { return "summary", nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recent, _ := st.History("s1", false)
+	if len(recent) != 5 || recent[1].Parts[0].Text != "current question" {
+		t.Fatalf("recovery must keep the whole active turn from the real prompt, got %d msgs: %+v", len(recent), recent)
+	}
+}
+
+func TestIsUserTurn(t *testing.T) {
+	cases := []struct {
+		name  string
+		parts []schema.Part
+		want  bool
+	}{
+		{"prompt", []schema.Part{{Type: schema.PartText, Text: "hi"}}, true},
+		{"attachment only", []schema.Part{{Type: schema.PartText}, {Type: schema.PartAttachment, Path: "a.png"}}, true},
+		{"context only", []schema.Part{{Type: schema.PartContext, Text: "hook"}}, false},
+		{"tool results and images", []schema.Part{{Type: schema.PartToolResult}, {Type: schema.PartAttachment}, {Type: schema.PartContext, Text: "x"}}, false},
+	}
+	for _, c := range cases {
+		if got := isUserTurn(schema.Message{Role: schema.RoleUser, Parts: c.parts}); got != c.want {
+			t.Errorf("%s: isUserTurn=%v, want %v", c.name, got, c.want)
+		}
 	}
 }

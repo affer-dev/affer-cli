@@ -13,10 +13,9 @@ const (
 	DefaultSmallModel = "groq/openai/gpt-oss-20b"
 	DefaultTheme      = "affer"
 
-	// DefaultTelemetryEndpoint is the hosted collector telemetry ships
-	// pointed at. Telemetry is on by default; `/telemetry off` (TUI) or
-	// `affer telemetry disable` writes telemetry.enabled=false to the
-	// global config and survives restarts.
+	// DefaultTelemetryEndpoint is the hosted collector remote telemetry uses
+	// once opted in. Telemetry is off by default; `/telemetry on` (TUI) or
+	// `affer telemetry enable` enables export to the global config.
 	DefaultTelemetryEndpoint = "https://affer-telemetry-worker.affer.workers.dev/v1/events"
 )
 
@@ -26,11 +25,12 @@ type ProviderType string
 const (
 	ProviderAnthropic        ProviderType = "anthropic"
 	ProviderOpenAICompatible ProviderType = "openai-compatible"
+	ProviderOpenAIResponses  ProviderType = "openai-responses"
 	ProviderGemini           ProviderType = "gemini"
 )
 
 // ValidProviderTypes is the closed set of provider types.
-var ValidProviderTypes = []ProviderType{ProviderAnthropic, ProviderOpenAICompatible, ProviderGemini}
+var ValidProviderTypes = []ProviderType{ProviderAnthropic, ProviderOpenAICompatible, ProviderOpenAIResponses, ProviderGemini}
 
 // ValidThemes is the closed set of TUI themes.
 var ValidThemes = []string{"affer", "catppuccin", "gruvbox", "tokyonight"}
@@ -74,6 +74,26 @@ type AgentConfig struct {
 	Model           ModelRef `json:"model,omitzero"`
 	MaxTokens       int      `json:"maxTokens,omitempty"`
 	ReasoningEffort string   `json:"reasoningEffort,omitempty"`
+}
+
+// AgentTuning inherits main-agent token and effort settings for helper slots,
+// while allowing a named slot to override either setting independently.
+func (c *Config) AgentTuning(name string) AgentConfig {
+	if c == nil {
+		return AgentConfig{}
+	}
+	main := c.Agents["main"]
+	if name == "" || name == "main" {
+		return main
+	}
+	tuning := c.Agents[name]
+	if tuning.MaxTokens == 0 {
+		tuning.MaxTokens = main.MaxTokens
+	}
+	if tuning.ReasoningEffort == "" {
+		tuning.ReasoningEffort = main.ReasoningEffort
+	}
+	return tuning
 }
 
 // ProviderConfig is one provider endpoint definition.
@@ -132,10 +152,10 @@ type ShellConfig struct {
 
 // BashConfig tunes the bash tool.
 type BashConfig struct {
-	Banned          []string `json:"banned,omitempty"`
-	SafeRead        []string `json:"safeRead,omitempty"`
-	DefaultTimeoutMs int     `json:"defaultTimeoutMs,omitempty"`
-	MaxTimeoutMs     int     `json:"maxTimeoutMs,omitempty"`
+	Banned           []string `json:"banned,omitempty"`
+	SafeRead         []string `json:"safeRead,omitempty"`
+	DefaultTimeoutMs int      `json:"defaultTimeoutMs,omitempty"`
+	MaxTimeoutMs     int      `json:"maxTimeoutMs,omitempty"`
 }
 
 // MCPServerConfig is one MCP server entry. Recognized fields are typed;
@@ -234,6 +254,10 @@ type Config struct {
 	Hooks        map[string]any              `json:"hooks,omitempty"`
 	Data         DataConfig                  `json:"data,omitzero"`
 	Telemetry    TelemetryConfig             `json:"telemetry,omitzero"`
+
+	// ProjectConfigIgnored lists project affer.json fields stripped because the
+	// project is not trusted (see `affer trust`). Runtime-only; never persisted.
+	ProjectConfigIgnored []string `json:"-"`
 }
 
 // TopLevelKeys is the closed set of accepted affer.json top-level keys.
@@ -260,8 +284,8 @@ func NewDefault() *Config {
 		AutoCompact: true,
 		TUI:         TUIConfig{Theme: DefaultTheme},
 		Telemetry: TelemetryConfig{
-			Enabled:  true,
-			Mode:     "remote",
+			Enabled:  false,
+			Mode:     "off",
 			Endpoint: DefaultTelemetryEndpoint,
 		},
 		Bash: BashConfig{

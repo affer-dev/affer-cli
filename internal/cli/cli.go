@@ -67,14 +67,19 @@ func (e Env) Get(k string) string {
 // CLI carries parsed global state for one invocation.
 type CLI struct {
 	IO
-	Env         Env
-	Args        []string
-	Config      string // --config
-	DataDir     string // --data-dir
-	NoColor     bool
-	NoTelemetry bool
-	helpOnly    bool
-	telemetry   *telemetry.Recorder
+	Env          Env
+	Args         []string
+	Config       string // --config
+	DataDir      string // --data-dir
+	NoColor      bool
+	NoTelemetry  bool
+	helpOnly     bool
+	trustChecked bool
+	telemetry    *telemetry.Recorder
+
+	// trustPromptFn and trustTTYFn are overridable in tests.
+	trustPromptFn func(string) (bool, error)
+	trustTTYFn    func() bool
 }
 
 // New constructs a CLI invocation.
@@ -103,6 +108,8 @@ Commands:
   mcp              list/add/remove MCP servers; serve-proxy a stdio server
   auth             login/logout/status for provider API keys
   config           get/set/list configuration
+  trust            trust this folder and its affer.json (providers, hooks, permissions)
+  untrust          revoke trust in this folder
   telemetry        manage toggleable local/Cloudflare usage & RSI telemetry
   doctor           environment health checks
   upgrade          check for a newer release
@@ -131,6 +138,8 @@ func (c *CLI) Run() int {
 			break
 		}
 		switch {
+		case a == "-c" || a == "--continue":
+			positional = append(positional, "tui", "-c")
 		case a == "--version" || a == "-V":
 			fmt.Fprintf(c.out(), "affer %s\n", Version)
 			return ExitOK
@@ -244,6 +253,10 @@ func (c *CLI) Run() int {
 		code = c.cmdConfig(rest)
 	case "telemetry":
 		code, skipTelRecord = c.cmdTelemetry(rest)
+	case "trust":
+		code = c.cmdTrust(rest)
+	case "untrust":
+		code = c.cmdUntrust(rest)
 	case "doctor":
 		code = c.cmdDoctor(rest)
 	case "serve":
@@ -256,8 +269,18 @@ func (c *CLI) Run() int {
 		fmt.Fprintf(c.out(), "affer %s\n", Version)
 		code = ExitOK
 	default:
-		fmt.Fprintf(c.err(), "affer: unknown command %q\n\n%s", cmd, usageText)
-		code = ExitUsage
+		if strings.ContainsAny(strings.Join(positional, " "), " \t\n") {
+			if isTTY(stdinOrNil()) {
+				cmd = "tui"
+				code = c.cmdTUI(positional)
+			} else {
+				cmd = "run"
+				code = c.cmdRun(positional)
+			}
+		} else {
+			fmt.Fprintf(c.err(), "affer: unknown command %q\n\n%s", cmd, usageText)
+			code = ExitUsage
+		}
 	}
 	c.finishCommandTelemetry(cmd, code, cmdStart, headless, skipTelRecord)
 	return code
@@ -267,7 +290,7 @@ func (c *CLI) Run() int {
 func (c *CLI) printSubcommandHelp(cmd string) {
 	switch cmd {
 	case "run":
-		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --allowed-tools, --disallowed-tools, --add-dir, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
+		fmt.Fprint(c.out(), "usage: affer run [flags] [prompt]\n\nFlags: --model, --resume [id|name], --fork [id|name], --continue/-c, --last, --ephemeral, --name <title>, --session-id, --print/-p, --quiet, --usage, --output-format text|json|stream-json, --input-format text|stream-json, --max-turns <n>, --permission-mode <m>, --allowed-tools, --disallowed-tools, --add-dir, --image <path>, --system-prompt, --append-system-prompt, --mcp-config, --dangerously-skip-permissions, --include-partial-messages\n")
 	case "tui":
 		fmt.Fprint(c.out(), "usage: affer tui [--session <id|name>] [--last|-c] [--ephemeral]\n")
 	case "resume":
@@ -298,6 +321,8 @@ func (c *CLI) printSubcommandHelp(cmd string) {
 		fmt.Fprint(c.out(), "usage: affer config <list|show|get|set|schema> [...]\n")
 	case "telemetry":
 		fmt.Fprint(c.out(), "usage: affer telemetry <status|enable|disable|stats|rsi|inspect|clear|flush> [--mode local|remote] [--endpoint <url>] [--days <n>] [--model <m>] [--provider <p>] [--limit <n>] [--global] [--json]\n")
+	case "trust", "untrust":
+		fmt.Fprintf(c.out(), "usage: affer %s [--dir <project>]\n", cmd)
 	case "doctor":
 		fmt.Fprint(c.out(), "usage: affer doctor [--json]\n")
 	case "serve":

@@ -33,7 +33,8 @@ func Load(opts Options) (*Config, error) {
 	var issues []string
 	var layers []map[string]any
 
-	addLayer := func(path string, required bool) {
+	var ignored []string
+	addLayer := func(path string, required, project bool) {
 		if path == "" {
 			return
 		}
@@ -55,7 +56,13 @@ func Load(opts Options) (*Config, error) {
 			return
 		}
 		issues = append(issues, validateNode(path, root)...)
-		layers = append(layers, nodeToMap(root))
+		layer := nodeToMap(root)
+		if project && !IsProjectConfigTrusted(path, data) {
+			// Untrusted project config may not run hooks/LSP, redirect
+			// providers, or loosen permissions until the user runs `affer trust`.
+			ignored = append(ignored, stripUntrustedProject(layer)...)
+		}
+		layers = append(layers, layer)
 	}
 
 	// Defaults as the base layer (no default primary model; active model is
@@ -70,18 +77,18 @@ func Load(opts Options) (*Config, error) {
 			"maxTimeoutMs":     float64(DefaultBashMaxMs),
 		},
 		"telemetry": map[string]any{
-			"enabled":  true,
-			"mode":     "remote",
+			"enabled":  false,
+			"mode":     "off",
 			"endpoint": DefaultTelemetryEndpoint,
 		},
 	}
 
-	addLayer(paths.GlobalConfigPath(), false)
-	addLayer(projectConfigPath(opts.Dir), false)
+	addLayer(paths.GlobalConfigPath(), false, false)
+	addLayer(projectConfigPath(opts.Dir), false, true)
 	if opts.ExtraPath != "" {
-		addLayer(opts.ExtraPath, true)
+		addLayer(opts.ExtraPath, true, false)
 	} else if v := os.Getenv("AFFER_CONFIG"); v != "" {
-		addLayer(v, true)
+		addLayer(v, true, false)
 	}
 
 	if len(issues) > 0 {
@@ -94,6 +101,7 @@ func Load(opts Options) (*Config, error) {
 	}
 
 	cfg := decodeConfig(valueToNode(merged))
+	cfg.ProjectConfigIgnored = ignored
 	applyEnvOverrides(cfg)
 	expandHeaders(cfg)
 	return cfg, nil

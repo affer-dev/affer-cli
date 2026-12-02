@@ -32,8 +32,18 @@ type ServerConfig struct {
 
 // Diagnostic is one published diagnostic.
 type Diagnostic struct {
-	Severity int    `json:"severity"`
-	Message  string `json:"message"`
+	Range    DiagnosticRange `json:"range"`
+	Severity int             `json:"severity"`
+	Message  string          `json:"message"`
+}
+
+type Position struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+type DiagnosticRange struct {
+	Start Position `json:"start"`
+	End   Position `json:"end"`
 }
 
 // Conn is one live LSP server connection.
@@ -51,17 +61,25 @@ type Conn struct {
 	cmd    *exec.Cmd
 
 	docMu       sync.Mutex
+	docWriteMu  sync.Mutex
 	openedUris  map[string]bool
 	docVersions map[string]int
 
-	diagMu   sync.Mutex
-	diagByID map[string]map[string][]Diagnostic // serverName -> relPath -> diags
+	diagMu     sync.Mutex
+	diagByID   map[string]map[string][]Diagnostic // serverName -> relPath -> diags
+	diagStatus map[string]diagnosticStatus
 
 	root   string
 	rootMu sync.Mutex
 
 	closed   bool
 	closedCh chan struct{}
+}
+
+type diagnosticStatus struct {
+	version  int
+	received bool
+	fresh    bool
 }
 
 type rpcResult struct {
@@ -136,7 +154,7 @@ func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, e
 		"rootUri":   PathToURI(root),
 		"capabilities": map[string]any{
 			"textDocument": map[string]any{
-				"publishDiagnostics": map[string]any{"relatedInformation": false},
+				"publishDiagnostics": map[string]any{"relatedInformation": false, "versionSupport": true},
 			},
 		},
 	}); err != nil {
@@ -233,19 +251,29 @@ func (c *Conn) dispatch(body []byte) {
 
 func (c *Conn) storeDiagnostics(params json.RawMessage) {
 	var pd struct {
-		URI         string `json:"uri"`
-		Diagnostics []struct {
-			Severity int    `json:"severity"`
-			Message  string `json:"message"`
-		} `json:"diagnostics"`
+		URI         string       `json:"uri"`
+		Version     *int         `json:"version"`
+		Diagnostics []Diagnostic `json:"diagnostics"`
 	}
 	if json.Unmarshal(params, &pd) != nil {
+		return
+	}
+	c.docMu.Lock()
+	defer c.docMu.Unlock()
+	current := c.docVersions[pd.URI]
+	if pd.Version != nil && *pd.Version != current && current > 0 {
 		return
 	}
 	path := URIToPath(pd.URI)
 	rel := c.relPath(path)
 	c.diagMu.Lock()
 	defer c.diagMu.Unlock()
+	if c.diagStatus == nil {
+		c.diagStatus = map[string]diagnosticStatus{}
+	}
+	// Unversioned publications after an edit may have been queued for the
+	// previous text. Surface them as unverified rather than asserting clean.
+	c.diagStatus[rel] = diagnosticStatus{version: current, received: true, fresh: pd.Version != nil || current == 0}
 	byID := c.diagByID[c.cfg.Name]
 	if byID == nil {
 		byID = map[string][]Diagnostic{}
@@ -253,7 +281,7 @@ func (c *Conn) storeDiagnostics(params json.RawMessage) {
 	}
 	diags := make([]Diagnostic, 0, len(pd.Diagnostics))
 	for _, d := range pd.Diagnostics {
-		diags = append(diags, Diagnostic{Severity: d.Severity, Message: d.Message})
+		diags = append(diags, d)
 	}
 	byID[rel] = diags
 }
@@ -392,6 +420,8 @@ func LanguageID(path string) string {
 // DidOpen sends textDocument/didOpen with version 1, only on first touch.
 // If languageID is empty it is inferred from the URI's extension.
 func (c *Conn) DidOpen(uri, languageID, text string) error {
+	c.docWriteMu.Lock()
+	defer c.docWriteMu.Unlock()
 	c.docMu.Lock()
 	if c.openedUris[uri] {
 		c.docMu.Unlock()
@@ -399,6 +429,7 @@ func (c *Conn) DidOpen(uri, languageID, text string) error {
 	}
 	c.openedUris[uri] = true
 	c.docVersions[uri] = 1
+	c.invalidateDiagnostics(uri, 1)
 	c.docMu.Unlock()
 	if languageID == "" {
 		languageID = LanguageID(URIToPath(uri))
@@ -416,6 +447,8 @@ func (c *Conn) DidOpen(uri, languageID, text string) error {
 // DidChange sends textDocument/didChange with the full text and the next
 // version, only if the document was previously opened.
 func (c *Conn) DidChange(uri, newText string) error {
+	c.docWriteMu.Lock()
+	defer c.docWriteMu.Unlock()
 	c.docMu.Lock()
 	if !c.openedUris[uri] {
 		c.docMu.Unlock()
@@ -423,6 +456,7 @@ func (c *Conn) DidChange(uri, newText string) error {
 	}
 	c.docVersions[uri]++
 	version := c.docVersions[uri]
+	c.invalidateDiagnostics(uri, version)
 	c.docMu.Unlock()
 	return c.notify("textDocument/didChange", map[string]any{
 		"textDocument": map[string]any{"uri": uri, "version": version},
@@ -432,8 +466,25 @@ func (c *Conn) DidChange(uri, newText string) error {
 	})
 }
 
+// invalidateDiagnostics is called with docMu held, so an old publication
+// cannot race a didChange and become the new document's clean result.
+func (c *Conn) invalidateDiagnostics(uri string, version int) {
+	rel := c.relPath(URIToPath(uri))
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+	if c.diagStatus == nil {
+		c.diagStatus = map[string]diagnosticStatus{}
+	}
+	c.diagStatus[rel] = diagnosticStatus{version: version}
+	for _, byPath := range c.diagByID {
+		delete(byPath, rel)
+	}
+}
+
 // DidSave sends textDocument/didSave for an opened document.
 func (c *Conn) DidSave(uri string) error {
+	c.docWriteMu.Lock()
+	defer c.docWriteMu.Unlock()
 	c.docMu.Lock()
 	open := c.openedUris[uri]
 	c.docMu.Unlock()
@@ -461,6 +512,11 @@ func (c *Conn) GetDiagnostics(path string) []Diagnostic {
 // AllDiagnostics returns diagnostics grouped by relative path, merged across
 // servers for this connection.
 func (c *Conn) AllDiagnostics() map[string][]Diagnostic {
+	diags, _ := c.diagnosticSnapshot()
+	return diags
+}
+
+func (c *Conn) diagnosticSnapshot() (map[string][]Diagnostic, map[string]diagnosticStatus) {
 	c.diagMu.Lock()
 	defer c.diagMu.Unlock()
 	out := map[string][]Diagnostic{}
@@ -469,7 +525,11 @@ func (c *Conn) AllDiagnostics() map[string][]Diagnostic {
 			out[rel] = append(out[rel], diags...)
 		}
 	}
-	return out
+	status := make(map[string]diagnosticStatus, len(c.diagStatus))
+	for path, s := range c.diagStatus {
+		status[path] = s
+	}
+	return out, status
 }
 
 // Close performs the LSP shutdown/exit handshake, rejects all pending

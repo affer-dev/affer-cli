@@ -5,23 +5,27 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
 
-// pruned walk: skip these directory names (dotfiles allowed only .github).
+// Pruned walks skip generated/dependency directories, while keeping dotfiles.
 var skipDirs = map[string]bool{
-	".git": true, "node_modules": true, "dist": true, "build": true,
-	"vendor": true, "__pycache__": true, ".venv": true, "venv": true, "target": true,
+	".git": true, "node_modules": true,
+	"__pycache__": true, ".venv": true, "venv": true,
 }
 
 func registerGlob(r *Registry) {
 	r.add(Def{
-		Name:        "glob",
-		Description: "Find files by glob pattern (supports **). Pruned walk: skips .git, node_modules, dist, build.",
-		Params:      objSchema(map[string]any{"pattern": strP("glob pattern, e.g. src/**/*.go"), "path": strP("base directory (default project root)")}, "pattern"),
+		Name: "glob",
+		Description: "Find files by an absolute or project-relative glob such as src/**/*.go. Supports ** across directories. " +
+			"Uses Git's ignore rules when available and always skips common generated/dependency directories. " +
+			"Returns at most 100 sorted paths with the full match count when truncated; narrow pattern or path to see more.",
+		Params: objSchema(map[string]any{"pattern": strP("relative or absolute glob, e.g. src/**/*.go"), "path": strP("base directory (default project root)"),
+			"include_ignored": map[string]any{"type": "boolean", "description": "include Git-ignored and dependency folders; .git remains excluded"}}, "pattern"),
 	}, func(ctx *Context, args map[string]any) Result {
 		pattern := argStr(args, "pattern")
 		base := absPath(ctx, argStr(args, "path"))
@@ -29,9 +33,24 @@ func registerGlob(r *Registry) {
 			return Result{IsErr: true, Output: "empty pattern"}
 		}
 		pattern = filepath.ToSlash(pattern)
+		if absoluteBase, relative := SplitAbsoluteGlob(pattern); absoluteBase != "" {
+			base, pattern = absoluteBase, relative
+		}
+		if err := ctx.CheckWorkspace(base); err != nil {
+			return Result{IsErr: true, Output: err.Error()}
+		}
+		if _, err := doublestar.Match(pattern, ""); err != nil {
+			return Result{IsErr: true, Output: "invalid glob pattern: " + err.Error()}
+		}
 		var matches []string
 		err := pruneWalk(base, func(rel string, d os.DirEntry) error {
 			if d.IsDir() {
+				return nil
+			}
+			if ctx.CheckWorkspace(filepath.Join(base, rel)) != nil {
+				return nil
+			}
+			if ctx.CanReadPath != nil && !ctx.CanReadPath(filepath.Join(base, rel)) {
 				return nil
 			}
 			slashRel := filepath.ToSlash(rel)
@@ -40,9 +59,9 @@ func registerGlob(r *Registry) {
 				matches = append(matches, filepath.ToSlash(filepath.Join(base, filepath.FromSlash(slashRel))))
 			}
 			return nil
-		})
-		if err != nil && len(matches) == 0 {
-			return Result{IsErr: true, Output: err.Error()}
+		}, argBool(args, "include_ignored"))
+		if err != nil {
+			return Result{IsErr: true, Output: strings.Join(matches, "\n") + "\nSearch incomplete: " + err.Error()}
 		}
 		sort.Strings(matches)
 		note := ""
@@ -54,18 +73,45 @@ func registerGlob(r *Registry) {
 	})
 }
 
-// pruneWalk is a directory walker that skips junk dirs and non-.github dotfiles.
-func pruneWalk(root string, fn func(p string, d os.DirEntry) error) error {
+// SplitAbsoluteGlob extracts the search root from an absolute pattern. The
+// permission engine uses the same resolver as glob to check its actual root.
+func SplitAbsoluteGlob(pattern string) (base, relative string) {
+	pattern = filepath.ToSlash(pattern)
+	if runtime.GOOS == "windows" {
+		pattern = filepath.ToSlash(normalizeMSYSDrive(pattern))
+	}
+	if !filepath.IsAbs(filepath.FromSlash(pattern)) {
+		return "", pattern
+	}
+	cut := strings.IndexAny(pattern, "*?[{")
+	if cut < 0 {
+		cut = len(pattern)
+	}
+	if separator := strings.LastIndex(pattern[:cut], "/"); separator >= 0 {
+		return filepath.Clean(filepath.FromSlash(pattern[:separator+1])), pattern[separator+1:]
+	}
+	return "", pattern
+}
+
+// pruneWalk keeps dotfiles and applies Git ignores when available; its fallback
+// skips common generated/dependency directories.
+func pruneWalk(root string, fn func(p string, d os.DirEntry) error, includeIgnored ...bool) error {
+	all := len(includeIgnored) > 0 && includeIgnored[0]
+	if !all {
+		if handled, err := gitFileWalk(root, fn); handled {
+			return err
+		}
+	}
 	var walk func(dir, rel string) error
 	walk = func(dir, rel string) error {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
-			return nil // unreadable dirs are skipped, not fatal
+			return err
 		}
 		for _, e := range entries {
 			name := e.Name()
 			if e.IsDir() {
-				if skipDirs[name] || strings.HasPrefix(name, ".") && name != ".github" {
+				if name == ".git" || !all && skipDirs[name] {
 					continue
 				}
 				childRel := name
@@ -92,16 +138,24 @@ func pruneWalk(root string, fn func(p string, d os.DirEntry) error) error {
 func registerGrep(r *Registry) {
 	r.add(Def{
 		Name: "grep",
-		Description: "Regex search in files (or a single file path). Options: include glob, literal, case_insensitive, " +
-			"output_mode content|files|count, head_limit. (?i) prefix works.",
+		Description: "Search a file or directory with a Go/RE2 regular expression (no lookarounds or backreferences). Use literal=true for exact text. " +
+			"include is a filename/path glob; case_insensitive=true or (?i) enables case folding. " +
+			"output_mode=content returns path:line:text; files returns matching paths; count counts matching lines in all files. " +
+			"head_limit (default 200) limits displayed content lines or paths, never the count. " +
+			"Truncation reports shown and total counts. Uses Git ignore rules when available, skips common dependency " +
+			"directories and binary files. Narrow path or include before searching an entire project.",
 		Params: objSchema(map[string]any{
-			"pattern":         strP("regex"),
-			"path":            strP("file or directory (default project root)"),
-			"include":         strP("glob filter for filenames"),
-			"literal":         map[string]any{"type": "boolean", "description": "treat pattern as literal text"},
+			"pattern":          strP("regex"),
+			"path":             strP("file or directory (default project root)"),
+			"include":          strP("glob filter for filenames"),
+			"literal":          map[string]any{"type": "boolean", "description": "treat pattern as literal text"},
 			"case_insensitive": map[string]any{"type": "boolean"},
-			"output_mode":     map[string]any{"type": "string", "enum": []any{"content", "files", "count"}},
-			"head_limit":      map[string]any{"type": "integer"},
+			"output_mode":      map[string]any{"type": "string", "enum": []any{"content", "files", "count"}},
+			"head_limit":       map[string]any{"type": "integer"},
+			"context":          map[string]any{"type": "integer", "description": "surrounding context lines, 0..50, like grep -C"},
+			"before_context":   map[string]any{"type": "integer", "description": "preceding context lines, 0..50, like grep -B"},
+			"after_context":    map[string]any{"type": "integer", "description": "following context lines, 0..50, like grep -A"},
+			"include_ignored":  map[string]any{"type": "boolean", "description": "include ignored and dependency folders; .git remains excluded"},
 		}, "pattern"),
 	}, func(ctx *Context, args map[string]any) Result {
 		pattern := argStr(args, "pattern")
@@ -124,6 +178,9 @@ func registerGrep(r *Registry) {
 			return Result{IsErr: true, Output: "bad regex: " + err.Error()}
 		}
 		root := absPath(ctx, argStr(args, "path"))
+		if err := ctx.CheckWorkspace(root); err != nil {
+			return Result{IsErr: true, Output: err.Error()}
+		}
 		include := argStr(args, "include")
 		mode := argStr(args, "output_mode")
 		if mode == "" {
@@ -133,27 +190,54 @@ func registerGrep(r *Registry) {
 		if v, ok := argInt(args, "head_limit"); ok && v > 0 {
 			headLimit = v
 		}
+		before, after := 0, 0
+		if v, ok := argInt(args, "context", "C"); ok {
+			before, after = min(50, max(0, v)), min(50, max(0, v))
+		}
+		if v, ok := argInt(args, "before_context", "before", "B"); ok {
+			before = min(50, max(0, v))
+		}
+		if v, ok := argInt(args, "after_context", "after", "A"); ok {
+			after = min(50, max(0, v))
+		}
 
 		info, statErr := os.Stat(root)
 		if statErr != nil {
 			return Result{IsErr: true, Output: statErr.Error()}
 		}
 		count, files, lines := 0, map[string]bool{}, 0
+		displayFull := false
 		var out strings.Builder
 		if !info.IsDir() {
-			scanFile(root, re, mode, &out, &count, &lines, headLimit, root, files)
+			if err := ctx.CheckWorkspace(root); err != nil {
+				return Result{IsErr: true, Output: err.Error()}
+			}
+			if ctx.CanReadPath != nil && !ctx.CanReadPath(root) {
+				return Result{IsErr: true, Output: "read access denied: " + root}
+			}
+			if err := scanFile(root, re, mode, &out, &count, &lines, headLimit, root, files, &displayFull, before, after); err != nil {
+				return Result{IsErr: true, Output: "Search incomplete: " + err.Error()}
+			}
 		} else {
-			_ = pruneWalk(root, func(rel string, d os.DirEntry) error {
-				if d.IsDir() || count >= headLimit {
+			walkErr := pruneWalk(root, func(rel string, d os.DirEntry) error {
+				if d.IsDir() {
 					return nil
 				}
 				if include != "" && !matchInclude(include, rel) {
 					return nil
 				}
 				p := filepath.Join(root, rel)
-				scanFile(p, re, mode, &out, &count, &lines, headLimit, p, files)
-				return nil
-			})
+				if ctx.CheckWorkspace(p) != nil {
+					return nil
+				}
+				if ctx.CanReadPath != nil && !ctx.CanReadPath(p) {
+					return nil
+				}
+				return scanFile(p, re, mode, &out, &count, &lines, headLimit, p, files, &displayFull, before, after)
+			}, argBool(args, "include_ignored"))
+			if walkErr != nil {
+				return Result{IsErr: true, Output: out.String() + "\nSearch incomplete: " + walkErr.Error()}
+			}
 		}
 		switch mode {
 		case "files":
@@ -162,12 +246,24 @@ func registerGrep(r *Registry) {
 				list = append(list, f)
 			}
 			sort.Strings(list)
-			return Result{Output: strings.Join(list, "\n")}
+			total := len(list)
+			shown := 0
+			for _, path := range list {
+				if shown >= headLimit || out.Len()+len(path)+1 > maxReadBytes {
+					break
+				}
+				out.WriteString(path + "\n")
+				shown++
+			}
+			if shown < total {
+				fmt.Fprintf(&out, "[showing first %d of %d matching files; narrow path/include or increase head_limit]\n", shown, total)
+			}
+			return Result{Output: strings.TrimSuffix(out.String(), "\n")}
 		case "count":
 			return Result{Output: fmt.Sprintf("%d matches", count)}
 		default:
-			if lines >= headLimit {
-				out.WriteString(fmt.Sprintf("\n[head_limit %d reached]", headLimit))
+			if count > lines {
+				fmt.Fprintf(&out, "[showing first %d of %d matching lines; narrow path/include or increase head_limit]\n", lines, count)
 			}
 			return Result{Output: out.String()}
 		}
@@ -185,33 +281,65 @@ func matchInclude(include, rel string) bool {
 	return ok
 }
 
-func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool) {
+func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
 	data, err := os.ReadFile(path)
-	if err != nil || isBinary(data) {
-		return
+	if err != nil {
+		return err
 	}
-	text := strings.ReplaceAll(string(data), "\r\n", "\n")
-	for i, line := range strings.Split(text, "\n") {
+	decoded, _, err := decodeFileText(data, "auto")
+	if err != nil {
+		return nil // binary/unsupported text is deliberately excluded
+	}
+	text := strings.ReplaceAll(decoded, "\r\n", "\n")
+	sourceLines := strings.Split(text, "\n")
+	if sourceLines[len(sourceLines)-1] == "" {
+		sourceLines = sourceLines[:len(sourceLines)-1]
+	}
+	before, after := 0, 0
+	if len(contextLines) == 2 {
+		before, after = contextLines[0], contextLines[1]
+	}
+	lastPrinted := -1
+	for i, line := range sourceLines {
 		if re.MatchString(line) {
 			*count++
 			if mode == "files" {
 				files[display] = true
-				return
+				return nil
 			}
-			if *lines >= headLimit {
-				return
+			if *displayFull || *lines >= headLimit && i > lastPrinted {
+				continue
 			}
-			*lines++
 			if mode == "count" {
 				continue
 			}
-			// 400-byte UTF-8-safe line cap
-			if len(line) > 400 {
-				line = utf8Prefix(line, 400) + "…"
+			for j := max(lastPrinted+1, i-before); j <= min(len(sourceLines)-1, i+after); j++ {
+				match := re.MatchString(sourceLines[j])
+				if match && *lines >= headLimit {
+					break
+				}
+				value := sourceLines[j]
+				if len(value) > 400 {
+					value = utf8Prefix(value, 400) + "…"
+				}
+				delimiter := ":"
+				if !match {
+					delimiter = "-"
+				}
+				rendered := fmt.Sprintf("%s%s%d%s%s\n", display, delimiter, j+1, delimiter, value)
+				if out.Len()+len(rendered) > maxReadBytes {
+					*displayFull = true
+					break
+				}
+				out.WriteString(rendered)
+				lastPrinted = j
+				if match {
+					*lines++
+				}
 			}
-			fmt.Fprintf(out, "%s:%d:%s\n", display, i+1, line)
 		}
 	}
+	return nil
 }
 
 func registerLs(r *Registry) {
@@ -221,6 +349,9 @@ func registerLs(r *Registry) {
 		Params:      objSchema(map[string]any{"path": strP("directory"), "ignore": strP("comma-separated names to ignore")}),
 	}, func(ctx *Context, args map[string]any) Result {
 		root := absPath(ctx, argStr(args, "path"))
+		if err := ctx.CheckWorkspace(root); err != nil {
+			return Result{IsErr: true, Output: err.Error()}
+		}
 		info, statErr := os.Stat(root)
 		if statErr != nil {
 			return Result{IsErr: true, Output: statErr.Error()}
@@ -247,7 +378,13 @@ func registerLs(r *Registry) {
 			}
 			visible := make([]os.DirEntry, 0, len(list))
 			for _, e := range list {
-				if ignore[e.Name()] || skipDirs[e.Name()] || (strings.HasPrefix(e.Name(), ".") && e.Name() != ".github") {
+				if ctx.CheckWorkspace(filepath.Join(dir, e.Name())) != nil {
+					continue
+				}
+				if ctx.CanReadPath != nil && !ctx.CanReadPath(filepath.Join(dir, e.Name())) {
+					continue
+				}
+				if ignore[e.Name()] || skipDirs[e.Name()] {
 					continue
 				}
 				visible = append(visible, e)

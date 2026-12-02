@@ -1,0 +1,455 @@
+package tui
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/png"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/affer-dev/affer/internal/agent"
+	"github.com/affer-dev/affer/internal/ai"
+	"github.com/affer-dev/affer/internal/permissions"
+	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/tools"
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+func clipboardPNG(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := png.Encode(&b, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func beginClipboardPaste(t *testing.T, m model, content clipboardContent, err error) (model, tea.Msg) {
+	t.Helper()
+	calls := 0
+	m.readClipboard = func(ctx context.Context) (clipboardContent, error) {
+		calls++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("clipboard read has no timeout")
+		}
+		return content, err
+	}
+	draft := m.app.Input
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
+	m = next.(model)
+	if cmd == nil || calls != 0 || !m.clipboardPending || m.app.Input != draft || m.app.IsRunning() {
+		t.Fatalf("paste must read asynchronously without submitting: calls=%d pending=%v input=%q", calls, m.clipboardPending, m.app.Input)
+	}
+	if _, duplicate := m.Update(tea.KeyMsg{Type: tea.KeyCtrlV}); duplicate != nil {
+		t.Fatal("duplicate clipboard read started")
+	}
+	return m, cmd()
+}
+
+func TestClipboardImagePasteUsesAttachmentFlow(t *testing.T) {
+	for _, draft := range []string{"", "look界here"} {
+		t.Run(draft, func(t *testing.T) {
+			app, tmp := newTestApp(t)
+			app.dataDir = filepath.Join(tmp, "data with spaces")
+			m := newModel(app)
+			cursor := len([]rune(draft))
+			if draft != "" {
+				cursor = len([]rune("look界"))
+			}
+			m.setInput(draft, cursor)
+			data := clipboardPNG(t)
+			m, msg := beginClipboardPaste(t, m, clipboardContent{Image: data}, nil)
+			next, cmd := m.Update(msg)
+			m = next.(model)
+			if cmd != nil || m.clipboardPending || app.IsRunning() || !m.slashDismissed {
+				t.Fatal("paste submitted a prompt or left a pending read/completion")
+			}
+			attachments, err := app.resolveAttachments(app.Input)
+			if err != nil || len(attachments) != 1 || attachments[0].Mime != "image/png" {
+				t.Fatalf("paste did not resolve as an image: %+v %v; draft=%q", attachments, err, app.Input)
+			}
+			path := attachments[0].Path
+			if filepath.Dir(path) != filepath.Join(app.dataDir, "attachments") {
+				t.Fatalf("image saved outside app data: %q", path)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("saved image differs: %v", err)
+			}
+			token := "@\"" + filepath.ToSlash(path) + "\" "
+			want := token
+			if draft != "" {
+				want = "look界 " + token + "here"
+			}
+			if app.Input != want || m.cursor != len([]rune(strings.TrimSuffix(want, "here"))) {
+				t.Fatalf("draft/cursor damaged: input=%q cursor=%d want=%q", app.Input, m.cursor, want)
+			}
+			// Existing @path files compose with clipboard images and keep read rules.
+			if err := os.WriteFile(filepath.Join(app.Root, "notes.txt"), []byte("notes"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			attachments, err = app.resolveAttachments(app.Input + " @notes.txt")
+			if err != nil || len(attachments) != 2 || attachments[1].Text != "notes" {
+				t.Fatalf("existing @path attachment regressed: %+v %v", attachments, err)
+			}
+			app.permEngine = &permissions.Engine{Cfg: permissions.Config{Root: app.Root, Rules: permissions.Rules{Deny: []string{"Read"}}}}
+			if _, err := app.resolveAttachments(app.Input); err == nil {
+				t.Fatal("clipboard image bypassed read rules")
+			}
+		})
+	}
+}
+
+func TestClipboardPasteTextEmptyAndErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content clipboardContent
+		err     error
+		want    string
+		notice  string
+	}{
+		{name: "text", content: clipboardContent{Text: "界\r\n/exit\x00\x1b\tend"}, want: "ab界\n/exit\tendcd"},
+		{name: "empty", want: "abcd"},
+		{name: "read error", err: errors.New("clipboard unavailable"), want: "abcd", notice: "clipboard unavailable"},
+		{name: "timeout", err: context.DeadlineExceeded, want: "abcd", notice: "deadline exceeded"},
+		{name: "invalid image", content: clipboardContent{Image: []byte("not a PNG")}, want: "abcd", notice: "valid PNG"},
+		{name: "oversized image", content: clipboardContent{Image: make([]byte, maxClipboardBytes+1)}, want: "abcd", notice: "exceeds 10 MiB"},
+		{name: "oversized text", content: clipboardContent{Text: strings.Repeat("x", maxClipboardBytes+1)}, want: "abcd", notice: "exceeds 10 MiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, _ := newTestApp(t)
+			m := newModel(app)
+			m.setInput("abcd", 2)
+			m, msg := beginClipboardPaste(t, m, tc.content, tc.err)
+			next, cmd := m.Update(msg)
+			m = next.(model)
+			if app.Input != tc.want || cmd != nil || app.IsRunning() || m.clipboardPending {
+				t.Fatalf("paste result input=%q cmd=%v pending=%v", app.Input, cmd != nil, m.clipboardPending)
+			}
+			if tc.notice != "" && !strings.Contains(app.VM.Notice, tc.notice) {
+				t.Fatalf("missing error %q: %q", tc.notice, app.VM.Notice)
+			}
+			if files, _ := os.ReadDir(filepath.Join(app.dataDir, "attachments")); len(files) != 0 {
+				t.Fatalf("non-image paste left files: %v", files)
+			}
+		})
+	}
+}
+
+func TestClipboardPasteRejectsStaleDraftsAndDialogs(t *testing.T) {
+	for _, change := range []string{"edited", "cleared and restored", "session", "modal", "permission", "history"} {
+		t.Run(change, func(t *testing.T) {
+			app, _ := newTestApp(t)
+			m := newModel(app)
+			m.setInput("draft", 5)
+			m, msg := beginClipboardPaste(t, m, clipboardContent{Image: clipboardPNG(t)}, nil)
+			switch change {
+			case "edited":
+				m.setInput("new draft", 9)
+			case "cleared and restored":
+				m.setInput("", 0)
+				m.setInput("draft", 5)
+			case "session":
+				app.sessionID = "different-session"
+			case "modal":
+				m.modal = modalHelp
+			case "permission":
+				m.req = &uiRequestMsg{}
+			case "history":
+				m.historySearch = true
+			}
+			want := app.Input
+			next, _ := m.Update(msg)
+			m = next.(model)
+			if app.Input != want || m.clipboardPending || !strings.Contains(app.VM.Notice, "paste again") {
+				t.Fatalf("stale paste modified draft: %q notice=%q", app.Input, app.VM.Notice)
+			}
+			if files, _ := os.ReadDir(filepath.Join(app.dataDir, "attachments")); len(files) != 0 {
+				t.Fatalf("stale paste left files: %v", files)
+			}
+		})
+	}
+}
+
+func TestClipboardImagePasteRejectsNonAttachmentContexts(t *testing.T) {
+	for _, draft := range []string{"!echo ", "```go\ncode ", "~~~\ncode "} {
+		t.Run(draft, func(t *testing.T) {
+			app, _ := newTestApp(t)
+			m := newModel(app)
+			m.setInput(draft, len([]rune(draft)))
+			m, msg := beginClipboardPaste(t, m, clipboardContent{Image: clipboardPNG(t)}, nil)
+			_, _ = m.Update(msg)
+			if app.Input != draft || !strings.Contains(app.VM.Notice, "cannot be attached") {
+				t.Fatalf("silently lost image: input=%q notice=%q", app.Input, app.VM.Notice)
+			}
+			if files, _ := os.ReadDir(filepath.Join(app.dataDir, "attachments")); len(files) != 0 {
+				t.Fatalf("rejected paste left files: %v", files)
+			}
+		})
+	}
+}
+
+func TestClipboardAltVPasteAndBracketedText(t *testing.T) {
+	app, _ := newTestApp(t)
+	m := newModel(app)
+	m.readClipboard = func(context.Context) (clipboardContent, error) {
+		return clipboardContent{Text: "clipboard text"}, nil
+	}
+	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}, Alt: true})
+	m = next.(model)
+	if cmd == nil || !m.clipboardPending {
+		t.Fatal("Alt+V did not start paste")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(model)
+	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("\nplain terminal paste"), Paste: true})
+	m = next.(model)
+	if cmd != nil || app.Input != "clipboard text\nplain terminal paste" || app.IsRunning() {
+		t.Fatalf("bracketed text paste regressed: %q", app.Input)
+	}
+	if !strings.Contains(m.View(), "plain terminal paste") {
+		t.Fatal("pasted text missing from composer")
+	}
+}
+
+func TestClipboardImageLifetime(t *testing.T) {
+	for _, mode := range []string{"ephemeral", "durable", "new session", "durable fork"} {
+		t.Run(mode, func(t *testing.T) {
+			app, _ := newTestApp(t)
+			app.ephemeral = mode != "durable"
+			m, msg := beginClipboardPaste(t, newModel(app), clipboardContent{Image: clipboardPNG(t)}, nil)
+			_, _ = m.Update(msg)
+			attachments, err := app.resolveAttachments(app.Input)
+			if err != nil || len(attachments) != 1 {
+				t.Fatalf("image not attached: %+v %v", attachments, err)
+			}
+			path := attachments[0].Path
+			if mode == "new session" {
+				app.NewSession()
+			}
+			if mode == "durable fork" {
+				if _, err := app.ensureSessionPersisted(); err != nil {
+					t.Fatal(err)
+				}
+				if err := app.Store.AppendMessage(&schema.Message{
+					ID: newID("msg"), SessionID: app.SessionID(), Role: schema.RoleUser,
+					Parts: []schema.Part{{ID: newID("part"), Type: schema.PartAttachment, Path: path, Mime: "image/png"}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := app.ForkSession(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			app.Close()
+			_, err = os.Stat(path)
+			keep := mode == "durable" || mode == "durable fork"
+			if keep && err != nil || !keep && !os.IsNotExist(err) {
+				t.Fatalf("wrong clipboard file lifetime: keep=%v err=%v", keep, err)
+			}
+		})
+	}
+}
+
+func TestClipboardImageReachesAgentAndQueuedHistory(t *testing.T) {
+	app, _ := newTestApp(t)
+	requests := make(chan ai.ChatRequest, 4)
+	provider := &recordingProvider{onReq: func(req ai.ChatRequest) { requests <- req }}
+	app.Agent = agent.New(agent.Options{
+		Model: "test/m", ProjectDir: app.Root, Store: app.Store, Registry: tools.NewRegistry(),
+		Perm: &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModeBypass}},
+		ResolveProvider: func(string) (ai.Provider, schema.ModelPrice, error) {
+			return provider, schema.ModelPrice{ContextWindow: 100000, DefaultMaxTokens: 1024, SupportsAttachments: true}, nil
+		},
+	})
+	m := newModel(app)
+	m, msg := beginClipboardPaste(t, m, clipboardContent{Image: clipboardPNG(t)}, nil)
+	next, _ := m.Update(msg)
+	m = next.(model)
+	prompt := app.Input
+	if _, err := app.ensureSessionPersisted(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.EnqueuePrompt("queued " + prompt); err != nil {
+		t.Fatal(err)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(model)
+	if m.evCh == nil || app.Input != "" {
+		t.Fatal("Enter did not submit image-only draft")
+	}
+	for range m.evCh {
+	}
+	if len(requests) != 2 {
+		t.Fatalf("expected primary and queued runs, got %d", len(requests))
+	}
+	for i := 0; i < 2; i++ {
+		req := <-requests
+		last := req.Messages[len(req.Messages)-1]
+		attached := false
+		for _, part := range last.Parts {
+			attached = attached || part.Type == schema.PartAttachment && part.Mime == "image/png"
+		}
+		if !attached {
+			t.Fatalf("run %d did not deliver an image to the provider: %+v", i, last)
+		}
+	}
+	history, err := app.Store.History(app.SessionID(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	images := 0
+	for _, message := range history {
+		for _, part := range message.Parts {
+			if part.Type == schema.PartAttachment {
+				images++
+				if part.Mime != "image/png" {
+					t.Fatalf("wrong image MIME: %q", part.Mime)
+				}
+				if _, err := os.Stat(part.Path); err != nil {
+					t.Fatalf("saved history image missing: %v", err)
+				}
+			}
+		}
+	}
+	if images != 2 {
+		t.Fatalf("expected persisted images for both runs, got %d: %+v", images, history)
+	}
+}
+
+func TestReadSystemClipboardAdapters(t *testing.T) {
+	data := clipboardPNG(t)
+	windows, _ := json.Marshal(clipboardContent{Image: data})
+	for _, tc := range []struct {
+		name    string
+		goos    string
+		wayland bool
+		command string
+		args    []string
+		output  []byte
+	}{
+		{"windows", "windows", false, "powershell.exe", []string{"-NoProfile", "-NonInteractive", "-STA", "-Command", windowsClipboardScript}, windows},
+		{"macOS", "darwin", false, "osascript", []string{"-e", "the clipboard as «class PNGf»"}, []byte("«data PNGf" + hex.EncodeToString(data) + "»\n")},
+		{"X11", "linux", false, "xclip", []string{"-selection", "clipboard", "-out", "-target", "image/png"}, data},
+		{"Wayland", "linux", true, "wl-paste", []string{"--no-newline", "--type", "image/png"}, data},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			got, err := readSystemClipboard(context.Background(), tc.goos, tc.wayland, func(_ context.Context, limit int, name string, args ...string) ([]byte, error) {
+				calls++
+				if name != tc.command || !reflect.DeepEqual(args, tc.args) || limit < len(tc.output) || limit > 2*maxClipboardBytes+1024 {
+					t.Fatalf("wrong helper: %s %v limit=%d", name, args, limit)
+				}
+				return tc.output, nil
+			})
+			if err != nil || !bytes.Equal(got.Image, data) || calls != 1 {
+				t.Fatalf("image read failed: %+v %v calls=%d", got, err, calls)
+			}
+		})
+	}
+}
+
+func TestReadSystemClipboardTextFallbackAndFailures(t *testing.T) {
+	for _, tc := range []struct {
+		goos    string
+		wayland bool
+		command string
+		args    []string
+	}{
+		{"darwin", false, "pbpaste", nil},
+		{"linux", false, "xclip", []string{"-selection", "clipboard", "-out", "-target", "UTF8_STRING"}},
+		{"linux", true, "wl-paste", []string{"--no-newline", "--type", "text"}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			calls := 0
+			got, err := readSystemClipboard(context.Background(), tc.goos, tc.wayland, func(_ context.Context, _ int, name string, args ...string) ([]byte, error) {
+				calls++
+				if calls == 1 {
+					return nil, errors.New("no image format")
+				}
+				if name != tc.command || !reflect.DeepEqual(args, tc.args) {
+					t.Fatalf("wrong text fallback: %s %v", name, args)
+				}
+				return []byte("text\n界"), nil
+			})
+			if err != nil || got.Text != "text\n界" || calls != 2 {
+				t.Fatalf("text fallback: %+v %v calls=%d", got, err, calls)
+			}
+		})
+	}
+	for _, failure := range []error{errClipboardTooLarge, exec.ErrNotFound, context.DeadlineExceeded} {
+		calls := 0
+		_, err := readSystemClipboard(context.Background(), "linux", false, func(context.Context, int, string, ...string) ([]byte, error) {
+			calls++
+			return nil, failure
+		})
+		if err == nil || calls > 2 || failure != context.DeadlineExceeded && calls != 1 {
+			t.Fatalf("helper failure swallowed: %v got=%v calls=%d", failure, err, calls)
+		}
+	}
+	for _, tc := range []struct{ output, want string }{
+		{`{"text":"hello 界"}`, "hello 界"},
+		{`{}`, ""},
+	} {
+		got, err := readSystemClipboard(context.Background(), "windows", false, func(context.Context, int, string, ...string) ([]byte, error) {
+			return []byte(tc.output), nil
+		})
+		if err != nil || got.Text != tc.want {
+			t.Fatalf("Windows text response: %+v %v", got, err)
+		}
+	}
+	_, err := readSystemClipboard(context.Background(), "windows", false, func(context.Context, int, string, ...string) ([]byte, error) {
+		return []byte("invalid JSON with private clipboard data"), nil
+	})
+	if err == nil || strings.Contains(err.Error(), "private") {
+		t.Fatalf("malformed response not handled privately: %v", err)
+	}
+}
+
+func TestClipboardBufferBoundsOutput(t *testing.T) {
+	b := &clipboardBuffer{limit: 4}
+	if _, err := b.Write([]byte("1234")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Write([]byte("5")); !errors.Is(err, errClipboardTooLarge) || b.buffer.Len() != 4 {
+		t.Fatalf("output bound failed: len=%d err=%v", b.buffer.Len(), err)
+	}
+}
+
+func TestClipboardCommandLimitsAndTimeout(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AFFER_TEST_CLIPBOARD_HELPER", "1")
+	args := []string{"-test.run=^TestClipboardCommandHelperProcess$", "--"}
+	if _, err := runClipboardCommand(context.Background(), 4, exe, append(args, "output")...); !errors.Is(err, errClipboardTooLarge) {
+		t.Fatalf("helper output was not bounded: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := runClipboardCommand(ctx, 4, exe, append(args, "wait")...); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("helper was not stopped by its timeout: %v", err)
+	}
+}
+
+func TestClipboardCommandHelperProcess(t *testing.T) {
+	if os.Getenv("AFFER_TEST_CLIPBOARD_HELPER") != "1" {
+		return
+	}
+	if os.Args[len(os.Args)-1] == "wait" {
+		time.Sleep(30 * time.Second)
+	} else {
+		_, _ = os.Stdout.WriteString("12345")
+	}
+	os.Exit(0)
+}

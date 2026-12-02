@@ -51,7 +51,7 @@ func toMCPServerConfig(name string, sc *config.MCPServerConfig) mcp.ServerConfig
 		out.Command = sc.Command
 		out.Args = sc.Args
 		out.Env = sc.Env
-	} else {
+	} else if sc.URL != "" {
 		out.Transport = "http"
 		out.URL = sc.URL
 	}
@@ -69,19 +69,18 @@ func (c *CLI) mcpList(args []string) int {
 		return ExitOK
 	}
 	for _, name := range sortedKeys(cfg.MCPServers) {
-		sc := cfg.MCPServers[name]
-		kind := "stdio"
-		if sc.Command == "" {
-			kind = "http"
+		mc := toMCPServerConfig(name, cfg.MCPServers[name])
+		if mc.Transport == "" {
+			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		conn, err := mcp.Connect(ctx, toMCPServerConfig(name, sc))
+		conn, err := mcp.Connect(ctx, mc)
 		if err != nil {
-			fmt.Fprintf(c.out(), "%s  %s  ERROR: %v\n", name, kind, err)
+			fmt.Fprintf(c.out(), "%s  %s  ERROR: %v\n", name, mc.Transport, err)
 			cancel()
 			continue
 		}
-		fmt.Fprintf(c.out(), "%s  %s  ok  tools=%d\n", name, kind, len(conn.Tools()))
+		fmt.Fprintf(c.out(), "%s  %s  ok  tools=%d\n", name, mc.Transport, len(conn.Tools()))
 		conn.Close()
 		cancel()
 	}

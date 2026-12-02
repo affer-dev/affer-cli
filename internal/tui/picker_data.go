@@ -296,11 +296,8 @@ func (a *App) SaveProviderKey(provider, key string) (switchedTo string, err erro
 // CatalogModels returns all known models (builtin + cached + custom config),
 // annotated with connection, active, recent, and favorite status.
 func (a *App) CatalogModels() []ModelChoice {
-	merged := ai.AllBuiltinCatalog()
 	a.catalogMu.RLock()
-	for k, v := range a.catalog {
-		merged[k] = v
-	}
+	merged := ai.MergeCatalog(ai.AllBuiltinCatalog(), a.catalog)
 	a.catalogMu.RUnlock()
 
 	for provName, cp := range a.Cfg.Providers {
@@ -310,7 +307,7 @@ func (a *App) CatalogModels() []ModelChoice {
 		for _, id := range cp.Models {
 			ref := provName + "/" + id
 			if _, ok := merged[ref]; !ok {
-				merged[ref] = schema.ModelPrice{ContextWindow: 128000, DefaultMaxTokens: 8192}
+				merged[ref] = schema.ModelPrice{PricingUnknown: provName != "ollama"}
 			}
 		}
 	}
@@ -328,7 +325,8 @@ func (a *App) CatalogModels() []ModelChoice {
 	cur := a.ModelRef()
 	if cur != "" {
 		if _, ok := merged[cur]; !ok {
-			merged[cur] = schema.ModelPrice{}
+			prov, _ := ai.ParseModelRef(cur)
+			merged[cur] = schema.ModelPrice{PricingUnknown: prov != "ollama"}
 		}
 	}
 
@@ -385,12 +383,10 @@ func (a *App) ConnectedCatalogModels() []ModelChoice {
 func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 	auth, _ := config.LoadAuth(paths.AuthPath())
 	added := 0
-	updated := map[string]schema.ModelPrice{}
+	updated := ai.AllBuiltinCatalog()
 
 	a.catalogMu.RLock()
-	for k, v := range a.catalog {
-		updated[k] = v
-	}
+	updated = ai.MergeCatalog(updated, a.catalog)
 	a.catalogMu.RUnlock()
 
 	for name, preset := range ai.Presets {
@@ -402,6 +398,10 @@ func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 			if cp.BaseURL != "" {
 				cfg.BaseURL = cp.BaseURL
 			}
+			if cp.Type != "" {
+				cfg.Type = string(cp.Type)
+			}
+			cfg.Headers = cp.ResolveHeaders(os.Getenv)
 		}
 		if !cfg.NoAuth {
 			rr := config.ResolveKey(name, a.Cfg, auth, paths.AuthPath())
@@ -413,18 +413,12 @@ func (a *App) RefreshConnectedCatalogs(ctx context.Context) int {
 		fctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		fetched := ai.FetchCatalog(fctx, cfg)
 		cancel()
-		for k, v := range fetched {
-			if prev, ok := updated[k]; ok {
-				// Preserve known pricing if live response didn't include prices.
-				if v.Input == 0 && prev.Input > 0 {
-					v.Input = prev.Input
-					v.Output = prev.Output
-				}
-			} else {
+		for k := range fetched {
+			if _, ok := updated[k]; !ok {
 				added++
 			}
-			updated[k] = v
 		}
+		updated = ai.MergeCatalog(updated, fetched)
 	}
 
 	if len(updated) > 0 {
@@ -531,7 +525,7 @@ func buildViewModelFromHistory(msgs []schema.Message) *ViewModel {
 // ResumeSession loads an existing session from the store into the live TUI.
 func (a *App) ResumeSession(id string) error {
 	a.mu.Lock()
-	if a.running {
+	if a.running || a.compacting || a.expanding {
 		a.mu.Unlock()
 		return fmt.Errorf("cannot switch session while generation is running")
 	}
@@ -550,6 +544,7 @@ func (a *App) ResumeSession(id string) error {
 	vm.InputTokens = sess.PromptTokens
 	vm.OutputTokens = sess.CompletionTokens
 	vm.CacheTokens = sess.CacheReadTokens
+	vm.PricingUnknown = sess.PricingUnknown
 
 	a.mu.Lock()
 	a.sessionID = sess.ID
@@ -558,7 +553,9 @@ func (a *App) ResumeSession(id string) error {
 	a.inTok = sess.PromptTokens
 	a.outTok = sess.CompletionTokens
 	a.cacheTok = sess.CacheReadTokens
+	a.contextTok = int(sess.LastInputTokens)
 	a.cost = sess.Cost
+	a.pricingUnknown = sess.PricingUnknown
 	if sess.Model != "" {
 		a.modelRef = sess.Model
 	}

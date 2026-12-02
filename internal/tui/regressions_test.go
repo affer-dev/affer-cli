@@ -1,6 +1,10 @@
 package tui
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +17,7 @@ import (
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/config"
+	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/modelselect"
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
@@ -23,6 +28,54 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
+
+func TestMCPRegistryMaterializationPreservesErrorTextAndAttachments(t *testing.T) {
+	outputDir := t.TempDir()
+	result := mcp.ToolResult{IsError: true, Content: []mcp.ContentBlock{
+		{Type: "text", Text: "server explanation"},
+		{Type: "image", MimeType: "image/png", Data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},
+	}}
+	callErr := errors.New("transport unavailable")
+	got := materializeMCPToolResult(result, callErr, outputDir, true)
+	if !got.IsErr || !strings.Contains(got.Output, "server explanation") || !strings.Contains(got.Output, "MCP call failed: transport unavailable") {
+		t.Fatalf("lost MCP error/result text: %+v", got)
+	}
+	if len(got.Attachments) != 1 || got.Attachments[0].Mime != "image/png" {
+		t.Fatalf("MCP attachment not forwarded: %+v", got.Attachments)
+	}
+	conversion := mcp.ToolResult{Content: []mcp.ContentBlock{{Type: "image", MimeType: "image/png", Data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}}
+	failed := materializeMCPToolResult(conversion, nil, "", true)
+	if !failed.IsErr || !strings.Contains(failed.Output, "no tool-output directory") {
+		t.Fatalf("conversion error not preserved: %+v", failed)
+	}
+}
+
+func TestRefreshConnectedCatalogUsesConfiguredPresetTypeAndHeaders(t *testing.T) {
+	var sawHeader bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawHeader = r.Header.Get("X-Gateway") == "gateway-token"
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/gateway-model","supportedGenerationMethods":["generateContent"],"inputTokenLimit":321000,"outputTokenLimit":4096}]}`))
+	}))
+	defer srv.Close()
+	tmp := t.TempDir()
+	cfg := config.NewDefault()
+	cfg.Providers = map[string]*config.ProviderConfig{
+		"openai": {Type: config.ProviderType("gemini"), BaseURL: srv.URL, APIKey: "gateway-key", Headers: map[string]string{"X-Gateway": "gateway-token"}},
+	}
+	app, err := NewApp(Options{Config: cfg, DataDir: filepath.Join(tmp, "data")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	added := app.RefreshConnectedCatalogs(context.Background())
+	app.catalogMu.RLock()
+	price, ok := app.catalog["openai/gateway-model"]
+	app.catalogMu.RUnlock()
+	if !sawHeader || !ok || price.ContextWindow != 321000 || price.DefaultMaxTokens != 4096 || added < 1 {
+		t.Fatalf("configured discovery not honored: header=%v ok=%v price=%+v added=%d", sawHeader, ok, price, added)
+	}
+}
 
 func TestNoDuplicateCommandsInCatalogAndUILists(t *testing.T) {
 	app := &App{
@@ -97,6 +150,242 @@ func TestNoDuplicateCommandsInCatalogAndUILists(t *testing.T) {
 				t.Fatalf("duplicate item %q in modal %v", it.ID, kind)
 			}
 		}
+	}
+}
+
+func TestStreamingScrollAnchorAndRenderCacheContent(t *testing.T) {
+	app, _ := newTestApp(t)
+	m := newModel(app)
+	m.height = 40
+	for i := 0; i < 40; i++ {
+		app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: "message " + strconv.Itoa(i)})
+	}
+	app.VM.Apply(schema.AgentEvent{Type: "text_delta", Text: "stream begins"})
+	m.scrollBy(12)
+	before := strings.Split(m.View(), "\n")[0]
+	next, _ := m.Update(agentEventMsg(schema.AgentEvent{Type: "text_delta", Text: strings.Repeat("\nmore streamed text", 25)}))
+	m = next.(model)
+	if after := strings.Split(m.View(), "\n")[0]; before != after {
+		t.Fatalf("stream moved scroll anchor from %q to %q", before, after)
+	}
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(model)
+	if m.scrollOffset != 0 || m.scrollPinned {
+		t.Fatal("Escape did not restore stream following")
+	}
+	if _, cmd := m.Update(spinnerTickMsg{}); cmd != nil {
+		t.Fatal("idle spinner kept ticking")
+	}
+	app.VM = NewViewModel()
+	app.VM.Apply(schema.AgentEvent{Type: "reasoning_delta", Text: "old reasoning"})
+	app.VM.Messages[0].Thinking.Expanded = true
+	app.VM.Apply(schema.AgentEvent{Type: "tool_start", CallID: "call", Tool: "read", Args: map[string]any{"path": "old"}})
+	app.VM.Apply(schema.AgentEvent{Type: "tool_result", CallID: "call", Output: "old output"})
+	cache := NewRenderCache()
+	_ = RenderConversationCached(app.VM, app.Theme, 80, "", cache, false, false)
+	app.VM.Messages[0].Thinking.Text = "new reasoning"
+	row := app.VM.rows["call"]
+	row.Result, row.FullResult, row.Args = "new output", "new output", "new"
+	got := RenderConversationCached(app.VM, app.Theme, 80, "", cache, false, false)
+	want := RenderConversation(app.VM, app.Theme, 80, "")
+	if got != want {
+		t.Fatalf("cached rendering retained stale equal-length content:\ngot %s\nwant %s", got, want)
+	}
+	for _, text := range []string{"first\n\nsecond", "- first\n\n  continued\n\n- second", "```go\nfirst\n\nsecond\n```\n\ntail", "| A | B |\n|---|---|\n| x | y |\n\ntail", "````\n```\n\ninside\n````\n\ntail"} {
+		if got, want := renderAssistantTextCached(0, text, app.Theme, 60, cache), renderAssistantText(text, app.Theme, 60); got != want {
+			t.Errorf("streaming markdown cache changed layout for %q:\ngot %q\nwant %q", text, got, want)
+		}
+	}
+}
+
+func TestInitPreservesExistingGuidanceAndRejectsAmbiguousForce(t *testing.T) {
+	app, _ := newTestApp(t)
+	target := filepath.Join(app.Root, "AFFER.md")
+	if err := os.WriteFile(target, []byte("keep project rules"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	Dispatch(ParseInput("/init --forceful"), app)
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "keep project rules" || !strings.Contains(app.VM.Notice, "usage:") {
+		t.Fatalf("invalid force overwrote instructions: %q, %v (%q)", data, err, app.VM.Notice)
+	}
+	Dispatch(ParseInput("/init"), app)
+	data, _ = os.ReadFile(target)
+	if string(data) != "keep project rules" {
+		t.Fatal("/init overwrote existing instructions")
+	}
+	if _, err := os.Lstat(target + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("/init without --force created a backup: %v", err)
+	}
+	Dispatch(ParseInput("/init --force"), app)
+	data, _ = os.ReadFile(target)
+	if !strings.Contains(string(data), "Project Instructions") {
+		t.Fatalf("explicit regeneration failed: %q", data)
+	}
+	data, err = os.ReadFile(target + ".bak")
+	if err != nil || string(data) != "keep project rules" {
+		t.Fatalf("explicit regeneration did not back up instructions: %q, %v", data, err)
+	}
+	if !strings.Contains(app.VM.Notice, target+".bak") {
+		t.Fatalf("regeneration did not report its backup: %q", app.VM.Notice)
+	}
+}
+
+func TestInitProjectFileBackups(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		force      bool
+		existing   bool
+		backups    []string
+		wantBackup string
+	}{
+		{name: "create"},
+		{name: "force create", force: true},
+		{name: "preserve existing", existing: true},
+		{name: "force existing", force: true, existing: true, wantBackup: "AFFER.md.bak"},
+		{name: "preserve backups without force", existing: true, backups: []string{"AFFER.md.bak"}},
+		{name: "skip existing backups", force: true, existing: true, backups: []string{"AFFER.md.bak", "AFFER.md.bak.1"}, wantBackup: "AFFER.md.bak.2"},
+		{name: "prefer unsuffixed backup", force: true, existing: true, backups: []string{"AFFER.md.bak.1"}, wantBackup: "AFFER.md.bak"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &App{Root: t.TempDir()}
+			target := filepath.Join(app.Root, "AFFER.md")
+			const original = "# Custom rules\r\nPreserve these bytes.\x00\r\n"
+			if tc.existing {
+				if err := os.WriteFile(target, []byte(original), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range tc.backups {
+				if err := os.WriteFile(filepath.Join(app.Root, name), []byte("earlier "+name), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			msg, err := app.InitProjectFile(tc.force)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.existing && !tc.force {
+				if string(data) != original {
+					t.Fatalf("existing instructions changed: %q", data)
+				}
+			} else if !strings.Contains(string(data), "Project Instructions") {
+				t.Fatalf("instructions were not generated: %q", data)
+			}
+			wantFiles := 1 + len(tc.backups)
+			if tc.wantBackup != "" {
+				wantFiles++
+				backup := filepath.Join(app.Root, tc.wantBackup)
+				data, err := os.ReadFile(backup)
+				if err != nil || string(data) != original {
+					t.Fatalf("backup did not preserve original bytes: %q, %v", data, err)
+				}
+				if !strings.Contains(msg, backup) {
+					t.Fatalf("backup path missing from result: %q", msg)
+				}
+			}
+			for _, name := range tc.backups {
+				data, err := os.ReadFile(filepath.Join(app.Root, name))
+				if err != nil || string(data) != "earlier "+name {
+					t.Fatalf("previous backup %s changed: %q, %v", name, data, err)
+				}
+			}
+			entries, err := os.ReadDir(app.Root)
+			if err != nil || len(entries) != wantFiles {
+				t.Fatalf("got %d project entries, want %d: %v", len(entries), wantFiles, err)
+			}
+		})
+	}
+}
+
+func TestInitProjectFileSkipsBackupDirectory(t *testing.T) {
+	app := &App{Root: t.TempDir()}
+	target := filepath.Join(app.Root, "AFFER.md")
+	if err := os.WriteFile(target, []byte("original guidance"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target+".bak", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.InitProjectFile(true); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(target + ".bak.1")
+	if err != nil || string(data) != "original guidance" {
+		t.Fatalf("did not back up past occupied directory: %q, %v", data, err)
+	}
+	if info, err := os.Stat(target + ".bak"); err != nil || !info.IsDir() {
+		t.Fatalf("existing backup directory changed: %v", err)
+	}
+}
+
+func TestInitProjectFileBackupReadFailure(t *testing.T) {
+	app := &App{Root: t.TempDir()}
+	target := filepath.Join(app.Root, "AFFER.md")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(target, "keep")
+	if err := os.WriteFile(marker, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := app.InitProjectFile(true)
+	if err == nil || msg != "" || !strings.Contains(err.Error(), "back up") {
+		t.Fatalf("expected backup failure, got message %q and error %v", msg, err)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || string(data) != "original" {
+		t.Fatalf("failed backup changed original: %q, %v", data, err)
+	}
+	if _, err := os.Lstat(target + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("failed backup left an artifact: %v", err)
+	}
+}
+
+func TestInitProjectFilePreservesSymlinks(t *testing.T) {
+	for _, name := range []string{"AFFER.md", "AFFER.md.bak"} {
+		t.Run(name, func(t *testing.T) {
+			app := &App{Root: t.TempDir()}
+			outside := filepath.Join(t.TempDir(), "guidance")
+			if err := os.WriteFile(outside, []byte("keep outside guidance"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(app.Root, name)
+			if err := os.Symlink(outside, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			target := filepath.Join(app.Root, "AFFER.md")
+			if name != "AFFER.md" {
+				if err := os.WriteFile(target, []byte("project guidance"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			msg, err := app.InitProjectFile(true)
+			if name == "AFFER.md" {
+				if err == nil || msg != "" || !strings.Contains(err.Error(), "symlink") {
+					t.Fatalf("expected symlink refusal, got message %q and error %v", msg, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(target + ".bak.1")
+				if err != nil || string(data) != "project guidance" {
+					t.Fatalf("did not back up past occupied symlink: %q, %v", data, err)
+				}
+			}
+			if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("symlink was replaced: %v", err)
+			}
+			data, err := os.ReadFile(outside)
+			if err != nil || string(data) != "keep outside guidance" {
+				t.Fatalf("symlink target changed: %q, %v", data, err)
+			}
+		})
 	}
 }
 
@@ -457,7 +746,7 @@ func TestSessionPickerGroupingAndTitleFallback(t *testing.T) {
 	now := time.Now()
 	todayNoon := time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, now.Location())
 	todayEarly := todayNoon.Add(-1 * time.Hour)
-	todayLate := todayNoon.Add(1 * time.Hour)
+	todayLate := todayNoon.Add(time.Hour)
 	yest := todayNoon.AddDate(0, 0, -1)
 
 	proj := dataDir
@@ -584,9 +873,10 @@ func TestSessionPickerGroupingAndTitleFallback(t *testing.T) {
 	}
 
 	// Appending a user message updates both recency_at and time_updated in store.
+	beforeAppend := time.Now().Add(-time.Second).UnixMilli()
 	if err := st.AppendMessage(&schema.Message{
 		ID: "msg-touch", SessionID: "s-yest", Role: schema.RoleUser,
-		TimeCreated: todayLate.UnixMilli(),
+		TimeCreated: time.Now().UnixMilli(),
 		Parts:       []schema.Part{{ID: "p-touch", Type: schema.PartText, Text: "fresh prompt"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -595,9 +885,9 @@ func TestSessionPickerGroupingAndTitleFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updatedSess.TimeUpdated < todayLate.UnixMilli() || updatedSess.RecencyAt < todayLate.UnixMilli() {
+	if updatedSess.TimeUpdated < beforeAppend || updatedSess.RecencyAt < beforeAppend {
 		t.Fatalf("expected AppendMessage to bump both TimeUpdated (%d) and RecencyAt (%d) >= %d",
-			updatedSess.TimeUpdated, updatedSess.RecencyAt, todayLate.UnixMilli())
+			updatedSess.TimeUpdated, updatedSess.RecencyAt, beforeAppend)
 	}
 }
 
@@ -916,7 +1206,8 @@ func TestSessionPermissionsSavedAcrossSessionsAndRestart(t *testing.T) {
 		app.VM.Apply(ev)
 	}
 	sessAID := app.SessionID()
-	app.permEngine.AddSessionAllow("Bash")
+	app.permEngine.AllowSessionCall(permissions.ToolCall{Tool: "bash", Args: map[string]any{"command": "go test ./..."}})
+	approvedKey := app.permEngine.SessionAllowedList()[0]
 	app.persistSessionPermissions()
 
 	// Verify DB row stores both permission mode and session allowed tools.
@@ -924,7 +1215,7 @@ func TestSessionPermissionsSavedAcrossSessionsAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rowA.PermissionMode != "acceptEdits" || len(rowA.SessionAllowedTools) != 1 || rowA.SessionAllowedTools[0] != "bash" {
+	if rowA.PermissionMode != "acceptEdits" || len(rowA.SessionAllowedTools) != 1 || rowA.SessionAllowedTools[0] != approvedKey {
 		t.Fatalf("session A stored permissions = (%q, %v), want (acceptEdits, [bash])", rowA.PermissionMode, rowA.SessionAllowedTools)
 	}
 
@@ -955,7 +1246,7 @@ func TestSessionPermissionsSavedAcrossSessionsAndRestart(t *testing.T) {
 	if app.PermMode() != "acceptEdits" {
 		t.Fatalf("expected resumed session A mode acceptEdits, got %q", app.PermMode())
 	}
-	if got := app.permEngine.SessionAllowedList(); len(got) != 1 || got[0] != "bash" {
+	if got := app.permEngine.SessionAllowedList(); len(got) != 1 || got[0] != approvedKey {
 		t.Fatalf("expected resumed session A allowed tools [bash], got %v", got)
 	}
 
@@ -979,7 +1270,7 @@ func TestSessionPermissionsSavedAcrossSessionsAndRestart(t *testing.T) {
 	if appResumed.PermMode() != "acceptEdits" {
 		t.Fatalf("restarted resumed app mode = %q, want acceptEdits", appResumed.PermMode())
 	}
-	if got := appResumed.permEngine.SessionAllowedList(); len(got) != 1 || got[0] != "bash" {
+	if got := appResumed.permEngine.SessionAllowedList(); len(got) != 1 || got[0] != approvedKey {
 		t.Fatalf("restarted resumed app allowed tools = %v, want [bash]", got)
 	}
 	appResumed.Close()

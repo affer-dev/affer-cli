@@ -2,6 +2,14 @@
   "name": "@affer-dev/cli",
   "version": "0.0.2",
   "description": "affer coding agent CLI and interactive terminal UI",
+  "homepage": "https://github.com/affer-dev/affer-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/affer-dev/affer-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/affer-dev/affer-cli/issues"
+  },
   "type": "module",
   "bin": {
     "affer": "bin/affer.js"

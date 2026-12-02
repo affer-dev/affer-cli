@@ -31,6 +31,8 @@ func (c *CLI) cmdResume(args []string) int {
 			return args[i], true
 		}
 		switch {
+		case a == "--no-telemetry":
+			c.NoTelemetry = true
 		case a == "--last":
 			last = true
 		case a == "--all":
@@ -71,6 +73,24 @@ func (c *CLI) cmdResume(args []string) int {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
 	}
+	if c.NoTelemetry {
+		copy := *cfg
+		copy.Telemetry.Enabled = false
+		copy.Telemetry.Mode = "off"
+		cfg = &copy
+	}
+	if target == "" && !last && prompt == "" && !asJSON && isTTY(stdinOrNil()) {
+		trusted, ok := c.ensureFolderTrust(cfg)
+		if !ok {
+			return ExitError
+		}
+		if err := tui.RunInteractive(tui.Options{Config: trusted, DataDir: c.DataDir,
+			ShowSessionPicker: true, ModelOverride: model}); err != nil {
+			fmt.Fprintln(c.err(), "affer:", err)
+			return ExitError
+		}
+		return ExitOK
+	}
 	st, err := store.Open(dbPath(cfg))
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: cannot open database: %v\n", err)
@@ -104,7 +124,11 @@ func (c *CLI) cmdResume(args []string) int {
 				return ExitError
 			}
 			// No prior session and no target: fall back to TUI with sessions modal or fresh session.
-			if err := tui.RunInteractive(tui.Options{Config: cfg, DataDir: c.DataDir}); err != nil {
+			trustCfg, trustOK := c.ensureFolderTrust(cfg)
+			if !trustOK {
+				return ExitError
+			}
+			if err := tui.RunInteractive(tui.Options{Config: trustCfg, DataDir: c.DataDir}); err != nil {
 				fmt.Fprintf(os.Stderr, "affer: %v\n", err)
 				return ExitError
 			}
@@ -131,10 +155,15 @@ func (c *CLI) cmdResume(args []string) int {
 		return code
 	}
 
+	trustCfg, trustOK := c.ensureFolderTrust(cfg)
+	if !trustOK {
+		return ExitError
+	}
 	if err := tui.RunInteractive(tui.Options{
-		Config:    cfg,
-		DataDir:   c.DataDir,
-		SessionID: sessID,
+		Config:        trustCfg,
+		DataDir:       c.DataDir,
+		SessionID:     sessID,
+		ModelOverride: model,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "affer: %v\n", err)
 		return ExitError
@@ -248,7 +277,11 @@ func (c *CLI) cmdFork(args []string) int {
 		return code
 	}
 	if openTUI {
-		if err := tui.RunInteractive(tui.Options{Config: cfg, DataDir: c.DataDir, SessionID: forked.ID}); err != nil {
+		trustCfg, trustOK := c.ensureFolderTrust(cfg)
+		if !trustOK {
+			return ExitError
+		}
+		if err := tui.RunInteractive(tui.Options{Config: trustCfg, DataDir: c.DataDir, SessionID: forked.ID}); err != nil {
 			fmt.Fprintf(os.Stderr, "affer: %v\n", err)
 			return ExitError
 		}

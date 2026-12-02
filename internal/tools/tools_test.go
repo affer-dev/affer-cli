@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,8 +84,8 @@ func TestReadLimits(t *testing.T) {
 	os.WriteFile(p, []byte(b.String()), 0o644)
 	res := run(t, ctx, "read", `{"path":"big.txt","limit":5}`)
 	lines := strings.Split(strings.TrimSpace(res.Output), "\n")
-	if len(lines) != 5 {
-		t.Fatalf("want 5 lines, got %d", len(lines))
+	if len(lines) != 6 || !strings.Contains(lines[5], "offset=6") {
+		t.Fatalf("want 5 data lines and continuation at offset=6, got %d lines", len(lines))
 	}
 	if !strings.Contains(lines[0], "…[line truncated]") {
 		t.Errorf("long line not truncated: %q", lines[0][:80])
@@ -428,7 +429,7 @@ func TestToolsTier3Fixes(t *testing.T) {
 		t.Fatalf("fuzz CRLF patch mismatch: %q", string(fData))
 	}
 	cData, _ := os.ReadFile(filepath.Join(dir, "created.txt"))
-	if string(cData) != "first\nsecond" {
+	if string(cData) != "first\nsecond\n" {
 		t.Fatalf("multi-chunk Add File mismatch: %q", string(cData))
 	}
 
@@ -481,5 +482,65 @@ func TestToolsTier3Fixes(t *testing.T) {
 	}
 	if lsMissing := run(t, ctx, "ls", `{"path":"no-such-dir"}`); !lsMissing.IsErr {
 		t.Fatalf("expected ls on missing dir to return error, got %+v", lsMissing)
+	}
+}
+
+func TestCheckWorkspace(t *testing.T) {
+	ctx, root := newTestCtx(t)
+	outside := t.TempDir()
+	for _, ok := range []string{"a.txt", filepath.Join(root, "sub", "a.txt")} {
+		if err := ctx.CheckWorkspace(ok); err != nil {
+			t.Errorf("inside path %q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"../x.txt", filepath.Join(outside, "x.txt")} {
+		if err := ctx.CheckWorkspace(bad); err == nil {
+			t.Errorf("escape %q accepted", bad)
+		}
+	}
+	ctx.AdditionalDirs = []string{outside}
+	if err := ctx.CheckWorkspace(filepath.Join(outside, "x.txt")); err != nil {
+		t.Errorf("AdditionalDirs path rejected: %v", err)
+	}
+}
+
+func TestWriteToolRejectsEscape(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	out := filepath.Join(t.TempDir(), "evil.txt")
+	res := run(t, ctx, "write", fmt.Sprintf(`{"path":%q,"content":"owned"}`, out))
+	if !res.IsErr || !strings.Contains(res.Output, "escapes the workspace") {
+		t.Fatalf("write outside root must fail, got err=%v out=%q", res.IsErr, res.Output)
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Fatal("escape wrote a file outside the workspace")
+	}
+}
+
+func TestApprovedPathExpiresAfterToolCall(t *testing.T) {
+	ctx, _ := newTestCtx(t)
+	path := filepath.Join(t.TempDir(), "approved.txt")
+	registry := NewRegistry()
+	args := fmt.Sprintf(`{"path":%q,"content":"approved"}`, path)
+	result := registry.RunWithAllowedPaths(ctx, "write", args, []string{path})
+	if result.IsErr {
+		t.Fatalf("approved write failed: %s", result.Output)
+	}
+	if err := ctx.CheckWorkspace(path); err == nil {
+		t.Fatal("one-call approval widened the persistent workspace")
+	}
+	if result := registry.Run(ctx, "write", args); !result.IsErr {
+		t.Fatal("a later call inherited the expired approval")
+	}
+}
+
+func TestWriteToolRejectsSymlinkEscape(t *testing.T) {
+	ctx, root := newTestCtx(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	res := run(t, ctx, "write", `{"path":"link/evil.txt","content":"owned"}`)
+	if !res.IsErr || !strings.Contains(res.Output, "escapes the workspace") {
+		t.Fatalf("symlink escape must fail, got err=%v out=%q", res.IsErr, res.Output)
 	}
 }

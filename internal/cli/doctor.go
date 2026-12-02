@@ -80,9 +80,12 @@ func (c *CLI) cmdDoctor(args []string) int {
 	// MCP servers connectable with tool counts.
 	if cfg != nil && len(cfg.MCPServers) > 0 {
 		for _, name := range sortedKeys(cfg.MCPServers) {
-			sc := cfg.MCPServers[name]
+			mc := toMCPServerConfig(name, cfg.MCPServers[name])
+			if mc.Transport == "" {
+				continue
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			conn, err := mcp.Connect(ctx, toMCPServerConfig(name, sc))
+			conn, err := mcp.Connect(ctx, mc)
 			if err != nil {
 				emit("mcp."+name, "WARN", err.Error())
 			} else {

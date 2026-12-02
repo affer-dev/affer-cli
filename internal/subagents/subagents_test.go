@@ -87,3 +87,20 @@ func TestDelete(t *testing.T) {
 		t.Error("path traversal in delete must fail")
 	}
 }
+
+func TestRoundBudgetsAreNotSilentlyClamped(t *testing.T) {
+	dir := t.TempDir()
+	if err := Save(dir, Definition{Name: "deep", MaxRounds: 75, System: "Investigate."}); err != nil {
+		t.Fatal(err)
+	}
+	def, ok := Get("", dir, "deep")
+	if !ok || def.MaxRounds != 75 {
+		t.Fatalf("explicit helper limit was clamped: %+v", def)
+	}
+	if got := parseContent("A task.", "project").MaxRounds; got != DefaultMaxRounds || got <= 10 {
+		t.Fatalf("unexpected default helper budget: %d", got)
+	}
+	if got := Builtin().MaxRounds; got != DefaultMaxRounds {
+		t.Fatalf("builtin and custom defaults differ: %d", got)
+	}
+}

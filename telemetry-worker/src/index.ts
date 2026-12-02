@@ -298,17 +298,19 @@ export default {
       }
 
       if (request.method === "GET" && url.pathname === "/v1/summary") {
-        const token = env.ADMIN_TOKEN || "";
-        const auth = request.headers.get("authorization") || "";
-        const supplied = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-        if (!token || !supplied || !(await verifyToken(supplied, token))) {
-          return Response.json({ error: "unauthorized" }, { status: 401 });
-        }
+        // Rate limit before checking credentials: an unauthenticated flood
+        // must not get free unlimited token verification attempts.
         if (!(await rateLimitOk(env.SUMMARY_RATE_LIMITER, request, "summary"))) {
           return Response.json(
             { error: "rate limit exceeded" },
             { status: 429, headers: { "retry-after": "60" } },
           );
+        }
+        const token = env.ADMIN_TOKEN || "";
+        const auth = request.headers.get("authorization") || "";
+        const supplied = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+        if (!token || !supplied || !(await verifyToken(supplied, token))) {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
         }
 
         const sql = createSqlClient(env);

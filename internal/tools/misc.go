@@ -69,8 +69,11 @@ func registerTodo(r *Registry) {
 
 func registerTask(r *Registry) {
 	r.add(Def{
-		Name:        "task",
-		Description: "Spawn a subagent with a description + prompt (optional named agent profile). Returns its final summary.",
+		Name: "task",
+		Description: "Delegate a specific bounded task with a short description and a self-contained prompt. " +
+			"Supply the goal, relevant paths/context, constraints, and expected findings; the helper does not inherit the conversation. " +
+			"The built-in task profile is read-only. Returns only its final answer, or a visible error and partial findings " +
+			"if it fails, times out, or reaches its round budget. Verify important findings before relying on them.",
 		Params: objSchema(map[string]any{
 			"description": strP("short task label"),
 			"prompt":      strP("full instructions for the subagent"),
@@ -82,9 +85,13 @@ func registerTask(r *Registry) {
 		}
 		out, err := ctx.Task(argStr(args, "description"), argStr(args, "prompt"), argStr(args, "agent"))
 		if err != nil {
-			return Result{IsErr: true, Output: err.Error()}
+			message := err.Error()
+			if strings.TrimSpace(out) != "" {
+				message += "\n\nPartial findings:\n" + out
+			}
+			return Result{IsErr: true, Output: message}
 		}
-		return Result{Output: truncatedOutput(out, bashTruncLimit)}
+		return Result{Output: out}
 	})
 }
 

@@ -26,6 +26,8 @@ func RunInteractive(opts Options) error {
 	}
 
 	m := newModel(app)
+	m.initialPrompt = opts.InitialPrompt
+	m.showSessionPicker = opts.ShowSessionPicker
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := p.Run(); err != nil {
 		return err
@@ -43,6 +45,9 @@ func pipedWidth() int {
 // runPiped runs one prompt (from args or stdin) headless, printing the
 // stitched conversation once complete.
 func runPiped(app *App, initial string, stdin io.Reader, stdout io.Writer) error {
+	prevHeadless := app.headless
+	app.headless = true
+	defer func() { app.headless = prevHeadless }()
 	prompt := initial
 	if prompt == "" {
 		data, err := io.ReadAll(stdin)
@@ -51,6 +56,23 @@ func runPiped(app *App, initial string, stdin io.Reader, stdout io.Writer) error
 		}
 		prompt = strings.TrimSpace(string(data))
 	}
+	if p := ParseInput(prompt); p.Kind == InputShell {
+		m := newModel(app)
+		cmd := m.startShell(p.Text)
+		if cmd == nil {
+			return fmt.Errorf("empty shell command or session is busy")
+		}
+		result := cmd().(shellDoneMsg)
+		app.mu.Lock()
+		app.expanding, app.cancel = false, nil
+		app.mu.Unlock()
+		fmt.Fprintln(stdout, result.result.Output)
+		if result.result.IsErr {
+			return fmt.Errorf("shell command failed")
+		}
+		return nil
+	}
+	resolveFiles := true
 	if prompt == "" {
 		return fmt.Errorf("no prompt provided on stdin")
 	}
@@ -64,6 +86,7 @@ func runPiped(app *App, initial string, stdin io.Reader, stdout io.Writer) error
 		if !ok {
 			if out, found := app.RunCustomCommand(p.Name, p.Args); found {
 				prompt = out
+				resolveFiles = false
 			} else {
 				hint := ClosestCommand(app, p.Name)
 				if hint != "" {
@@ -105,6 +128,7 @@ func runPiped(app *App, initial string, stdin io.Reader, stdout io.Writer) error
 				return nil
 			}
 			prompt = expanded
+			resolveFiles = false
 		}
 	}
 
@@ -127,7 +151,7 @@ func runPiped(app *App, initial string, stdin io.Reader, stdout io.Writer) error
 			}
 		}
 	}()
-	ch, ok := app.SubmitPrompt(prompt)
+	ch, ok := app.submitPrompt(prompt, resolveFiles)
 	if !ok {
 		return fmt.Errorf("a generation is already running")
 	}

@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +51,41 @@ func TestNonZeroNonTwoExitDoesNotBlock(t *testing.T) {
 	dec := Dispatch(context.Background(), hooks, PreToolUse, Payload{ToolName: "bash"}, dir)
 	if dec != nil && dec.Blocked {
 		t.Fatal("exit 1 must not block")
+	}
+}
+
+func TestFailedHookCannotBlockThroughJSON(t *testing.T) {
+	dec := Dispatch(context.Background(), []Hook{{Event: PreToolUse, Command: `echo '{"decision":"block","reason":"failed output"}'; exit 1`}}, PreToolUse, Payload{}, t.TempDir())
+	if dec != nil && dec.Blocked {
+		t.Fatalf("failed hook JSON blocked: %+v", dec)
+	}
+}
+
+func TestPayloadAliasesResponseAndDispatchEvent(t *testing.T) {
+	payload := Payload{Event: string(PostToolUse), SessionID: "session", ToolName: "read", Args: map[string]any{"path": "file"}, Output: map[string]any{"output": "result", "is_error": false}}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"event", "hook_event_name", "session_id", "sessionID", "tool_name", "toolName", "tool_input", "args", "tool_response"} {
+		if _, ok := got[key]; !ok {
+			t.Errorf("payload missing %s", key)
+		}
+	}
+	dec := Dispatch(context.Background(), []Hook{{Event: SessionStart, Command: "printf 'payload: '; cat"}}, SessionStart, Payload{}, t.TempDir())
+	if dec == nil || !strings.Contains(dec.Context, `"hook_event_name":"SessionStart"`) {
+		t.Fatalf("dispatch event missing: %+v", dec)
+	}
+}
+
+func TestNestedHookDenyHasUsefulFallbackReason(t *testing.T) {
+	dec := Dispatch(context.Background(), []Hook{{Event: PreToolUse, Command: `echo '{"hookSpecificOutput":{"permissionDecision":"deny"}}'`}}, PreToolUse, Payload{}, t.TempDir())
+	if dec == nil || !dec.Blocked || dec.Reason == "" {
+		t.Fatalf("empty block reason: %+v", dec)
 	}
 }
 

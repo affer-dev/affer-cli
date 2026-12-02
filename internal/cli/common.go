@@ -83,15 +83,14 @@ func (c *CLI) resolveModel(cfg *config.Config, explicit string, st *store.Store)
 }
 
 // aiProviderConfig maps a config provider entry to an ai.ProviderConfig.
-func aiProviderConfig(name string, p *config.ProviderConfig) ai.ProviderConfig {
-	out := ai.ProviderConfig{Name: name}
+func aiProviderConfig(name string, p *config.ProviderConfig, dataDirs ...string) ai.ProviderConfig {
+	out := ai.ProviderConfig{Name: name, Models: map[string]schema.ModelPrice{}}
 	if p != nil {
 		out.Type = string(p.Type)
 		out.BaseURL = p.BaseURL
 		out.APIKey = p.APIKey
 		out.Headers = p.ResolveHeaders(os.Getenv)
 		out.Disabled = p.Disabled
-		out.Models = map[string]schema.ModelPrice{}
 	}
 	if preset, ok := ai.Presets[name]; ok {
 		if out.Type == "" {
@@ -108,6 +107,41 @@ func aiProviderConfig(name string, p *config.ProviderConfig) ai.ProviderConfig {
 	if out.Type == "" {
 		out.Type = "openai-compatible"
 	}
+	// Adapters receive a bare model ID, while the shared catalog is keyed by
+	// provider/model. Populate the adapter metadata from builtin and cached
+	// entries so context limits, capabilities and pricing survive normal run,
+	// serve, and helper execution even before a live /models refresh.
+	dataDir := ""
+	if len(dataDirs) > 0 {
+		dataDir = dataDirs[0]
+	}
+	if dataDir == "" {
+		dataDir = paths.DataDir()
+	}
+	for ref, price := range ai.EffectiveCatalog(dataDir) {
+		provider, modelID := ai.ParseModelRef(ref)
+		if provider == name && modelID != "" {
+			out.Models[modelID] = price
+		}
+	}
+	if p != nil {
+		for _, configured := range p.Models {
+			modelID := strings.TrimSpace(configured)
+			if modelID == "" {
+				continue
+			}
+			if provider, bare := ai.ParseModelRef(modelID); provider == name && bare != "" {
+				modelID = bare
+			}
+			if _, ok := out.Models[modelID]; !ok {
+				out.Models[modelID] = schema.ModelPrice{
+					ContextWindow:    200000,
+					DefaultMaxTokens: 8192,
+					PricingUnknown:   true,
+				}
+			}
+		}
+	}
 	return out
 }
 
@@ -120,7 +154,7 @@ func (c *CLI) resolveProvider(cfg *config.Config, modelRef string) (ai.Provider,
 	}
 	auth, _ := config.LoadAuth(paths.AuthPath())
 	provCfg, hasProv := cfg.Providers[providerName]
-	aiCfg := aiProviderConfig(providerName, provCfg)
+	aiCfg := aiProviderConfig(providerName, provCfg, c.effectiveDataDir(cfg))
 	if hasProv && provCfg != nil && provCfg.Disabled {
 		return nil, schema.ModelPrice{}, fmt.Errorf("provider %q is disabled in config", providerName)
 	}
@@ -145,14 +179,21 @@ func (c *CLI) resolveProvider(cfg *config.Config, modelRef string) (ai.Provider,
 
 // modelPrice looks up pricing from the catalog then provider overrides.
 func modelPrice(cfg *config.Config, aiCfg ai.ProviderConfig, providerName, modelID string) schema.ModelPrice {
-	catalog := ai.LoadCatalog(cfg.Data.Directory)
-	if p, ok := catalog[providerName+"/"+modelID]; ok {
-		return p
-	}
+	// Use the same adapter metadata passed to the provider first. This keeps
+	// precheck limits/capabilities and usage accounting identical when a
+	// --data-dir override or an explicit provider model entry is active.
 	if p, ok := aiCfg.Models[modelID]; ok {
 		return p
 	}
-	return schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192}
+	dataDir := ""
+	if cfg != nil {
+		dataDir = cfg.Data.Directory
+	}
+	catalog := ai.EffectiveCatalog(dataDir)
+	if p, ok := catalog[providerName+"/"+modelID]; ok {
+		return p
+	}
+	return schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192, PricingUnknown: true}
 }
 
 func upper(s string) string {
@@ -216,7 +257,11 @@ func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelP
 	providerName, _ := ai.ParseModelRef(modelRef)
 	auth, _ := config.LoadAuth(paths.AuthPath())
 	provCfg := cfg.Providers[providerName]
-	aiCfg := aiProviderConfig(providerName, provCfg)
+	dataDir := ""
+	if cfg != nil {
+		dataDir = cfg.Data.Directory
+	}
+	aiCfg := aiProviderConfig(providerName, provCfg, dataDir)
 	if !aiCfg.NoAuth && aiCfg.APIKey == "" {
 		rr := config.ResolveKey(providerName, cfg, auth, paths.AuthPath())
 		if rr.Key == "" {
@@ -228,9 +273,12 @@ func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelP
 	if err != nil {
 		return nil, schema.ModelPrice{}, err
 	}
-	catalog := ai.LoadCatalog(cfg.Data.Directory)
-	price := schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192}
-	if p, ok := catalog[modelRef]; ok {
+	catalog := ai.EffectiveCatalog(dataDir)
+	price := schema.ModelPrice{ContextWindow: 200000, DefaultMaxTokens: 8192, PricingUnknown: true}
+	_, modelID := ai.ParseModelRef(modelRef)
+	if p, ok := aiCfg.Models[modelID]; ok {
+		price = p
+	} else if p, ok := catalog[modelRef]; ok {
 		price = p
 	}
 	return prov, price, nil

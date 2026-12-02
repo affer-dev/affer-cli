@@ -4,7 +4,14 @@
 
 ## Default
 
-Usage telemetry is **on by default** in remote mode against the project's hosted collector:
+Usage telemetry is **off by default**. Nothing is exported until you opt in:
+
+```text
+affer telemetry enable                  # persists to the global affer.json
+AFFER_TELEMETRY=remote affer ...        # environment override for one process
+```
+
+When enabled in remote mode, events are sent to the project's hosted collector:
 
 ```
 https://affer-telemetry-worker.affer.workers.dev/v1/events
@@ -63,7 +70,7 @@ affer --no-telemetry ...                # single invocation
 
 `/telemetry on`, `/telemetry local` (local JSONL only, no network export), and `affer telemetry enable` turn it back on.
 
-Configuration is layered: a project `affer.json` that explicitly sets `telemetry.enabled` overrides the global opt-out for that project.
+Configuration is layered, but project `affer.json` files cannot change telemetry unless you explicitly trust them with `affer trust`. Until then the `telemetry` block of a project file is ignored, so a repository cannot enable export or redirect events to another endpoint.
 
 ## Self-hosting the collector
 

@@ -23,6 +23,57 @@ func loadConfigOf(p string) (*config.Config, error) {
 	return config.Load(config.Options{ExtraPath: p})
 }
 
+func TestConfiguredOpenAIMetadataReachesProviderAndPriceResolution(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := config.NewDefault()
+	cfg.Data.Directory = dataDir
+	cfg.Providers = map[string]*config.ProviderConfig{
+		"openai": {Type: config.ProviderOpenAIResponses, BaseURL: "https://api.openai.com/v1", Models: []string{"gpt-4o"}},
+	}
+	aiCfg := aiProviderConfig("openai", cfg.Providers["openai"], dataDir)
+	adapterPrice, ok := aiCfg.Models["gpt-4o"]
+	if !ok || adapterPrice.PricingUnknown || adapterPrice.ContextWindow <= 0 || adapterPrice.Input <= 0 {
+		t.Fatalf("configured OpenAI adapter metadata missing: ok=%v price=%+v", ok, adapterPrice)
+	}
+	resolved := modelPrice(cfg, aiCfg, "openai", "gpt-4o")
+	if resolved != adapterPrice {
+		t.Fatalf("resolved price differs from adapter metadata: resolved=%+v adapter=%+v", resolved, adapterPrice)
+	}
+}
+
+func TestModelsRefreshPreservesBuiltinPricingWhenModelsOmitsIt(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	cfgPath := filepath.Join(tmp, "affer.json")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			t.Fatalf("models endpoint path = %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"}]}`))
+	}))
+	defer server.Close()
+	configJSON := `{"providers":{"openai":{"type":"openai-responses","baseURL":"` + server.URL + `","apiKey":"test-key"}}}`
+	if err := os.WriteFile(cfgPath, []byte(configJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut strings.Builder
+	c := New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, []string{
+		"--config", cfgPath, "--data-dir", dataDir, "models", "--provider", "openai", "--refresh", "--json",
+	})
+	if code := c.Run(); code != ExitOK {
+		t.Fatalf("models refresh exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var got map[string]schema.ModelPrice
+	if err := json.Unmarshal([]byte(out.String()), &got); err != nil {
+		t.Fatalf("models JSON: %v\n%s", err, out.String())
+	}
+	price, ok := got["openai/gpt-4o"]
+	if !ok || price.PricingUnknown || price.Input <= 0 || price.Output <= 0 || price.ContextWindow <= 0 {
+		t.Fatalf("refresh erased builtin metadata: ok=%v price=%+v", ok, price)
+	}
+}
+
 // runMain invokes cli.Main with isolated config/data env.
 func runMain(t *testing.T, args ...string) (int, string) {
 	t.Helper()
@@ -105,8 +156,8 @@ func TestSemverCompare(t *testing.T) {
 		a, b string
 		want int
 	}{
-		{"1.0.0-rc.1", "1.0.0", -1},   // prerelease < release
-		{"1.0.0", "1.0.0-rc.1", 1},    // release > prerelease
+		{"1.0.0-rc.1", "1.0.0", -1}, // prerelease < release
+		{"1.0.0", "1.0.0-rc.1", 1},  // release > prerelease
 		{"1.0.0-rc.1", "1.0.0-rc.2", -1},
 		{"1.0.0-rc.1", "1.0.0-rc.1", 0},
 		{"1.0.0-rc.1", "1.0.0-beta.2", 1}, // rc > beta (lexically)
@@ -240,6 +291,8 @@ func TestTier4CLIFixes(t *testing.T) {
 		"--allowed-tools", "read,glob",
 		"--disallowed-tools", "bash",
 		"--add-dir", "/extra",
+		"--image", "shot.png",
+		"--image=chart.png",
 		"--resume", "sess_123",
 		"--fork", "sess_src",
 		"--append-system-prompt", "be brief",
@@ -250,7 +303,8 @@ func TestTier4CLIFixes(t *testing.T) {
 	}
 	if flags.Resume != "sess_123" || flags.Fork != "sess_src" || !flags.ForkSet ||
 		len(flags.AllowedTools) != 2 || len(flags.DisallowedTools) != 1 ||
-		len(flags.AddDirs) != 1 || flags.AppendSystemPrompt != "be brief" || flags.Prompt != "hello" {
+		len(flags.AddDirs) != 1 || len(flags.Images) != 2 || flags.Images[1] != "chart.png" ||
+		flags.AppendSystemPrompt != "be brief" || flags.Prompt != "hello" {
 		t.Fatalf("parsed flags mismatch: %+v", flags)
 	}
 }
@@ -715,8 +769,14 @@ func TestCLITelemetryLifecycleStatsAndCloudflareFlush(t *testing.T) {
 	t.Setenv("AFFER_TELEMETRY_ENDPOINT", srv.URL+"/v1/events")
 
 	code, stOut := run("telemetry", "status", "--json")
-	if code != ExitOK || !strings.Contains(stOut, `"enabled": true`) || !strings.Contains(stOut, `"mode": "remote"`) {
-		t.Fatalf("expected telemetry enabled remote by default (%d): %s", code, stOut)
+	if code != ExitOK || !strings.Contains(stOut, `"enabled": false`) || !strings.Contains(stOut, `"mode": "off"`) {
+		t.Fatalf("expected telemetry disabled/off by default (%d): %s", code, stOut)
+	}
+
+	// Turning it on is explicit and points at the mock Cloudflare Worker.
+	code, enOut := run("telemetry", "enable", "--mode", "remote", "--endpoint", srv.URL+"/v1/events", "--global", "--json")
+	if code != ExitOK || !strings.Contains(enOut, `"enabled": true`) {
+		t.Fatalf("telemetry enable failed (%d): %s", code, enOut)
 	}
 
 	// Opting out is immediate and persistent (the /telemetry off contract).
@@ -730,9 +790,9 @@ func TestCLITelemetryLifecycleStatsAndCloudflareFlush(t *testing.T) {
 	}
 
 	// Enable remote mode pointing to mock Cloudflare Worker.
-	code, enOut := run("telemetry", "enable", "--mode", "remote", "--endpoint", srv.URL+"/v1/events", "--global", "--json")
+	code, enOut = run("telemetry", "enable", "--mode", "remote", "--endpoint", srv.URL+"/v1/events", "--global", "--json")
 	if code != ExitOK || !strings.Contains(enOut, `"enabled": true`) {
-		t.Fatalf("telemetry enable failed (%d): %s", code, enOut)
+		t.Fatalf("telemetry re-enable failed (%d): %s", code, enOut)
 	}
 
 	// Subsequent CLI calls record cli_command + flush cleanly, unless --no-telemetry is passed.

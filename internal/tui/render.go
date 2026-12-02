@@ -21,7 +21,8 @@ type renderCacheEntry struct {
 // RenderCache caches styled message blocks keyed by (messageID, width,
 // expanded states, and content fingerprint) so 1,000+ line transcripts stay fast.
 type RenderCache struct {
-	entries map[int]renderCacheEntry
+	entries  map[int]renderCacheEntry
+	prefixes map[int]renderCacheEntry
 }
 
 // NewRenderCache returns an empty render cache.
@@ -32,15 +33,15 @@ func NewRenderCache() *RenderCache {
 func messageRenderKey(m *MessageView, width int, themeName string, noColor bool, spinnerFrame string, rawMode, hideThinking bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s|%s|%d|%s|%v|%v|%v|%v|%d",
-		m.ID, m.Role, width, themeName, noColor, rawMode, hideThinking, m.Interrupt, len(m.Text))
+		m.ID, m.Role, width, themeName, noColor, rawMode, hideThinking, m.Interrupt, textFingerprint(m.Text))
 	if m.Thinking != nil {
-		fmt.Fprintf(&b, "|T:%v:%d", m.Thinking.Expanded, len(m.Thinking.Text))
+		fmt.Fprintf(&b, "|T:%v:%d", m.Thinking.Expanded, textFingerprint(m.Thinking.Text))
 	}
 	for _, r := range m.ToolRows {
 		if r.State == ToolRunning {
-			fmt.Fprintf(&b, "|R:%s:%s:%s", r.CallID, r.State, spinnerFrame)
+			fmt.Fprintf(&b, "|R:%s:%s:%s:%v:%s:%s", r.CallID, r.State, spinnerFrame, r.Expanded, r.Tool, r.Args)
 		} else {
-			fmt.Fprintf(&b, "|R:%s:%s:%v:%v:%d", r.CallID, r.State, r.Expanded, r.IsError, len(r.Result))
+			fmt.Fprintf(&b, "|R:%s:%s:%v:%v:%s:%s:%d:%d", r.CallID, r.State, r.Expanded, r.IsError, r.Tool, r.Args, textFingerprint(r.Result), textFingerprint(r.FullResult))
 		}
 	}
 	return b.String()
@@ -59,6 +60,7 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 	}
 	if cache != nil && len(vm.Messages) < len(cache.entries) {
 		cache.entries = map[int]renderCacheEntry{}
+		cache.prefixes = map[int]renderCacheEntry{}
 	}
 	var b strings.Builder
 	var prevMsg *MessageView
@@ -115,7 +117,7 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 					}
 					mb.WriteString(m.Text + "\n")
 				}
-			} else if txt := renderAssistantText(m.Text, t, width); txt != "" {
+			} else if txt := renderAssistantTextCached(idx, m.Text, t, width, cache); txt != "" {
 				if mb.Len() > 0 {
 					mb.WriteString("\n")
 				}
@@ -239,12 +241,14 @@ func renderResultBody(row *ToolRow, t Theme) string {
 	}
 	body := strings.TrimSuffix(raw, "\n")
 	lines := strings.Split(body, "\n")
-	if isDiff(lines) {
-		return renderDiffBlock(lines, t)
-	}
 	const maxExpandedLines = 60
 	if len(lines) > maxExpandedLines {
-		body = strings.Join(lines[:maxExpandedLines], "\n") + fmt.Sprintf("\n… (%d more lines)", len(lines)-maxExpandedLines)
+		extra := len(lines) - maxExpandedLines
+		lines = append(lines[:maxExpandedLines], fmt.Sprintf("… (%d more lines)", extra))
+		body = strings.Join(lines, "\n")
+	}
+	if isDiff(lines) {
+		return renderDiffBlock(lines, t)
 	}
 	if t.NoColor {
 		return indent(body, "  ")
@@ -256,16 +260,15 @@ func renderResultBody(row *ToolRow, t Theme) string {
 }
 
 func isDiff(lines []string) bool {
-	marks := 0
-	for _, l := range lines {
-		switch {
-		case strings.HasPrefix(l, "+"), strings.HasPrefix(l, "-"):
-			marks++
-		case strings.HasPrefix(l, "@@"), strings.HasPrefix(l, "diff --git"):
-			marks += 2
+	for i, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "@@ ") {
+			return true
+		}
+		if strings.HasPrefix(line, "--- ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "+++ ") {
+			return true
 		}
 	}
-	return marks >= 2
+	return false
 }
 
 // renderDiffBlock renders diff lines with a dim line-number gutter and
@@ -317,6 +320,42 @@ func renderThinking(tb *ThinkingBlock, t Theme) string {
 // quotes, links, and tables).
 func renderAssistantText(text string, t Theme, width int) string {
 	return renderMarkdown(text, t, width)
+}
+
+func textFingerprint(text string) uint64 {
+	var hash uint64 = 14695981039346656037
+	for i := 0; i < len(text); i++ {
+		hash = (hash ^ uint64(text[i])) * 1099511628211
+	}
+	return hash
+}
+
+func renderAssistantTextCached(index int, text string, t Theme, width int, cache *RenderCache) string {
+	cut := strings.LastIndex(text, "\n\n")
+	if cache == nil || cut < 0 {
+		return renderAssistantText(text, t, width)
+	}
+	prefix, tail := text[:cut+2], text[cut+2:]
+	if strings.Count(prefix, "```")%2 != 0 || strings.Count(prefix, "~~~")%2 != 0 {
+		return renderAssistantText(text, t, width)
+	}
+	key := fmt.Sprintf("%s|%v|%d|%d", t.Palette.Name, t.NoColor, width, textFingerprint(prefix))
+	if cache.prefixes == nil {
+		cache.prefixes = map[int]renderCacheEntry{}
+	}
+	entry := cache.prefixes[index]
+	if entry.key != key {
+		entry = renderCacheEntry{key: key, text: renderAssistantText(prefix, t, width)}
+		cache.prefixes[index] = entry
+	}
+	renderedTail := renderAssistantText(tail, t, width)
+	if renderedTail == "" {
+		return entry.text
+	}
+	if entry.text == "" {
+		return renderedTail
+	}
+	return strings.TrimRight(entry.text, "\n") + "\n\n" + renderedTail
 }
 
 func renderNoticeMessage(text string, t Theme, width int) string {
@@ -582,12 +621,7 @@ func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode
 			cardLines = append(cardLines, pSt.Render("› ")+curSt.Render("▏")+phSt.Render(phClipped+strings.Repeat(" ", pad)))
 		}
 	} else {
-		withCur := insertCursorGlyph(input, cursor)
-		lines := SplitLines(strings.TrimRight(withCur, "\n"))
-		const maxComposerLines = 6
-		if len(lines) > maxComposerLines {
-			lines = lines[len(lines)-maxComposerLines:]
-		}
+		lines := visibleComposerLines(input, cursor, max(4, innerW-2))
 		for i, l := range lines {
 			cardLines = append(cardLines, renderInputLine(l, i == 0))
 		}

@@ -237,10 +237,15 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	includeArch := q.Get("archived") == "1" || q.Get("archived") == "true"
 	archivedOnly := q.Get("archived_only") == "1" || q.Get("archived_only") == "true"
 	pinnedOnly := q.Get("pinned") == "1" || q.Get("pinned") == "true"
-	allProj := q.Get("all") == "1" || q.Get("all") == "true"
+	// ?all=1 is only meaningful for the unbound (serve --no-project) mode; a
+	// project-scoped server must not leak sessions from other workspaces.
+	allProj := s.deps.ProjectDir == "" && (q.Get("all") == "1" || q.Get("all") == "true")
 	limit := 100
 	if l := q.Get("limit"); l != "" {
 		if n, err := strconv.Atoi(l); err == nil && n > 0 {
+			if n > 200 {
+				n = 200
+			}
 			limit = n
 		}
 	}
@@ -265,6 +270,11 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Store == nil {
 		writeErr(w, http.StatusServiceUnavailable, "no_store")
 		return
+	}
+	// Every POST body here is a small JSON document; cap it so a client cannot
+	// exhaust memory before decoding.
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/sessions/")
 	id := rest
@@ -418,7 +428,13 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Pinned bool `json:"pinned"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				writeErr(w, http.StatusBadRequest, "body_too_large")
+				return
+			}
+		}
 		updated, err := s.deps.Store.PinSession(id, body.Pinned)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
@@ -436,7 +452,13 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			BeforeTurnID string `json:"before_turn_id"`
 			Title        string `json:"title"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				writeErr(w, http.StatusBadRequest, "body_too_large")
+				return
+			}
+		}
 		forked, err := s.deps.Store.ForkSessionAt(id, store.NewUUIDv7(), body.BeforeTurnID, body.Title)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -454,6 +476,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var body struct {
 		SessionID string `json:"session_id"`
 		Prompt    string `json:"prompt"`

@@ -26,14 +26,36 @@ type RetryInfo struct {
 // ChatRequest is a single chat completion request. Model is a bare model
 // id (no provider prefix).
 type ChatRequest struct {
-	Model          string
-	Messages       []schema.Message
-	Tools          []ToolDef
-	System         string
-	MaxTokens      int
-	ThinkingBudget int
-	OnRetry        func(RetryInfo)
-	OnStatus       func(string)
+	Model           string
+	Messages        []schema.Message
+	Tools           []ToolDef
+	System          string
+	MaxTokens       int
+	ThinkingBudget  int
+	ReasoningEffort string
+	// CacheKey is a stable per-session routing hint for supported providers.
+	CacheKey string
+	OnRetry  func(RetryInfo)
+	OnStatus func(string)
+}
+
+// ThinkingBudget maps the configured effort to a bounded token budget for
+// budget-based adapters. An unset effort preserves the provider's defaults.
+func ThinkingBudget(effort string, maxTokens int) int {
+	budget := map[string]int{
+		"minimal": 1024, "low": 2048, "medium": 4096,
+		"high": 8192, "xhigh": 16384, "max": 24576, "ultra": 32768,
+	}[effort]
+	if budget == 0 || maxTokens <= 1024 {
+		return 0
+	}
+	if available := maxTokens - 1024; budget > available {
+		budget = available
+		if budget < 1024 {
+			budget = 1024
+		}
+	}
+	return budget
 }
 
 // ToolDef describes a callable tool exposed to the model.
@@ -45,7 +67,7 @@ type ToolDef struct {
 
 // ProviderConfig describes one provider endpoint.
 type ProviderConfig struct {
-	Type     string                       `json:"type"` // anthropic | openai-compatible | gemini
+	Type     string                       `json:"type"` // anthropic | openai-responses | openai-compatible | gemini
 	Name     string                       `json:"name,omitempty"`
 	BaseURL  string                       `json:"baseURL"`
 	APIKey   string                       `json:"apiKey,omitempty"`
@@ -68,7 +90,7 @@ type Provider interface {
 // Presets are the built-in provider configurations keyed by preset name.
 var Presets = map[string]ProviderConfig{
 	"anthropic":  {Type: "anthropic", Name: "anthropic", BaseURL: "https://api.anthropic.com", EnvVar: "ANTHROPIC_API_KEY"},
-	"openai":     {Type: "openai-compatible", Name: "openai", BaseURL: "https://api.openai.com/v1", EnvVar: "OPENAI_API_KEY"},
+	"openai":     {Type: "openai-responses", Name: "openai", BaseURL: "https://api.openai.com/v1", EnvVar: "OPENAI_API_KEY"},
 	"gemini":     {Type: "gemini", Name: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta", EnvVar: "GEMINI_API_KEY"},
 	"groq":       {Type: "openai-compatible", Name: "groq", BaseURL: "https://api.groq.com/openai/v1", EnvVar: "GROQ_API_KEY"},
 	"deepseek":   {Type: "openai-compatible", Name: "deepseek", BaseURL: "https://api.deepseek.com", EnvVar: "DEEPSEEK_API_KEY"},
@@ -107,6 +129,8 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		return newAnthropicProvider(cfg), nil
 	case "openai-compatible":
 		return newOpenAIProvider(cfg), nil
+	case "openai-responses":
+		return newResponsesProvider(cfg), nil
 	case "gemini":
 		return newGeminiProvider(cfg), nil
 	default:

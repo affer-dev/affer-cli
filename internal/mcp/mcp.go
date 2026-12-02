@@ -4,12 +4,15 @@ package mcp
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,8 +22,22 @@ import (
 const (
 	protocolVersion   = "2024-11-05"
 	callTimeout       = 300 * time.Second
-	maxTruncate       = 30_000
 	defaultInitBudget = 1500 * time.Millisecond
+	// maxTruncate is a memory bound on one tool result. The tool registry
+	// shortens results for the model and saves the full text to a file, so
+	// this cap only stops pathological outputs.
+	maxTruncate = 1 << 20
+	// maxListPages bounds tools/list and prompts/list pagination.
+	maxListPages       = 32
+	maxRPCMessageBytes = 16 * 1024 * 1024
+	// maxToolNameLen and the [a-zA-Z0-9_-] alphabet are what the Anthropic,
+	// OpenAI and Gemini APIs all accept for tool names.
+	maxToolNameLen = 64
+	// stderrTailBytes is how much of a stdio server's stderr is kept for
+	// error messages.
+	stderrTailBytes = 2048
+	// cancelNoticeTimeout bounds the best-effort notifications/cancelled send.
+	cancelNoticeTimeout = 5 * time.Second
 )
 
 // ServerConfig describes one MCP server.
@@ -52,10 +69,14 @@ type Prompt struct {
 
 // Tool is a discovered MCP tool.
 type Tool struct {
+	// Name is the prefixed, sanitized name exposed to models:
+	// mcp__<server>__<tool>, matching ^[a-zA-Z0-9_-]{1,64}$.
 	Name        string
 	Server      string
 	Description string
 	Schema      map[string]any
+	// OriginalName is the tool name as the server lists it.
+	OriginalName string
 }
 
 // Conn is one live server connection.
@@ -63,22 +84,73 @@ type Conn struct {
 	cfg       ServerConfig
 	tools     []Tool
 	prompts   []Prompt
+	byName    map[string]string // exposed tool name -> server tool name
 	pending   map[int64]chan rpcResult
 	pendMu    sync.Mutex
+	readErr   error // set (under pendMu) once the stdio read loop has stopped
 	seq       int64
 	mu        sync.Mutex
 	writeMu   sync.Mutex
 	stdin     io.WriteCloser
 	stdout    *bufio.Reader
 	cmd       *exec.Cmd
+	stderr    tailBuffer
 	sessionID string // http/sse
 	closed    bool
 	closedCh  chan struct{}
 }
 
+// tailBuffer keeps the last stderrTailBytes written to it.
+type tailBuffer struct {
+	mu   sync.Mutex
+	buf  []byte
+	done chan struct{} // closed when the writer reaches EOF; nil if unused
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if extra := len(t.buf) - stderrTailBytes; extra > 0 {
+		t.buf = append(t.buf[:0], t.buf[extra:]...)
+	}
+	return len(p), nil
+}
+
+// String returns the retained tail. When wait is set and the stream is
+// still open, it first waits briefly for the writer to finish, so output a
+// crashing server wrote just before exiting is included.
+func (t *tailBuffer) String(wait bool) string {
+	if wait && t.done != nil {
+		select {
+		case <-t.done:
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := string(t.buf)
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:] // the cut may split a rune
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(s, "�"))
+}
+
+// withStderr appends the server's recent stderr output to err, which is
+// usually the only clue to why a stdio server failed to start or crashed.
+func (c *Conn) withStderr(err error, wait bool) error {
+	if err == nil || c.cmd == nil {
+		return err
+	}
+	if tail := c.stderr.String(wait); tail != "" {
+		return fmt.Errorf("%w\nserver stderr (last %d bytes max):\n%s", err, stderrTailBytes, tail)
+	}
+	return err
+}
+
 type rpcResult struct {
-	result json.RawMessage
-	err    *RPCError
+	result  json.RawMessage
+	err     *RPCError
 	connErr error
 }
 
@@ -92,8 +164,8 @@ func (e *RPCError) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Cod
 
 // Client manages all MCP servers.
 type Client struct {
-	mu      sync.Mutex
-	conns   map[string]*Conn
+	mu    sync.Mutex
+	conns map[string]*Conn
 }
 
 // NewClient creates an empty client.
@@ -167,45 +239,136 @@ func (c *Client) Conn(name string) *Conn {
 	return c.conns[name]
 }
 
-// Tools returns all discovered MCP tools across all connected servers.
+// Tools returns all discovered MCP tools across all connected servers,
+// ordered by server name. Names are unique across servers.
 func (c *Client) Tools() []Tool {
+	return c.index().tools
+}
+
+type toolRoute struct {
+	conn     *Conn
+	original string
+}
+
+type toolIndex struct {
+	tools []Tool
+	route map[string]toolRoute
+}
+
+// index lists tools server by server in name order. A name that another
+// server already uses gets a numbered suffix, so routing is unambiguous and
+// the same configuration always yields the same names.
+func (c *Client) index() toolIndex {
 	c.mu.Lock()
-	conns := make([]*Conn, 0, len(c.conns))
-	for _, conn := range c.conns {
-		conns = append(conns, conn)
+	servers := make([]string, 0, len(c.conns))
+	for name := range c.conns {
+		servers = append(servers, name)
+	}
+	conns := make(map[string]*Conn, len(c.conns))
+	for k, v := range c.conns {
+		conns[k] = v
 	}
 	c.mu.Unlock()
-	var out []Tool
-	for _, conn := range conns {
-		out = append(out, conn.Tools()...)
+	sort.Strings(servers)
+	idx := toolIndex{route: map[string]toolRoute{}}
+	for _, server := range servers {
+		conn := conns[server]
+		for _, t := range conn.Tools() {
+			if _, taken := idx.route[t.Name]; taken {
+				t.Name = uniqueToolName(t.Name, func(n string) bool { _, ok := idx.route[n]; return ok })
+			}
+			idx.route[t.Name] = toolRoute{conn: conn, original: t.OriginalName}
+			idx.tools = append(idx.tools, t)
+		}
 	}
-	return out
+	return idx
 }
 
 // CallTool routes a prefixed `mcp__<server>__<tool>` invocation to the matching server.
 func (c *Client) CallTool(ctx context.Context, fullName string, args map[string]any) (string, error) {
+	result, err := c.CallToolResult(ctx, fullName, args)
+	return result.Text(), err
+}
+
+// CallToolResult routes a call without flattening its multimodal content.
+func (c *Client) CallToolResult(ctx context.Context, fullName string, args map[string]any) (ToolResult, error) {
+	if r, ok := c.index().route[fullName]; ok && r.original != "" {
+		return r.conn.callToolResult(ctx, r.original, args)
+	}
 	if !strings.HasPrefix(fullName, "mcp__") {
-		return "", fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
+		return ToolResult{}, fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
 	}
 	rest := strings.TrimPrefix(fullName, "mcp__")
 	sep := strings.Index(rest, "__")
 	if sep <= 0 {
-		return "", fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
+		return ToolResult{}, fmt.Errorf("mcp: invalid prefixed tool name %q", fullName)
 	}
 	server := rest[:sep]
 	conn := c.Conn(server)
 	if conn == nil {
-		return "", fmt.Errorf("mcp: server %q not connected", server)
+		return ToolResult{}, fmt.Errorf("mcp: server %q not connected", server)
 	}
-	return conn.CallTool(ctx, fullName, args)
+	return conn.CallToolResult(ctx, fullName, args)
 }
 
-// Prompts returns all discovered MCP prompts across all connected servers.
+// exposedToolName returns mcp__<server>__<tool> restricted to
+// [a-zA-Z0-9_-]{1,64}. Other characters become '_'. When the name had to be
+// changed or shortened, a hash of the original pair is appended so that
+// distinct tools keep distinct names (e.g. "a.b" vs "a_b").
+func exposedToolName(server, tool string) string {
+	raw := "mcp__" + server + "__" + tool
+	name := "mcp__" + cleanToolNamePart(server) + "__" + cleanToolNamePart(tool)
+	if name == raw && len(name) <= maxToolNameLen {
+		return name
+	}
+	sum := sha256.Sum256([]byte(server + "\x00" + tool))
+	suffix := "_" + hex.EncodeToString(sum[:4])
+	if len(name) > maxToolNameLen-len(suffix) {
+		name = name[:maxToolNameLen-len(suffix)]
+	}
+	return name + suffix
+}
+
+func cleanToolNamePart(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '_' || r == '-', 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+// uniqueToolName appends _2, _3, ... (shortening the base to stay within
+// maxToolNameLen) until taken reports the name free.
+func uniqueToolName(base string, taken func(string) bool) string {
+	for i := 2; ; i++ {
+		suffix := fmt.Sprintf("_%d", i)
+		stem := base
+		if len(stem) > maxToolNameLen-len(suffix) {
+			stem = stem[:maxToolNameLen-len(suffix)]
+		}
+		if name := stem + suffix; !taken(name) {
+			return name
+		}
+	}
+}
+
+// Prompts returns all discovered MCP prompts across all connected servers,
+// ordered by server name.
 func (c *Client) Prompts() []Prompt {
 	c.mu.Lock()
-	conns := make([]*Conn, 0, len(c.conns))
-	for _, conn := range c.conns {
-		conns = append(conns, conn)
+	servers := make([]string, 0, len(c.conns))
+	for name := range c.conns {
+		servers = append(servers, name)
+	}
+	sort.Strings(servers)
+	conns := make([]*Conn, 0, len(servers))
+	for _, name := range servers {
+		conns = append(conns, c.conns[name])
 	}
 	c.mu.Unlock()
 	var out []Prompt
@@ -254,56 +417,20 @@ func Connect(ctx context.Context, cfg ServerConfig) (*Conn, error) {
 		conn.Close()
 		return nil, fmt.Errorf("initialize: %w", err)
 	}
-	_ = conn.notify("notifications/initialized", map[string]any{})
-	// tools/list
-	res, err := conn.rpc(ctx, "tools/list", map[string]any{})
-	if err != nil {
+	if err := conn.notifyContext(ctx, "notifications/initialized", map[string]any{}); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("initialized: %w", err)
+	}
+	if err := conn.listTools(ctx); err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("tools/list: %w", err)
-	}
-	var tl struct {
-		Tools []struct {
-			Name        string         `json:"name"`
-			Description string         `json:"description"`
-			InputSchema map[string]any `json:"inputSchema"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(res, &tl); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	for _, t := range tl.Tools {
-		conn.tools = append(conn.tools, Tool{
-			Name:        "mcp__" + cfg.Name + "__" + t.Name,
-			Server:      cfg.Name,
-			Description: t.Description,
-			Schema:      t.InputSchema,
-		})
 	}
 	// Best-effort prompts/list only when server advertises prompts capability.
 	var initInfo struct {
 		Capabilities map[string]any `json:"capabilities"`
 	}
 	if json.Unmarshal(initRaw, &initInfo) == nil && initInfo.Capabilities["prompts"] != nil {
-		if pRaw, perr := conn.rpc(ctx, "prompts/list", map[string]any{}); perr == nil {
-			var pl struct {
-				Prompts []struct {
-					Name        string           `json:"name"`
-					Description string           `json:"description"`
-					Arguments   []PromptArgument `json:"arguments"`
-				} `json:"prompts"`
-			}
-			if json.Unmarshal(pRaw, &pl) == nil {
-				for _, p := range pl.Prompts {
-					conn.prompts = append(conn.prompts, Prompt{
-						Name:        p.Name,
-						Server:      cfg.Name,
-						Description: p.Description,
-						Arguments:   p.Arguments,
-					})
-				}
-			}
-		}
+		_ = conn.listPrompts(ctx)
 	}
 	return conn, nil
 }
@@ -322,39 +449,33 @@ func (c *Conn) startStdio() error {
 	if err != nil {
 		return err
 	}
-	stderr, _ := cmd.StderrPipe()
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return err
+	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		return err
 	}
 	c.cmd = cmd
 	c.stdin = stdin
 	c.stdout = bufio.NewReaderSize(stdout, 1024*1024)
-	// background stderr tail drainer keeping up to 32KB without blocking child
-	if stderr != nil {
-		go func() {
-			buf := make([]byte, 4096)
-			tail := make([]byte, 0, 32*1024)
-			for {
-				n, err := stderr.Read(buf)
-				if n > 0 {
-					tail = append(tail, buf[:n]...)
-					if len(tail) > 32*1024 {
-						tail = tail[len(tail)-32*1024:]
-					}
-				}
-				if err != nil {
-					return
-				}
-			}
-		}()
-	}
+	c.stderr.done = make(chan struct{})
+	go func() {
+		defer close(c.stderr.done)
+		_, _ = io.Copy(&c.stderr, stderr)
+	}()
 	go c.readLoop()
 	return nil
 }
 
 func (c *Conn) readLoop() {
 	for {
-		line, err := c.stdout.ReadString('\n')
+		line, err := readStdioMessage(c.stdout)
 		trimmed := strings.TrimSpace(line)
 		if trimmed != "" {
 			var msg struct {
@@ -384,8 +505,24 @@ func (c *Conn) readLoop() {
 	}
 }
 
+// Bound a single stdio frame before JSON decoding, including base64 payloads.
+func readStdioMessage(r *bufio.Reader) (string, error) {
+	var b strings.Builder
+	for {
+		part, err := r.ReadSlice('\n')
+		if b.Len()+len(part) > maxRPCMessageBytes {
+			return "", fmt.Errorf("MCP stdio message exceeds %d bytes", maxRPCMessageBytes)
+		}
+		_, _ = b.Write(part)
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return b.String(), err
+		}
+	}
+}
+
 func (c *Conn) failPending(err error) {
 	c.pendMu.Lock()
+	c.readErr = err
 	for id, ch := range c.pending {
 		ch <- rpcResult{connErr: err}
 		delete(c.pending, id)
@@ -401,49 +538,72 @@ func (c *Conn) nextID() int64 {
 }
 
 func (c *Conn) rpc(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
 	id := c.nextID()
 	req := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
 	if params != nil {
 		req["params"] = params
 	}
-	body, _ := json.Marshal(req)
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
 	ch := make(chan rpcResult, 1)
 	c.pendMu.Lock()
 	if c.closed {
 		c.pendMu.Unlock()
 		return nil, fmt.Errorf("connection closed")
 	}
+	if c.readErr != nil {
+		err := c.readErr
+		c.pendMu.Unlock()
+		return nil, c.withStderr(err, true)
+	}
 	c.pending[id] = ch
 	c.pendMu.Unlock()
-
-	if err := c.write(ctx, id, body, true); err != nil {
+	defer func() {
 		c.pendMu.Lock()
 		delete(c.pending, id)
 		c.pendMu.Unlock()
-		return nil, err
-	}
-	timeout := callTimeout
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case r := <-ch:
-		if r.connErr != nil {
-			return nil, r.connErr
+		if ctx.Err() != nil && method != "initialize" {
+			go func() {
+				cancelCtx, cancel := context.WithTimeout(context.Background(), cancelNoticeTimeout)
+				defer cancel()
+				_ = c.notifyContext(cancelCtx, "notifications/cancelled", map[string]any{"requestId": id, "reason": ctx.Err().Error()})
+			}()
 		}
-		if r.err != nil {
-			return nil, r.err
+	}()
+	// HTTP writes include reading the response, and a stopped stdio server
+	// can block a pipe write. Neither may prevent cancellation or Close.
+	written := make(chan error, 1)
+	go func() { written <- c.write(ctx, id, body, true) }()
+	for {
+		select {
+		case r := <-ch:
+			if r.connErr != nil {
+				return nil, c.withStderr(r.connErr, true)
+			}
+			if r.err != nil {
+				return nil, r.err
+			}
+			return r.result, nil
+		case err := <-written:
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, c.withStderr(err, true)
+			}
+			written = nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-c.closedCh:
+			return nil, fmt.Errorf("connection closed")
 		}
-		return r.result, nil
-	case <-ctx.Done():
-		c.pendMu.Lock()
-		delete(c.pending, id)
-		c.pendMu.Unlock()
-		return nil, ctx.Err()
-	case <-timer.C:
-		c.pendMu.Lock()
-		delete(c.pending, id)
-		c.pendMu.Unlock()
-		return nil, fmt.Errorf("rpc %s timed out after %s", method, timeout)
 	}
 }
 
@@ -451,6 +611,9 @@ func (c *Conn) write(ctx context.Context, reqID int64, body []byte, expectReply 
 	if c.cfg.Transport == "" || c.cfg.Transport == "stdio" {
 		c.writeMu.Lock()
 		defer c.writeMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		_, err := c.stdin.Write(append(body, '\n'))
 		return err
 	}
@@ -458,9 +621,15 @@ func (c *Conn) write(ctx context.Context, reqID int64, body []byte, expectReply 
 }
 
 func (c *Conn) notify(method string, params any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), cancelNoticeTimeout)
+	defer cancel()
+	return c.notifyContext(ctx, method, params)
+}
+
+func (c *Conn) notifyContext(ctx context.Context, method string, params any) error {
 	req := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
 	body, _ := json.Marshal(req)
-	return c.write(context.Background(), 0, body, false)
+	return c.write(ctx, 0, body, false)
 }
 
 // Tools returns discovered tools.
@@ -499,11 +668,13 @@ func (c *Conn) GetPrompt(ctx context.Context, name string, args map[string]strin
 				b.WriteString(c)
 			}
 		case map[string]any:
-			if txt, ok := c["text"].(string); ok && txt != "" {
+			raw, _ := json.Marshal(c)
+			var block ContentBlock
+			if json.Unmarshal(raw, &block) == nil {
 				if b.Len() > 0 {
 					b.WriteString("\n\n")
 				}
-				b.WriteString(txt)
+				b.WriteString(block.text())
 			}
 		}
 	}
@@ -512,6 +683,14 @@ func (c *Conn) GetPrompt(ctx context.Context, name string, args map[string]strin
 
 // CallTool invokes an MCP tool and returns the text output.
 func (c *Conn) CallTool(ctx context.Context, toolName string, args map[string]any) (string, error) {
+	result, err := c.CallToolResult(ctx, toolName, args)
+	return result.Text(), err
+}
+
+func (c *Conn) CallToolResult(ctx context.Context, toolName string, args map[string]any) (ToolResult, error) {
+	if original, ok := c.byName[toolName]; ok {
+		return c.callToolResult(ctx, original, args)
+	}
 	// strip the mcp__server__ prefix cleanly even if the tool name contains "__"
 	local := toolName
 	if pfx := "mcp__" + c.cfg.Name + "__"; c.cfg.Name != "" && strings.HasPrefix(toolName, pfx) {
@@ -522,32 +701,25 @@ func (c *Conn) CallTool(ctx context.Context, toolName string, args map[string]an
 			local = rest[idx+2:]
 		}
 	}
+	return c.callToolResult(ctx, local, args)
+}
+
+func (c *Conn) callToolResult(ctx context.Context, local string, args map[string]any) (ToolResult, error) {
+	if args == nil {
+		args = map[string]any{}
+	}
 	res, err := c.rpc(ctx, "tools/call", map[string]any{"name": local, "arguments": args})
 	if err != nil {
-		return "", err
+		return ToolResult{}, err
 	}
-	var out struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		IsError bool `json:"isError"`
-	}
+	var out ToolResult
 	if err := json.Unmarshal(res, &out); err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	for _, c := range out.Content {
-		b.WriteString(c.Text)
-	}
-	text := b.String()
-	if len(text) > maxTruncate {
-		text = utf8CutPrefix(text, maxTruncate*2/3) + fmt.Sprintf("\n[... %d chars truncated ...]\n", len(text)-maxTruncate) + utf8CutSuffix(text, maxTruncate/3)
+		return ToolResult{}, err
 	}
 	if out.IsError {
-		return text, fmt.Errorf("tool error: %s", text)
+		return out, fmt.Errorf("tool error: %s", out.Text())
 	}
-	return text, nil
+	return out, nil
 }
 
 func utf8CutPrefix(s string, maxBytes int) string {
@@ -581,13 +753,13 @@ func (c *Conn) Close() error {
 	c.closed = true
 	c.pendMu.Unlock()
 	c.failPending(fmt.Errorf("connection closed"))
-	close(c.closedCh)
+	if c.closedCh != nil {
+		close(c.closedCh)
+	}
 	var err error
 	if c.cmd != nil {
 		if c.stdin != nil {
-			c.writeMu.Lock()
 			_ = c.stdin.Close()
-			c.writeMu.Unlock()
 		}
 		waitDone := make(chan error, 1)
 		go func() { waitDone <- c.cmd.Wait() }()

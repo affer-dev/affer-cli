@@ -218,7 +218,7 @@ func TestAddUsageLastInput(t *testing.T) {
 	if sess.Cost != 1.5 {
 		t.Fatalf("cost: %v", sess.Cost)
 	}
-	if sess.LastInputTokens != 200 {
+	if sess.LastInputTokens != 220 {
 		t.Fatalf("last_input_tokens: %d", sess.LastInputTokens)
 	}
 	st.SetLastInputTokens("u", 7)

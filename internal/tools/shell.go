@@ -1,7 +1,7 @@
 package tools
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,9 +15,12 @@ import (
 const (
 	bashDefaultTimeout = 120 * time.Second
 	bashMaxTimeout     = 600 * time.Second
-	bashTruncLimit     = 30_000
 	shellRingMax       = 256 * 1024
 	shellRetention     = 5 * time.Minute
+	// A foreground command keeps its first bashCaptureHead bytes and its
+	// last bashCaptureTail bytes, so a runaway command cannot exhaust memory.
+	bashCaptureHead = 4 << 20
+	bashCaptureTail = 1 << 20
 )
 
 // ShellEntry tracks one background shell.
@@ -37,17 +40,24 @@ type ShellEntry struct {
 type ringBuf struct {
 	data    []byte
 	baseOff int
+	max     int // retained bytes; 0 means shellRingMax
 	lock    sync.Mutex
 }
 
 func (r *ringBuf) Write(p []byte) (int, error) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
+	limit := r.max
+	if limit <= 0 {
+		limit = shellRingMax
+	}
 	r.data = append(r.data, p...)
-	if len(r.data) > shellRingMax {
-		drop := len(r.data) - shellRingMax
+	// Compact only after doubling, so chatty output costs amortized O(1)
+	// per byte instead of a full-buffer copy on every write.
+	if len(r.data) > 2*limit {
+		drop := len(r.data) - limit
 		copy(r.data, r.data[drop:])
-		r.data = r.data[:shellRingMax]
+		r.data = r.data[:limit]
 		r.baseOff += drop
 	}
 	return len(p), nil
@@ -65,7 +75,7 @@ func (r *ringBuf) readFrom(off int) (string, int) {
 	}
 	if off < r.baseOff {
 		skipped := r.baseOff - off
-		return fmt.Sprintf("[... %d bytes evicted from 256KB ring buffer ...]\n%s", skipped, string(r.data)), end
+		return fmt.Sprintf("[... %d earlier bytes were dropped from the background output buffer ...]\n%s", skipped, string(r.data)), end
 	}
 	return string(r.data[off-r.baseOff:]), end
 }
@@ -76,21 +86,39 @@ func (r *ringBuf) size() int {
 	return r.baseOff + len(r.data)
 }
 
-type lockedBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
+// captureBuffer collects a foreground command's combined output, keeping the
+// first bashCaptureHead bytes and the last bashCaptureTail bytes.
+type captureBuffer struct {
+	mu   sync.Mutex
+	head []byte
+	tail ringBuf
 }
 
-func (lb *lockedBuffer) Write(p []byte) (int, error) {
-	lb.mu.Lock()
-	defer lb.mu.Unlock()
-	return lb.b.Write(p)
+func (c *captureBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := len(p)
+	if room := bashCaptureHead - len(c.head); room > 0 {
+		k := min(room, len(p))
+		c.head = append(c.head, p[:k]...)
+		p = p[k:]
+	}
+	if len(p) > 0 {
+		c.tail.max = bashCaptureTail
+		_, _ = c.tail.Write(p)
+	}
+	return n, nil
 }
 
-func (lb *lockedBuffer) String() string {
-	lb.mu.Lock()
-	defer lb.mu.Unlock()
-	return lb.b.String()
+func (c *captureBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tail.lock.Lock()
+	defer c.tail.lock.Unlock()
+	if c.tail.baseOff == 0 {
+		return string(c.head) + string(c.tail.data)
+	}
+	return string(c.head) + fmt.Sprintf("\n[... %d bytes of output were not kept (capture limit %d MiB) ...]\n", c.tail.baseOff, (bashCaptureHead+bashCaptureTail)>>20) + string(c.tail.data)
 }
 
 // ShellTable holds background shells for one Context.
@@ -127,8 +155,13 @@ func (t *ShellTable) pruneExpiredLocked(excludeID string) {
 func registerBash(r *Registry) {
 	r.add(Def{
 		Name: "bash",
-		Description: "Run a shell command (default timeout 120s, max 600s). Supports run_in_background. " +
-			"Prefer glob/grep/ls/read over unbounded recursive find/du scans; banned network commands are refused; timeouts kill the whole process group.",
+		Description: "Execute a Bash command, using Git Bash on Windows (not PowerShell or cmd.exe). " +
+			"Quote paths containing spaces; on Windows use forward-slash paths such as C:/project or /c/project. " +
+			"The working directory persists after a successful cd. Default timeout is 120s; maximum is 600s. " +
+			"Results above 11,500 bytes are shortened with a saved-output path and read offsets; capture keeps at most 6 MiB, so redirect larger output to a file. " +
+			"For long commands use run_in_background, then poll bash_output using the returned shell_id. " +
+			"Prefer glob/grep/ls/read for file discovery and reading, and edit/patch for changes. " +
+			"Banned network commands are refused; timeouts kill the process group. Check exit status before claiming success.",
 		Params: objSchema(map[string]any{
 			"command":           strP("The shell command"),
 			"timeout":           map[string]any{"type": "integer", "description": "timeout ms (alias timeout_ms)"},
@@ -188,7 +221,7 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 	cmd := exec.Command(shellFor(ctx), "-c", execCmd)
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
-	var out lockedBuffer
+	var out captureBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
@@ -205,12 +238,14 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 
 	var status string
 	var timedOut bool
+	var canceled bool
 	var runErr error
 	select {
 	case runErr = <-done:
 		if runErr != nil {
 			status = fmt.Sprintf("[exit: %v]", runErr)
-		} else if cwdFile != "" {
+		}
+		if cwdFile != "" {
 			if raw, err := os.ReadFile(cwdFile); err == nil {
 				nextDir := strings.TrimSpace(strings.TrimRight(string(raw), "\r\n"))
 				if nextDir != "" {
@@ -229,12 +264,20 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 		case <-time.After(2 * time.Second):
 		}
 		status = fmt.Sprintf("[timed out after %s; process group killed]", timeout)
+	case <-ctx.GoContext().Done():
+		canceled = true
+		pg.kill(cmd)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		status = "[canceled; process group killed]"
 	}
-	output := truncatedOutput(out.String(), bashTruncLimit)
 	if status != "" {
-		output += "\n" + status
+		status = "\n" + status
 	}
-	return Result{IsErr: timedOut || runErr != nil, Output: output}
+	output := ctx.replaySafeWithSuffix("bash", decodeConsoleOutput(out.String()), status)
+	return Result{IsErr: timedOut || canceled || runErr != nil, Output: output}
 }
 
 func runBackground(ctx *Context, command string) Result {
@@ -264,6 +307,10 @@ func runBackground(ctx *Context, command string) Result {
 		entry.ExitedAt = time.Now()
 		if err != nil {
 			entry.ExitCode = 1
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+				entry.ExitCode = exitErr.ExitCode()
+			}
 			_, _ = entry.buf.Write([]byte("\n[exit: " + err.Error() + "]"))
 		}
 		ctx.Shells.mu.Unlock()
@@ -299,7 +346,7 @@ func registerBashOutput(r *Registry) {
 		if e.Exited {
 			status = fmt.Sprintf("exited (%d)", e.ExitCode)
 		}
-		return Result{Output: fmt.Sprintf("%s: %s\n%s", id, status, newOut)}
+		return Result{Output: fmt.Sprintf("%s: %s\n%s", id, status, decodeConsoleOutput(newOut))}
 	})
 }
 
@@ -355,25 +402,10 @@ func CheckBannedCommand(command string, banned []string) string {
 	if len(banned) == 0 {
 		banned = bannedDefault
 	}
-	scan := stripFDRedup(command)
-	// Collapse empty adjacent quote pairs (e.g. c''url, ""curl) that defeat naive token checks.
-	scan = strings.ReplaceAll(scan, "''", "")
-	scan = strings.ReplaceAll(scan, `""`, "")
-	// Unwrap common wrappers (even when quoted or path-prefixed) so `sudo -u root curl` or `'bash' -c "wget"` are caught.
-	for i := 0; i < 8; i++ {
-		next := wrapperUnwrapRe.ReplaceAllString(scan, " ")
-		if next == scan {
-			break
-		}
-		scan = next
-	}
-	scan = strings.ToLower(scan)
-	// Normalize Windows paths: C:\Windows\System32\curl.exe → curl.
-	scan = strings.ReplaceAll(scan, "\\", "/")
-	for _, b := range banned {
-		for _, variant := range []string{b, b + ".exe", "/usr/bin/" + b, "/bin/" + b, "/usr/local/bin/" + b, "/windows/system32/" + b + ".exe"} {
-			if wordBoundaryContains(scan, variant) {
-				return variant
+	for _, argv := range ShellInvocations(command) {
+		for _, name := range banned {
+			if len(argv) > 0 && commandBase(argv[0]) == commandBase(name) {
+				return name
 			}
 		}
 	}
@@ -412,6 +444,7 @@ func isBoundary(r rune) bool {
 // True FD duplications (2>&1) are NOT injection; >& file IS.
 func HasBashInjection(command string) bool {
 	s := stripFDRedup(command)
+	s = regexp.MustCompile(`(?:^|[ \t])[012]?>[ \t]*/dev/null(?:[ \t]|$)`).ReplaceAllString(s, " ")
 	var inS, inD bool
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -426,9 +459,9 @@ func HasBashInjection(command string) bool {
 			i++
 		case c == '$' && !inS && i+1 < len(s) && s[i+1] == '(':
 			return true // $(...)
-		case c == '<' && !inS && i+1 < len(s) && s[i+1] == '(':
+		case c == '<' && !inS && !inD && i+1 < len(s) && s[i+1] == '(':
 			return true
-		case c == '>' && !inS && i+1 < len(s) && s[i+1] == '(':
+		case c == '>' && !inS && !inD && i+1 < len(s) && s[i+1] == '(':
 			return true
 		case (c == '>' || c == '<') && !inS && !inD:
 			// redirection >, >>, <, <<

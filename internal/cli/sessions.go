@@ -192,9 +192,13 @@ func (c *CLI) cmdSessions(args []string) int {
 			if len(badges) > 0 {
 				badgeStr = " [" + strings.Join(badges, ",") + "]"
 			}
-			fmt.Fprintf(c.out(), "%s  %s  %s%s  in=%d out=%d cost=$%.4f\n",
+			cost := fmt.Sprintf("$%.4f", s.Cost)
+			if s.PricingUnknown {
+				cost = "unknown"
+			}
+			fmt.Fprintf(c.out(), "%s  %s  %s%s  in=%d out=%d cost=%s\n",
 				s.ID, time.UnixMilli(s.TimeUpdated).Format("2006-01-02 15:04"), title, badgeStr,
-				s.PromptTokens, s.CompletionTokens, s.Cost)
+				s.PromptTokens, s.CompletionTokens, cost)
 		}
 		return ExitOK
 	case "show":

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,10 +14,12 @@ import (
 
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/checkpoint"
+	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // appVersion matches the CLI version banner.
@@ -70,8 +73,12 @@ func compactSessionCmd(app *App) tea.Cmd {
 	if app == nil {
 		return nil
 	}
+	run, err := app.prepareCompact()
 	return func() tea.Msg {
-		return compactDoneMsg{err: app.CompactSession()}
+		if err != nil {
+			return compactDoneMsg{err: err}
+		}
+		return compactDoneMsg{err: run()}
 	}
 }
 
@@ -86,27 +93,44 @@ func diffCmd(app *App) tea.Cmd {
 
 // model is the Bubble Tea model wrapping App.
 type model struct {
-	app            *App
-	evCh           <-chan schema.AgentEvent // active run's event channel, nil if idle
-	spinner        int
-	width          int
-	height         int
-	scrollOffset   int // lines scrolled up from bottom (0 = follow latest)
-	cursor         int // rune offset inside m.app.Input
-	history        []string
-	histIdx        int // -1 when not browsing history
-	askBuf         string
-	runStart       time.Time // current run's start, zero when idle
-	confirm        bool      // ctrl+c quit confirmation pending
-	req            *uiRequestMsg
-	renderCache    *RenderCache
-	quitting       bool
-	slashIdx       int
-	slashDismissed bool
-	modal          modalKind
-	modalQuery     string
-	modalIdx       int
-	modalScroll    int
+	readClipboard      func(context.Context) (clipboardContent, error)
+	clipboardPending   bool
+	inputRevision      uint64
+	spinnerScheduled   bool
+	historySearch      bool
+	historyQuery       string
+	historyMatch       int
+	initialPrompt      string
+	showSessionPicker  bool
+	app                *App
+	evCh               <-chan schema.AgentEvent // active run's event channel, nil if idle
+	spinner            int
+	width              int
+	height             int
+	scrollOffset       int // lines scrolled up from bottom (0 = follow latest)
+	cursor             int // rune offset inside m.app.Input
+	history            []string
+	histIdx            int // -1 when not browsing history
+	askBuf             string
+	runStart           time.Time // current run's start, zero when idle
+	confirm            bool      // ctrl+c quit confirmation pending
+	confirmAt          time.Time
+	escapeAt           time.Time
+	inputColumn        int
+	verticalInput      bool
+	compacting         bool
+	customBusy         bool
+	scrollTop          int
+	scrollPinned       bool
+	req                *uiRequestMsg
+	renderCache        *RenderCache
+	quitting           bool
+	slashIdx           int
+	slashDismissed     bool
+	modal              modalKind
+	modalQuery         string
+	modalIdx           int
+	modalScroll        int
 	connectTarget      string
 	connectKeyBuf      string
 	themeBackup        string
@@ -135,16 +159,25 @@ func newModel(app *App) model {
 		}
 	}
 	return model{
-		app:         app,
-		width:       defaultWidth,
-		height:      defaultHeight,
-		histIdx:     -1,
-		renderCache: NewRenderCache(),
+		readClipboard: readClipboard,
+		history:       promptHistory(app),
+		app:           app,
+		width:         defaultWidth,
+		height:        defaultHeight,
+		histIdx:       -1,
+		renderCache:   NewRenderCache(),
 	}
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(waitRequest(m.app.reqCh), spinnerTick(), refreshCatalogCmd(m.app))
+	return tea.Batch(waitRequest(m.app.reqCh), refreshCatalogCmd(m.app), func() tea.Msg {
+		return startupMsg{m.initialPrompt, m.showSessionPicker}
+	})
+}
+
+type startupMsg struct {
+	prompt string
+	picker bool
 }
 
 func spinnerTick() tea.Cmd {
@@ -174,18 +207,69 @@ func pumpEvents(ch <-chan schema.AgentEvent) tea.Cmd {
 
 // startRun submits a prompt and begins pumping events.
 func (m *model) startRun(text string) tea.Cmd {
-	evCh, ok := m.app.SubmitPrompt(text)
+	return m.startPrompt(text, true)
+}
+
+func (m *model) startPrompt(text string, resolveFiles bool) tea.Cmd {
+	evCh, ok := m.app.submitPrompt(text, resolveFiles)
 	if !ok {
-		m.app.Print("a generation is already running — press Esc or Ctrl+C to interrupt")
+		if m.app.Input == "" {
+			m.setInput(text, len([]rune(text)))
+		}
 		return nil
 	}
+	m.app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: text})
 	m.evCh = evCh
 	m.runStart = time.Now()
+	if !m.spinnerScheduled {
+		m.spinnerScheduled = true
+		return tea.Batch(pumpEvents(evCh), spinnerTick())
+	}
 	return pumpEvents(evCh)
 }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case clipboardMsg:
+		return m.applyClipboard(msg)
+	case customExpandedMsg:
+		m.customBusy = false
+		m.app.mu.Lock()
+		m.app.expanding = false
+		m.app.cancel = nil
+		m.app.mu.Unlock()
+		if msg.err != nil {
+			m.app.Print("command failed: " + msg.err.Error())
+			return m, nil
+		}
+		if msg.sessionID != m.app.SessionID() {
+			m.app.Print("custom command finished after the session changed; result was not submitted")
+			return m, nil
+		}
+		if !msg.found {
+			m.app.Print("custom command was not found")
+			return m, nil
+		}
+		if strings.TrimSpace(msg.text) != "" {
+			return m, m.startPrompt(msg.text, false)
+		}
+		return m, nil
+	case shellDoneMsg:
+		m.app.mu.Lock()
+		m.app.expanding = false
+		m.app.cancel = nil
+		m.app.mu.Unlock()
+		m.customBusy = false
+		m.app.Print("!" + msg.command + "\n" + msg.result.Output)
+		return m, nil
+	case startupMsg:
+		if msg.picker {
+			m.openModal(modalSession)
+		}
+		if msg.prompt != "" {
+			return m, m.startRun(msg.prompt)
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {
 			m.width = msg.Width
@@ -196,11 +280,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.clampScroll()
 		return m, nil
 	case spinnerTickMsg:
+		m.spinnerScheduled = false
+		if m.evCh == nil && !m.app.IsRunning() {
+			return m, nil
+		}
+		m.spinnerScheduled = true
 		m.spinner = (m.spinner + 1) % len(spinnerFrames)
 		return m, spinnerTick()
 	case catalogRefreshedMsg:
 		return m, nil
 	case compactDoneMsg:
+		m.compacting = false
 		if msg.err != nil {
 			m.app.Print("compact failed: " + msg.err.Error())
 		} else {
@@ -243,7 +333,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case agentEventMsg:
 		m.app.VM.Apply(schema.AgentEvent(msg))
-		m.clampScroll()
 		return m, pumpEvents(m.evCh)
 	case agentDoneMsg:
 		m.evCh = nil
@@ -295,18 +384,28 @@ func (m model) scrollStep() int {
 }
 
 func (m *model) scrollBy(delta int) {
+	maxOff := m.maxScroll()
+	if m.scrollPinned && m.scrollOffset > 0 {
+		m.scrollOffset = max(0, maxOff-m.scrollTop)
+	}
 	m.scrollOffset += delta
 	m.clampScroll()
+	m.scrollPinned = m.scrollOffset > 0
+	m.scrollTop = max(0, m.maxScroll()-m.scrollOffset)
 }
 
 func (m *model) clampScroll() {
 	if m.scrollOffset <= 0 {
 		m.scrollOffset = 0
+		m.scrollPinned = false
 		return
 	}
 	maxOff := m.maxScroll()
 	if m.scrollOffset > maxOff {
 		m.scrollOffset = maxOff
+	}
+	if m.scrollOffset == 0 {
+		m.scrollPinned = false
 	}
 }
 
@@ -322,6 +421,7 @@ func (m model) maxScroll() int {
 }
 
 func (m *model) setInput(s string, cursor int) {
+	m.inputRevision++
 	runes := []rune(s)
 	if cursor < 0 {
 		cursor = 0
@@ -333,6 +433,8 @@ func (m *model) setInput(s string, cursor int) {
 		m.slashDismissed = false
 		m.slashIdx = 0
 	}
+	m.verticalInput = false
+	m.inputColumn = 0
 	m.app.Input = s
 	m.cursor = cursor
 }
@@ -347,10 +449,41 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		if m.app.IsRunning() {
 			return m, nil
 		}
-		m.app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: p.Text})
+		if p.Kind == InputShell {
+			return m, m.startShell(p.Text)
+		}
 		return m, m.startRun(p.Text)
 	}
+	if cmd, ok := commands.Find(m.app.Custom, p.Name); ok && !IsBuiltin(p.Name) {
+		if m.customBusy || m.app.IsRunning() || m.compacting {
+			m.app.Print("session is busy")
+			return m, nil
+		}
+		m.customBusy = true
+		sid := m.app.SessionID()
+		ctx, cancel := context.WithCancel(context.Background())
+		m.app.mu.Lock()
+		m.app.expanding = true
+		m.app.cancel = cancel
+		m.app.mu.Unlock()
+		return m, func() tea.Msg {
+			defer cancel()
+			out, err := m.app.expandCustomCommand(ctx, cmd, p.Args)
+			return customExpandedMsg{text: out, found: true, sessionID: sid, err: err}
+		}
+	}
+	if (m.compacting || m.customBusy) && p.Name != "exit" && p.Name != "quit" && p.Name != "help" {
+		m.app.Print("session is busy")
+		if m.app.Input == "" {
+			m.setInput(text, len([]rune(text)))
+		}
+		return m, nil
+	}
 	if p.Name == "compact" && !m.app.IsRunning() {
+		if m.compacting {
+			return m, nil
+		}
+		m.compacting = true
 		m.app.Print("compacting session context…")
 		m.clampScroll()
 		return m, compactSessionCmd(m.app)
@@ -383,6 +516,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 	if sessionChanged {
 		m.renderCache = NewRenderCache()
 		m.scrollOffset = 0
+		m.scrollPinned = false
 	}
 
 	if exiting {
@@ -442,7 +576,6 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 			}
 			return m, nil
 		}
-		m.app.VM.Apply(schema.AgentEvent{Type: "user_message", Text: queued})
 		return m, m.startRun(queued)
 	}
 	m.clampScroll()
@@ -455,6 +588,10 @@ func (m *model) queueCurrentInput() {
 		return
 	}
 	p := ParseInput(raw)
+	if p.Kind == InputShell {
+		m.app.Print("direct shell commands cannot be queued")
+		return
+	}
 	if p.Kind != InputSlash {
 		qi, err := m.app.EnqueuePrompt(p.Text)
 		if err != nil {
@@ -468,15 +605,23 @@ func (m *model) queueCurrentInput() {
 		return
 	}
 	spec, ok := FindCommandSpec(m.app, p.Name)
+	if _, custom := commands.Find(m.app.Custom, p.Name); custom && !IsBuiltin(p.Name) {
+		if _, err := m.app.EnqueuePrompt(raw); err != nil {
+			m.app.Print("queue failed: " + err.Error())
+			return
+		}
+		m.addHistory(raw)
+		m.setInput("", 0)
+		m.histIdx = -1
+		return
+	}
 	if ok && !spec.Queueable {
 		m.app.Print(fmt.Sprintf("cannot queue /%s while response is running", spec.Name))
 		return
 	}
 	if !ok {
-		if _, found := m.app.RunCustomCommand(p.Name, p.Args); !found {
-			m.app.Print("unknown command: /" + p.Name)
-			return
-		}
+		m.app.Print("unknown command: /" + p.Name)
+		return
 	}
 	m.setInput("", 0)
 	m.histIdx = -1
@@ -484,6 +629,18 @@ func (m *model) queueCurrentInput() {
 }
 
 func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() != "up" && msg.String() != "down" {
+		m.verticalInput = false
+	}
+	if msg.String() != "esc" {
+		m.escapeAt = time.Time{}
+	}
+	if m.historySearch {
+		return m.handleHistorySearchKey(msg)
+	}
+	if msg.String() != "ctrl+c" {
+		m.confirm = false
+	}
 	if m.modal != modalNone {
 		return m.handleModalKey(msg)
 	}
@@ -493,7 +650,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.app.VimMode() && m.vimNormal {
 		return m.handleVimNormalKey(msg)
 	}
-	matches := m.slashMatches()
+	matches := m.completionMatches()
 	switch msg.String() {
 	case "ctrl+c":
 		if m.app.IsRunning() {
@@ -501,19 +658,46 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.app.Print("interrupting…")
 			return m, nil
 		}
-		if m.confirm {
+		if m.app.Input != "" {
+			m.addHistory(m.app.Input)
+			m.setInput("", 0)
+			m.confirm = false
+			return m, nil
+		}
+		if m.confirm && time.Since(m.confirmAt) <= 2*time.Second {
 			m.quitting = true
 			return m, tea.Quit
 		}
 		m.confirm = true
+		m.confirmAt = time.Now()
 		return m, nil
 	case "ctrl+d":
 		if m.app.IsRunning() {
 			m.app.Interrupt()
 			return m, nil
 		}
+		if m.app.Input != "" {
+			runes := []rune(m.app.Input)
+			if m.cursor < len(runes) {
+				m.setInput(string(append(runes[:m.cursor], runes[m.cursor+1:]...)), m.cursor)
+			}
+			return m, nil
+		}
 		m.quitting = true
 		return m, tea.Quit
+	case "ctrl+v", "alt+v":
+		cmd := m.pasteClipboard()
+		return m, cmd
+	case "ctrl+f":
+		// Attach a file: drop an @ token at the cursor and let the existing
+		// path completer take over (SPEC: Ctrl+F or @path attaches files).
+		runes := []rune(m.app.Input)
+		cursor := m.cursor
+		if cursor > len(runes) {
+			cursor = len(runes)
+		}
+		m.setInput(string(runes[:cursor])+"@"+string(runes[cursor:]), cursor+1)
+		return m, nil
 	case "esc":
 		if m.app.IsRunning() {
 			m.app.Interrupt()
@@ -531,7 +715,21 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.app.Input == "" {
+			if !m.escapeAt.IsZero() && time.Since(m.escapeAt) <= time.Second {
+				for i := len(m.app.VM.Messages) - 1; i >= 0; i-- {
+					if entry := m.app.VM.Messages[i]; entry.Role == schema.RoleUser {
+						m.setInput(entry.Text, len([]rune(entry.Text)))
+						break
+					}
+				}
+				m.escapeAt = time.Time{}
+			} else {
+				m.escapeAt = time.Now()
+			}
+		}
 		m.scrollOffset = 0
+		m.scrollPinned = false
 		return m, nil
 	case "ctrl+p", "ctrl+k":
 		m.openModal(modalCommands)
@@ -588,6 +786,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.clampSlashIdx(matches)
 			return m, nil
 		}
+		if m.app.Input != "" && m.histIdx < 0 && m.moveInputVertical(-1) {
+			return m, nil
+		}
 		if len(m.history) == 0 || (m.app.Input != "" && m.histIdx < 0) {
 			return m, nil
 		}
@@ -605,6 +806,9 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.clampSlashIdx(matches)
 			return m, nil
 		}
+		if m.app.Input != "" && m.histIdx < 0 && m.moveInputVertical(1) {
+			return m, nil
+		}
 		if m.histIdx < 0 {
 			return m, nil
 		}
@@ -619,24 +823,41 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "left":
 		if m.cursor > 0 {
-			m.cursor--
+			m.cursor = stepInputCursor(m.app.Input, m.cursor, -1)
 		}
+		return m, nil
+	case "ctrl+r":
+		m.historySearch = true
+		m.historyQuery = ""
+		m.historyMatch = len(m.history) - 1
 		return m, nil
 	case "right":
 		if m.cursor < len([]rune(m.app.Input)) {
-			m.cursor++
+			m.cursor = stepInputCursor(m.app.Input, m.cursor, 1)
 		}
 		return m, nil
-	case "home", "ctrl+a":
+	case "home":
+		rows := inputRows(m.app.Input, max(4, max(24, m.width)-7))
+		m.cursor = rows[cursorInputRow(rows, m.cursor)].start
+		return m, nil
+	case "ctrl+a":
 		m.cursor = 0
 		return m, nil
-	case "end", "ctrl+e":
+	case "end":
+		rows := inputRows(m.app.Input, max(4, max(24, m.width)-7))
+		m.cursor = rows[cursorInputRow(rows, m.cursor)].end
+		return m, nil
+	case "ctrl+e":
 		m.cursor = len([]rune(m.app.Input))
 		return m, nil
 	case "tab":
 		if len(matches) > 0 {
 			m.clampSlashIdx(matches)
 			sel := matches[m.slashIdx]
+			if sel.IsFile {
+				m.acceptFileMatch(sel)
+				return m, nil
+			}
 			if sel.IsArg && sel.Fill != "" {
 				m.setInput(sel.Fill, len([]rune(sel.Fill)))
 				m.slashDismissed = true
@@ -669,10 +890,14 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(matches) > 0 {
 			m.clampSlashIdx(matches)
 			sel := matches[m.slashIdx]
+			if sel.IsFile {
+				m.acceptFileMatch(sel)
+				return m, nil
+			}
 			if sel.IsArg && sel.Fill != "" {
 				m.setInput("", 0)
 				m.histIdx = -1
-				m.history = append(m.history, sel.Fill)
+				m.addHistory(sel.Fill)
 				m.scrollOffset = 0
 				return m.executeSlashWithDraft(sel.Fill, "")
 			}
@@ -690,7 +915,7 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			prevDraft := m.app.Input
 			m.setInput("", 0)
 			m.histIdx = -1
-			m.history = append(m.history, sel.Name)
+			m.addHistory(sel.Name)
 			m.scrollOffset = 0
 			return m.executeSlashWithDraft(sel.Name, prevDraft)
 		}
@@ -702,12 +927,12 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		// Block sending another chat message while a response is still running,
 		// preserving any draft text typed in the composer.
-		if p := ParseInput(text); p.Kind != InputSlash && m.app.IsRunning() {
+		if p := ParseInput(text); p.Kind != InputSlash && (m.app.IsRunning() || m.compacting || m.customBusy) {
 			return m, nil
 		}
 		m.setInput("", 0)
 		m.histIdx = -1
-		m.history = append(m.history, text)
+		m.addHistory(text)
 		m.scrollOffset = 0
 		return m.executeSlashWithDraft(text, text)
 	case "backspace":
@@ -716,14 +941,15 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.cursor = len(runes)
 		}
 		if m.cursor > 0 {
-			updated := string(runes[:m.cursor-1]) + string(runes[m.cursor:])
-			m.setInput(updated, m.cursor-1)
+			previous := stepInputCursor(m.app.Input, m.cursor, -1)
+			updated := string(runes[:previous]) + string(runes[m.cursor:])
+			m.setInput(updated, previous)
 		}
 		return m, nil
 	case "delete":
 		runes := []rune(m.app.Input)
 		if m.cursor < len(runes) {
-			updated := string(runes[:m.cursor]) + string(runes[m.cursor+1:])
+			updated := string(runes[:m.cursor]) + string(runes[stepInputCursor(m.app.Input, m.cursor, 1):])
 			m.setInput(updated, m.cursor)
 		}
 		return m, nil
@@ -800,9 +1026,12 @@ func (m model) renderFooter(maxScrollOff int) string {
 	}
 	if m.scrollOffset > 0 && maxScrollOff > 0 {
 		clamped := min(m.scrollOffset, maxScrollOff)
+		if m.scrollPinned {
+			clamped = max(0, maxScrollOff-m.scrollTop)
+		}
 		footBuf.WriteString(t.Dim.Render(fmt.Sprintf("↑ scrolled %d / %d lines (pgdn/esc to return)", clamped, maxScrollOff)) + "\n")
 	}
-	if matches := m.slashMatches(); len(matches) > 0 {
+	if matches := m.completionMatches(); len(matches) > 0 {
 		m.clampSlashIdx(matches)
 		footBuf.WriteString(renderSlashPopup(matches, m.slashIdx, m.width, t) + "\n")
 		if running {
@@ -830,7 +1059,29 @@ func (m model) renderFooter(maxScrollOff int) string {
 			vimTag = "INSERT"
 		}
 	}
-	footBuf.WriteString(renderComposer(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, vimTag))
+	if m.historySearch {
+		match := "(no match)"
+		if m.historyMatch >= 0 && m.historyMatch < len(m.history) {
+			match = m.history[m.historyMatch]
+		}
+		footBuf.WriteString("\n" + t.Dim.Render(ansi.Truncate("history search: "+m.historyQuery+" → "+match, max(20, m.width), "…")))
+	}
+	used, limit, cost := m.app.ContextUsage()
+	meter := fmt.Sprintf("context %d tokens · $%.4f", used, cost)
+	if limit > 0 {
+		meter = fmt.Sprintf("context %d/%d (%.0f%%) · $%.4f", used, limit, float64(used)*100/float64(limit), cost)
+	}
+	if m.app.PricingUnknown() {
+		meter = strings.ReplaceAll(meter, fmt.Sprintf("$%.4f", cost), fmt.Sprintf("known $%.4f (partial; rates unknown)", cost))
+	}
+	footBuf.WriteString("\n" + t.Dim.Render(ansi.Truncate(meter, max(20, m.width), "…")))
+	// Keep the extra breathing line while a scrolled/running transcript is
+	// visible; avoid consuming the last viewport row on a fresh short session.
+	composerGap := "\n"
+	if running && m.scrollOffset > 0 {
+		composerGap = "\n\n"
+	}
+	footBuf.WriteString(composerGap + renderComposer(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, vimTag))
 	return footBuf.String()
 }
 
@@ -893,6 +1144,10 @@ func (m model) View() string {
 			}
 			end := len(lines) - off
 			start := end - vpH
+			if m.scrollPinned && m.scrollOffset > 0 {
+				start = min(m.scrollTop, max(0, len(lines)-vpH))
+				end = min(len(lines), start+vpH)
+			}
 			if start < 0 {
 				start = 0
 			}
@@ -955,12 +1210,22 @@ func (m model) renderRequestPrompt() string {
 	switch r.kind {
 	case "permission":
 		body := fmt.Sprintf("Allow %s? — %s", r.call.Tool, r.preview)
+		lines := strings.Split(ansi.Wrap(body, max(12, m.width-8), " \t-"), "\n")
+		if budget := max(2, m.height-12); len(lines) > budget {
+			body = strings.Join(lines[:budget-1], "\n") + "\n[... preview shortened to fit; inspect the source for full details]"
+		} else {
+			body = strings.Join(lines, "\n")
+		}
+		allowLabel := "Allow once y   Always allow a   Deny n / esc"
+		if r.call.Tool == "bash" {
+			allowLabel = "Allow once y   Allow this command for session a   Deny n / esc"
+		}
 		return renderRequestCard(
 			"Permission required",
 			r.call.Tool,
 			body,
 			"",
-			"Allow once y   Always allow a   Deny n / esc",
+			allowLabel,
 			m.width,
 			t,
 		)

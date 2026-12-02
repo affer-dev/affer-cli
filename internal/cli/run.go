@@ -55,6 +55,7 @@ type RunFlags struct {
 	AllowedTools       []string
 	DisallowedTools    []string
 	AddDirs            []string
+	Images             []string
 	AppendSystemPrompt string
 	SystemPrompt       string
 	MCPConfig          string
@@ -70,7 +71,11 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 	f := &RunFlags{OutputFormat: "text", InputFormat: "text"}
 	var positional []string
 	bad := func(format string, a any) int {
-		fmt.Fprintf(os.Stderr, "affer run: "+format+"\n", a)
+		if a == nil {
+			fmt.Fprintln(os.Stderr, "affer run: "+format)
+		} else {
+			fmt.Fprintf(os.Stderr, "affer run: "+format+"\n", a)
+		}
 		return ExitUsage
 	}
 	splitList := func(s string) []string {
@@ -196,6 +201,12 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 				return nil, bad("--add-dir requires a value", nil)
 			}
 			f.AddDirs = append(f.AddDirs, v)
+		case key == "--image":
+			v, ok := val(key)
+			if !ok {
+				return nil, bad("%s requires a value", key)
+			}
+			f.Images = append(f.Images, v)
 		case key == "--append-system-prompt":
 			v, ok := val("--append-system-prompt")
 			if !ok {
@@ -286,6 +297,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}
 
 	root := projectDir()
+	warnUntrustedProject(c, cfg)
 	auth, _ := config.LoadAuth(paths.AuthPath())
 	titleModel := cfg.Agents["title"].Model.String()
 	if agCfg, ok := cfg.Agents["title"]; ok && !agCfg.Model.IsZero() {
@@ -300,7 +312,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		summarizerModel = model
 	}
 
-	perm := buildPermissionEngine(cfg, flags)
+	perm := buildPermissionEngine(cfg, flags, root)
 	bus := eventbus.NewBus()
 	defer bus.Close()
 	if c.telemetry == nil {
@@ -317,6 +329,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	summarizer := makeAgentSummarizer(summarizerModel, resolver)
 
 	registry := tools.NewRegistry()
+	registerTaskProfiles(registry, root)
 	mcpClient := startMCPServers(ctx, cfg, flags.MCPConfig, registry)
 	if mcpClient != nil {
 		defer mcpClient.Close()
@@ -349,6 +362,8 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		SystemAppend:      flags.AppendSystemPrompt,
 		HarnessLoader:     loadHarness,
 		MaxRounds:         flags.MaxTurns,
+		MaxTokens:         cfg.AgentTuning("main").MaxTokens,
+		ReasoningEffort:   cfg.AgentTuning("main").ReasoningEffort,
 		ProjectDir:        root,
 		Store:             st,
 		Bus:               bus,
@@ -368,11 +383,12 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 			_, _ = checkpoint.SnapshotAfter(st, sessionID, "", p)
 			lspOnWriteFn(lspMgr)(p)
 		},
-		Task:           makeTaskFn(root, model, st, bus, perm, registry, resolver, tel),
-		TaskWithParent: makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, tel),
-		Telemetry:      tel,
-		SessionKind:    "run",
-		Ephemeral:      flags.Ephemeral,
+		Task:            makeTaskFn(root, model, st, bus, perm, registry, resolver, cfg, tel),
+		TaskWithParent:  makeTaskFnWithParent(root, model, st, bus, perm, registry, resolver, cfg, tel),
+		TaskWithContext: makeTaskFnWithContext(root, model, st, bus, perm, registry, resolver, cfg, tel),
+		Telemetry:       tel,
+		SessionKind:     "run",
+		Ephemeral:       flags.Ephemeral,
 	})
 
 	sessionID := flags.SessionID
@@ -479,7 +495,12 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}()
 	defer close(done)
 
-	evs, err := ag.RunSession(ctx, sessionID, flags.Prompt, nil)
+	attachments, aerr := tools.ResolveAttachments(root, flags.Prompt, flags.Images, perm.ReadPathAllowed)
+	if aerr != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", aerr)
+		return RunResult{SessionID: sessionID}, ExitUsage
+	}
+	evs, err := ag.RunSession(ctx, sessionID, flags.Prompt, attachments)
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return RunResult{SessionID: sessionID}, ExitError
@@ -500,8 +521,8 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 }
 
 // buildPermissionEngine maps config permissions onto the engine.
-func buildPermissionEngine(cfg *config.Config, flags *RunFlags) *permissions.Engine {
-	pc := permissions.Config{ToolModes: map[string]permissions.Mode{}}
+func buildPermissionEngine(cfg *config.Config, flags *RunFlags, root string) *permissions.Engine {
+	pc := permissions.Config{ToolModes: map[string]permissions.Mode{}, Root: root}
 	switch {
 	case flags != nil && flags.SkipPerms:
 		pc.Mode = permissions.ModeBypass
@@ -591,8 +612,12 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 			fmt.Fprintln(out)
 		}
 		if flags.Usage && res.Usage != nil {
-			fmt.Fprintf(out, "usage: input=%d output=%d cache_read=%d cost=$%.6f\n",
+			fmt.Fprintf(out, "usage: input=%d output=%d cache_read=%d cost=$%.6f",
 				res.Usage.Input, res.Usage.Output, res.Usage.CacheRead, res.Usage.Cost)
+			if res.Usage.PricingUnknown {
+				fmt.Fprint(out, " pricing=unknown")
+			}
+			fmt.Fprintln(out)
 		}
 	}
 	return res
@@ -671,7 +696,9 @@ func makeAgentSummarizer(modelRef string, resolver func(string) (ai.Provider, sc
 func startMCPServers(ctx context.Context, cfg *config.Config, mcpConfig string, registry *tools.Registry) *mcp.Client {
 	cfgs := make([]mcp.ServerConfig, 0, len(cfg.MCPServers))
 	for _, name := range sortedKeys(cfg.MCPServers) {
-		cfgs = append(cfgs, toMCPServerConfig(name, cfg.MCPServers[name]))
+		if mc := toMCPServerConfig(name, cfg.MCPServers[name]); mc.Transport != "" {
+			cfgs = append(cfgs, mc)
+		}
 	}
 	if mcpConfig != "" {
 		raw := strings.TrimSpace(mcpConfig)
@@ -687,7 +714,9 @@ func startMCPServers(ctx context.Context, cfg *config.Config, mcpConfig string, 
 			}
 			if json.Unmarshal(data, &doc) == nil && len(doc.MCPServers) > 0 {
 				for _, name := range sortedKeys(doc.MCPServers) {
-					cfgs = append(cfgs, toMCPServerConfig(name, doc.MCPServers[name]))
+					if mc := toMCPServerConfig(name, doc.MCPServers[name]); mc.Transport != "" {
+						cfgs = append(cfgs, mc)
+					}
 				}
 			}
 		}
@@ -699,14 +728,27 @@ func startMCPServers(ctx context.Context, cfg *config.Config, mcpConfig string, 
 	client.ConnectAll(ctx, cfgs, 0)
 	for _, t := range client.Tools() {
 		mt := t
-		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(_ *tools.Context, args map[string]any) tools.Result {
-			cctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
+		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(tc *tools.Context, args map[string]any) tools.Result {
+			cctx, cancel := context.WithTimeout(tc.GoContext(), 300*time.Second)
 			defer cancel()
-			out, err := client.CallTool(cctx, mt.Name, args)
-			if err != nil {
-				return tools.Result{IsErr: true, Output: err.Error()}
+			callResult, callErr := client.CallToolResult(cctx, mt.Name, args)
+			materialized, materializeErr := callResult.Materialize(tc.OutputDir, tc.SupportsImages)
+			out := tools.Result{
+				Output:      materialized.Output,
+				Attachments: materialized.Attachments,
+				IsErr:       materialized.IsError || callErr != nil || materializeErr != nil,
 			}
-			return tools.Result{Output: out}
+			// CallToolResult preserves a server error payload while returning its
+			// transport/RPC error. Keep both so the model sees the payload and the
+			// reason the call was classified as failed.
+			if callErr != nil {
+				if out.Output != "" {
+					out.Output += "\n" + callErr.Error()
+				} else {
+					out.Output = callErr.Error()
+				}
+			}
+			return out
 		})
 	}
 	return client
@@ -762,27 +804,41 @@ func lspOnWriteFn(mgr *lsp.Manager) func(string) {
 	return func(path string) {
 		uri := lsp.PathToURI(path)
 		if b, err := os.ReadFile(path); err == nil {
-			mgr.DidOpenAll(uri, "", string(b))
-			mgr.DidChangeAll(uri, string(b))
+			text, decodeErr := tools.DecodeText(b)
+			if decodeErr != nil {
+				// LSP positions are UTF-8 text. Do not broadcast undecoded bytes
+				// as if they were valid source; the next diagnostics request can
+				// retry after the file becomes decodable.
+				return
+			}
+			mgr.DidOpenAll(uri, "", text)
+			mgr.DidChangeAll(uri, text)
 			mgr.DidSaveAll(uri)
 		}
 	}
 }
 
-func makeTaskFn(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), tel ...*telemetry.Recorder) func(string, string, string) (string, error) {
-	fn := makeTaskFnWithParent(root, primaryModel, st, bus, perm, registry, resolver, tel...)
+func makeTaskFn(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), cfg *config.Config, tel ...*telemetry.Recorder) func(string, string, string) (string, error) {
+	fn := makeTaskFnWithParent(root, primaryModel, st, bus, perm, registry, resolver, cfg, tel...)
 	return func(description, prompt, agentName string) (string, error) {
 		return fn("", "", description, prompt, agentName)
 	}
 }
 
-func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), tel ...*telemetry.Recorder) func(string, string, string, string, string) (string, error) {
+func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), cfg *config.Config, tel ...*telemetry.Recorder) func(string, string, string, string, string) (string, error) {
+	fn := makeTaskFnWithContext(root, primaryModel, st, bus, perm, registry, resolver, cfg, tel...)
+	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+		return fn(context.Background(), parentSessionID, parentTurnID, description, prompt, agentName)
+	}
+}
+
+func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *eventbus.Bus, perm *permissions.Engine, registry *tools.Registry, resolver func(string) (ai.Provider, schema.ModelPrice, error), cfg *config.Config, tel ...*telemetry.Recorder) func(context.Context, string, string, string, string, string) (string, error) {
 	var rec *telemetry.Recorder
 	if len(tel) > 0 {
 		rec = tel[0]
 	}
-	return func(parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
-		def, ok := subagents.Get(paths.GlobalConfigDir(), filepath.Join(root, ".affer", "agents"), agentName)
+	return func(parentCtx context.Context, parentSessionID, parentTurnID, description, prompt, agentName string) (string, error) {
+		def, ok := subagents.Get(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(root, ".affer", "agents"), agentName)
 		if !ok {
 			b := subagents.Builtin()
 			def = &b
@@ -794,6 +850,7 @@ func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *event
 		child := agent.New(agent.Options{
 			Model:               model,
 			System:              def.System,
+			SystemAppend:        harness.DefaultTaskPrompt,
 			HarnessLoader:       func() *harness.Spec { return harness.LoadForProject(root) },
 			ProjectDir:          root,
 			Store:               st,
@@ -802,6 +859,8 @@ func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *event
 			Registry:            registry,
 			ResolveProvider:     resolver,
 			MaxRounds:           def.MaxRounds,
+			MaxTokens:           cfg.AgentTuning(agentName).MaxTokens,
+			ReasoningEffort:     cfg.AgentTuning(agentName).ReasoningEffort,
 			IsSubagent:          true,
 			SessionAllowedTools: def.Tools,
 			Telemetry:           rec,
@@ -860,7 +919,7 @@ func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *event
 				CreatedAt:       now,
 			})
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
 		defer cancel()
 		ch, err := child.RunSession(ctx, sessID, prompt, nil)
 		if err != nil {
@@ -877,11 +936,10 @@ func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *event
 			}
 			return "", err
 		}
-		var text strings.Builder
-		for ev := range ch {
-			if ev.Type == "text_delta" {
-				text.WriteString(ev.Text)
-			}
+		summary, taskErr := agent.CollectTaskResult(ch)
+		status := "completed"
+		if taskErr != nil {
+			status = "failed"
 		}
 		if parentSessionID != "" {
 			_ = st.UpsertSpawnEdge(&schema.SpawnEdge{
@@ -891,14 +949,22 @@ func makeTaskFnWithParent(root, primaryModel string, st *store.Store, bus *event
 				AgentRole:       agentName,
 				AgentNickname:   description,
 				Depth:           depth,
-				Status:          "completed",
+				Status:          status,
 			})
 		}
-		return text.String(), nil
+		return summary, taskErr
 	}
 }
 
 // newSessionID mints a time-ordered UUIDv7 session id.
+func registerTaskProfiles(registry *tools.Registry, root string) {
+	profiles := map[string]string{}
+	for _, def := range subagents.LoadAll(filepath.Join(paths.GlobalConfigDir(), "agents"), filepath.Join(root, ".affer", "agents")) {
+		profiles[def.Name] = def.Description
+	}
+	registry.SetTaskProfiles(profiles)
+}
+
 func newSessionID() string {
 	return store.NewUUIDv7()
 }

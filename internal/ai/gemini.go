@@ -24,7 +24,10 @@ func newGeminiProvider(cfg ProviderConfig) *geminiProvider {
 
 // Chat streams one gemini :streamGenerateContent completion.
 func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema.AiEvent, error) {
-	price := p.cfg.Models[req.Model]
+	price, priced := p.cfg.Models[req.Model]
+	if !priced {
+		price.PricingUnknown = true
+	}
 
 	maxTok, errEv := p.precheck(req, price)
 	ch := make(chan schema.AiEvent, maxStreamEventSize)
@@ -39,7 +42,7 @@ func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 	go func() {
 		defer close(ch)
 		max := maxTok
-		useThinking := req.ThinkingBudget > 0
+		useThinking := req.ThinkingBudget > 0 || req.ReasoningEffort != ""
 		for adapt := 0; adapt <= maxOverflowAdapt; adapt++ {
 			body, err := p.buildBody(req, msgs, max, useThinking)
 			if err != nil {
@@ -55,8 +58,12 @@ func (p *geminiProvider) Chat(ctx context.Context, req ChatRequest) (chan schema
 			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity {
 				text := readJSONBody(resp.Body)
 				resp.Body.Close()
-				// Retry ONCE without thinkingConfig when the error blames thinking.
-				if useThinking && strings.Contains(strings.ToLower(text), "thinking") {
+				// Legacy budget-only callers retain the compatibility retry. An
+				// explicit effort must never be silently discarded on an API error.
+				if useThinking && req.ReasoningEffort == "" && strings.Contains(strings.ToLower(text), "thinking") {
+					if req.OnStatus != nil {
+						req.OnStatus("Gemini rejected the thinking budget; retrying with provider defaults")
+					}
 					useThinking = false
 					adapt--
 					continue
@@ -102,6 +109,7 @@ func (p *geminiProvider) stream(ctx context.Context, body io.ReadCloser, price s
 	stopSet := false
 	usage := schema.Usage{}
 	aborted := false
+	var calls []schema.AiEvent
 
 	err := readSSEStream(ctx, body, onStatus, func(payload string) bool {
 		var ev struct {
@@ -159,11 +167,17 @@ func (p *geminiProvider) stream(ctx context.Context, body io.ReadCloser, price s
 				usage.Output = u.CandidatesTokenCount + u.ThoughtsTokenCount
 			}
 			usage.Cost = usage.ComputeCost(price)
-			sendEvent(ctx, ch, schema.AiEvent{Type: "usage", Usage: &usage})
+			usage.PricingUnknown = price.PricingUnknown
+			currentUsage := usage
+			sendEvent(ctx, ch, schema.AiEvent{Type: "usage", Usage: &currentUsage})
 		}
 		for _, c := range ev.Candidates {
 			if c.FinishReason != nil && *c.FinishReason != "" {
 				switch *c.FinishReason {
+				case "CONTINUATION":
+					emitError(ctx, ch, http.StatusNotImplemented, "ai: gemini: response requires unsupported long-decode continuation; increase the thinking efficiency or use a shorter request")
+					aborted = true
+					return false
 				case "STOP":
 					stop, stopSet = schema.StopEndTurn, true
 				case "MAX_TOKENS":
@@ -191,7 +205,9 @@ func (p *geminiProvider) stream(ctx context.Context, body io.ReadCloser, price s
 							"google": map[string]any{"thought_signature": sig},
 						}
 					}
-					sendEvent(ctx, ch, tEv)
+					// A later MAX_TOKENS or CONTINUATION can invalidate the
+					// call. Release calls only after a complete response.
+					calls = append(calls, tEv)
 					continue
 				}
 				text, _ := part["text"].(string)
@@ -224,6 +240,11 @@ func (p *geminiProvider) stream(ctx context.Context, body io.ReadCloser, price s
 	if !stopSet {
 		emitEnd(ctx, ch, schema.StopTruncated)
 		return
+	}
+	if stop == schema.StopEndTurn {
+		for _, call := range calls {
+			sendEvent(ctx, ch, call)
+		}
 	}
 	emitEnd(ctx, ch, stop)
 }
@@ -269,9 +290,17 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 	}
 
 	gc := map[string]any{"maxOutputTokens": maxTokens}
-	if thinking {
+	model := geminiThinkingModel(req.Model)
+	if thinking && !strings.HasPrefix(model, "gemini-2.0-") && !strings.HasPrefix(model, "gemini-1.") {
 		tc := map[string]any{"includeThoughts": true}
-		if req.ThinkingBudget > 0 {
+		if !geminiUsesThinkingBudget(model) && req.ReasoningEffort != "" {
+			// generateContent uses enum names; Interactions uses lowercase.
+			tc["thinkingLevel"] = strings.ToUpper(geminiThinkingLevel(model, req.ReasoningEffort))
+		} else if geminiUsesThinkingBudget(model) && req.ThinkingBudget > 0 {
+			tc["thinkingBudget"] = req.ThinkingBudget
+		} else if req.ThinkingBudget > 0 && req.ReasoningEffort == "" && !strings.HasPrefix(model, "gemini-") {
+			// Preserve budget-only custom endpoints without guessing a future
+			// Gemini model's budget support.
 			tc["thinkingBudget"] = req.ThinkingBudget
 		}
 		gc["thinkingConfig"] = tc
@@ -296,8 +325,8 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 		var parts []map[string]any
 		for _, part := range m.Parts {
 			switch part.Type {
-			case schema.PartText:
-				if part.Text == "" {
+			case schema.PartText, schema.PartContext:
+				if part.Text == "" && googleSig(part.ExtraContent) == "" {
 					continue
 				}
 				pm := map[string]any{"text": part.Text}
@@ -308,9 +337,6 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 			case schema.PartReasoning:
 				// reasoning text is only replayed when it carries a
 				// thoughtSignature (otherwise gemini rejects it)
-				if part.Text == "" {
-					continue
-				}
 				if sig := googleSig(part.ExtraContent); sig != "" {
 					parts = append(parts, map[string]any{
 						"text":             part.Text,
@@ -339,6 +365,10 @@ func (p *geminiProvider) buildBody(req ChatRequest, msgs []schema.Message, maxTo
 					},
 				})
 			case schema.PartAttachment:
+				if strings.HasPrefix(part.Mime, "text/") {
+					parts = append(parts, map[string]any{"text": "[Attached file: " + part.Path + "]\n" + part.Text})
+					continue
+				}
 				data, err := os.ReadFile(part.Path)
 				if err != nil {
 					return nil, fmt.Errorf("read attachment %q: %w", part.Path, err)

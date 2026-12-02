@@ -226,7 +226,7 @@ func (v *validator) checkAgents(root *schema.Node) {
 				v.ve.add(v.file, v.keyNode(a, "reasoningEffort"), ap+".reasoningEffort", "must be a string")
 			} else if !isValidReasoningEffort(e.Str) {
 				v.ve.add(v.file, v.keyNode(a, "reasoningEffort"), ap+".reasoningEffort",
-					fmt.Sprintf("reasoningEffort %q must be one of minimal, low, medium, high, xhigh, max", e.Str))
+					fmt.Sprintf("reasoningEffort %q must be one of minimal, low, medium, high, xhigh, max, ultra", e.Str))
 			}
 		}
 	}
@@ -234,7 +234,7 @@ func (v *validator) checkAgents(root *schema.Node) {
 
 func isValidReasoningEffort(s string) bool {
 	switch s {
-	case "minimal", "low", "medium", "high", "xhigh", "max":
+	case "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
 		return true
 	}
 	return false
@@ -257,7 +257,7 @@ func (v *validator) checkProviders(root *schema.Node) {
 				v.ve.add(v.file, v.keyNode(p, "type"), pp+".type", "must be a string")
 			} else if !isProviderType(t.Str) {
 				v.ve.add(v.file, v.keyNode(p, "type"), pp+".type",
-					fmt.Sprintf("provider type %q must be one of anthropic, openai-compatible, gemini", t.Str))
+					fmt.Sprintf("provider type %q must be one of anthropic, openai-compatible, openai-responses, gemini", t.Str))
 			}
 		}
 		for _, k := range []string{"baseURL", "apiKey"} {

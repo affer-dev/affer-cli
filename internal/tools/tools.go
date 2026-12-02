@@ -2,6 +2,7 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -9,12 +10,21 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/schema"
 )
+
+// MaxOutputBytes is the most text a tool or helper may produce before it is
+// shortened. Registry.Run returns at most ReplaySafeBytes and saves anything
+// longer to OutputDir.
+const MaxOutputBytes = 64 * 1024
 
 // Result is a tool execution outcome.
 type Result struct {
-	Output string
-	IsErr  bool
+	Attachments []schema.AttachmentData
+	Output      string
+	IsErr       bool
 }
 
 // Def is a tool JSON-Schema definition.
@@ -26,9 +36,14 @@ type Def struct {
 
 // Context carries per-run state and host callbacks a tool may need.
 type Context struct {
-	Root      string // project root (absolute)
-	SessionID string
-	Cwd       *string // persisted bash cwd
+	SupportsImages   bool
+	encodings        map[string]string
+	CanReadPath      func(string) bool
+	ExecutionContext context.Context
+	OutputDir        string
+	Root             string // project root (absolute)
+	SessionID        string
+	Cwd              *string // persisted bash cwd
 	// Ask prompts the user interactively; nil in headless mode.
 	Ask func(questions []AskQuestion) ([]AskAnswer, error)
 	// Task spawns a subagent; nil disables the tool.
@@ -44,6 +59,14 @@ type Context struct {
 	OnFileWrite func(sessionID, path string)
 	// OnFileTouch is called when a tool reads/touches a path.
 	OnFileTouch func(path string)
+	// AdditionalDirs are extra directories outside Root where mutations are
+	// allowed (mirrors permissions.additionalDirectories).
+	AdditionalDirs []string
+	dirsMu         sync.RWMutex
+	workspaceMu    sync.RWMutex
+	// CheckRedirect re-validates a fetch redirect target; nil allows any
+	// target the network layer permits.
+	CheckRedirect func(rawURL string) error
 	// Todos persists todo state; nil disables persistence.
 	Todos func(todosJSON string) error
 
@@ -126,6 +149,35 @@ func (r *Registry) Defs() []Def {
 
 // Run executes a tool by name with raw JSON args.
 func (r *Registry) Run(ctx *Context, name, rawArgs string) Result {
+	return r.RunWithAllowedPaths(ctx, name, rawArgs, nil)
+}
+
+// RunWithAllowedPaths applies an approval only while this call executes.
+// Ordinary calls can run concurrently. A scoped grant runs exclusively so
+// another call cannot observe its temporary workspace access.
+func (r *Registry) RunWithAllowedPaths(ctx *Context, name, rawArgs string, allowedPaths []string) Result {
+	if ctx == nil {
+		return r.run(ctx, name, rawArgs)
+	}
+	if len(allowedPaths) == 0 {
+		ctx.workspaceMu.RLock()
+		defer ctx.workspaceMu.RUnlock()
+	} else {
+		ctx.workspaceMu.Lock()
+		defer ctx.workspaceMu.Unlock()
+		ctx.dirsMu.RLock()
+		original := append([]string(nil), ctx.AdditionalDirs...)
+		ctx.dirsMu.RUnlock()
+		ctx.SetAdditionalDirs(append(append([]string(nil), original...), allowedPaths...))
+		defer ctx.SetAdditionalDirs(original)
+	}
+	return r.run(ctx, name, rawArgs)
+}
+
+func (r *Registry) run(ctx *Context, name, rawArgs string) Result {
+	if err := ctx.GoContext().Err(); err != nil {
+		return Result{IsErr: true, Output: "tool canceled: " + err.Error()}
+	}
 	impl, ok := r.impl[name]
 	if !ok {
 		return Result{IsErr: true, Output: fmt.Sprintf("unknown tool %q", name)}
@@ -134,7 +186,22 @@ func (r *Registry) Run(ctx *Context, name, rawArgs string) Result {
 	if err != nil {
 		return Result{IsErr: true, Output: fmt.Sprintf("invalid arguments: %v", err)}
 	}
-	return impl(ctx, args)
+	result := impl(ctx, args)
+	result.Output = ctx.replaySafe(name, strings.ToValidUTF8(result.Output, "\uFFFD"))
+	return result
+}
+
+func (c *Context) GoContext() context.Context {
+	if c != nil && c.ExecutionContext != nil {
+		return c.ExecutionContext
+	}
+	return context.Background()
+}
+
+func (c *Context) SetAdditionalDirs(dirs []string) {
+	c.dirsMu.Lock()
+	c.AdditionalDirs = append([]string(nil), dirs...)
+	c.dirsMu.Unlock()
 }
 
 // Add registers an external or dynamic tool (for example from MCP servers).
@@ -235,15 +302,20 @@ func truncatedOutput(s string, limit int) string {
 	if limit <= 0 || len(s) <= limit {
 		return s
 	}
-	head := limit * 2 / 3
-	tail := limit / 3
+	marker := fmt.Sprintf("\n[... %d bytes truncated; narrow the request or save output to a file ...]\n", len(s))
+	if len(marker) >= limit {
+		return utf8Prefix(marker, limit)
+	}
+	budget := limit - len(marker)
+	head := budget * 2 / 3
+	tail := budget - head
 	prefix := utf8Prefix(s, head)
 	suffix := utf8Suffix(s, tail)
 	dropped := len(s) - len(prefix) - len(suffix)
 	if dropped <= 0 {
 		return s
 	}
-	return prefix + fmt.Sprintf("\n[... %d characters truncated ...]\n", dropped) + suffix
+	return prefix + fmt.Sprintf("\n[... %d bytes truncated; narrow the request or save output to a file ...]\n", dropped) + suffix
 }
 
 // normalizeMSYSDrive translates MSYS/Git-Bash paths like "/c/Users/foo" or "/c"
@@ -276,6 +348,39 @@ func (c *Context) snapshotBefore(path string) {
 	}
 }
 
+// CheckWorkspace returns an error when p resolves outside Root and every
+// AdditionalDirs entry. The permission engine gates such paths before a tool
+// runs; this is the tool-side backstop, so a resolver bug cannot write out of
+// bounds.
+func (c *Context) CheckWorkspace(p string) error {
+	if c == nil || c.Root == "" || p == "" {
+		return nil
+	}
+	root := paths.CanonicalPath(c.Root)
+	canon := p
+	if !filepath.IsAbs(canon) {
+		canon = filepath.Join(root, canon)
+	}
+	canon = paths.CanonicalPath(canon)
+	if pathInside(root, canon) {
+		return nil
+	}
+	c.dirsMu.RLock()
+	dirs := append([]string(nil), c.AdditionalDirs...)
+	c.dirsMu.RUnlock()
+	for _, d := range dirs {
+		if strings.TrimSpace(d) != "" && pathInside(paths.CanonicalPath(d), canon) {
+			return nil
+		}
+	}
+	return fmt.Errorf("path %q escapes the workspace root %q", p, c.Root)
+}
+
+func pathInside(base, p string) bool {
+	rel, err := filepath.Rel(base, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
 func absPath(ctx *Context, p string) string {
 	root := ""
 	if ctx != nil && ctx.Root != "" {
@@ -297,4 +402,9 @@ func absPath(ctx *Context, p string) string {
 		return filepath.Clean(rel)
 	}
 	return filepath.Join(root, rel)
+}
+
+// ResolvePath applies the tool path conventions for permission checks too.
+func ResolvePath(root, p string) string {
+	return absPath(&Context{Root: root}, p)
 }

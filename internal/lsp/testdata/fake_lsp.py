@@ -68,7 +68,7 @@ def main():
                  "languageId": doc.get("languageId"), "version": doc.get("version")})
             if "trigger" in doc.get("uri", ""):
                 send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
-                      "params": {"uri": doc.get("uri"), "diagnostics": [
+                      "params": {"uri": doc.get("uri"), "version": doc.get("version"), "diagnostics": [
                           {"severity": 1, "message": "fake error one"},
                           {"severity": 2, "message": "fake warning two"}]}})
         elif method == "textDocument/didChange":

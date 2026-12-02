@@ -28,7 +28,7 @@ affer/
 │   ├── paths/                      # Project root discovery, XDG config/data dirs, defaultDbPath(dataDir)
 │   ├── config/                     # Layered config loader, dot-path get/set, auth.json store, resolver
 │   ├── eventbus/                   # In-process pub/sub, secret scrubbing, rotating log ring + file logger
-│   ├── ai/                         # 3 provider adapters (anthropic, openai-compatible, gemini), SSE, retry, catalog, pricing
+│   ├── ai/                         # Provider adapters (anthropic, openai-responses, openai-compatible, gemini), SSE, retry, catalog, pricing
 │   ├── store/                      # SQLite (WAL) wrapper, embedded migrations, SessionStore
 │   ├── checkpoint/                 # File snapshot history & code/conversation rewind
 │   ├── permissions/                # Modes, CC rule engine, bash injection detector, diff previews, config persistence
@@ -76,9 +76,9 @@ Every message has `Role` (`"user"` | `"assistant"`) and a slice of `Part` struct
 |---|---|---|
 | `"text"` | `Text string` | Plain or markdown text |
 | `"tool_call"` | `CallID, Tool string`, `Args any`, `InvalidArgs string`, `ExtraContent any` | If model emitted invalid JSON, `Args` is `{}` and `InvalidArgs` holds raw string |
-| `"tool_result"` | `CallID, Output string`, `IsError bool` | Stored on the following `"user"` message (Anthropic convention); converted to `role:"tool"` for OpenAI and `functionResponse` for Gemini |
+| `"tool_result"` | `CallID, Output string`, `IsError bool` | Stored on the following `"user"` message; converted to `function_call_output` for Responses, `role:"tool"` for Chat Completions, and `functionResponse` for Gemini |
 | `"finish"` | `Reason FinishReason`, `Time int64` | Reasons: `end_turn`, `max_tokens`, `tool_use`, `canceled`, `error`, `permission_denied`; never replayed |
-| `"reasoning"` | `Text string` | Model thinking/reasoning text; stored for display, never replayed to providers |
+| `"reasoning"` | `Text string`, `ExtraContent any` | Text is stored for display. Provider signatures and ordered encrypted Responses output in `ExtraContent` support continuation with the original provider |
 | `"attachment"` | `Path, Mime string` | Disk path + sniffed MIME (`image/png`, `image/jpeg`, `image/webp`); encoded to base64 at wire conversion |
 
 ### 3.2 Events
@@ -86,7 +86,7 @@ Every message has `Role` (`"user"` | `"assistant"`) and a slice of `Part` struct
 * **`AgentEvent`** (emitted by `agent.RunSession`): `session`, `user_message`, `text_delta`, `reasoning_delta`, `status` (`AgentPhase`: `thinking` | `tool` | `generating` | `waiting-permission` | `done` | `error`), `tool_start`, `tool_result`, `round_end`, `compact`, `notice`, `complete` (`done` | `aborted` | `error` | `max_rounds` | `max_tokens`), `error`.
 
 ### 3.3 Usage & Cost Accounting
-`ModelPrice` fields (USD per 1M tokens + metadata): `Input`, `Output`, `CacheIn`, `CacheOut`, `ContextWindow`, `DefaultMaxTokens`, `CanReason`, `SupportsAttachments`.
+`ModelPrice` fields (USD per 1M tokens + metadata): `Input`, `Output`, `CacheIn`, `CacheOut`, `ContextWindow`, `DefaultMaxTokens`, `CanReason`, `SupportsAttachments`, `PricingUnknown`. Unknown rates contribute zero to the known-dollar subtotal and carry `PricingUnknown` through usage and session totals. The CLI and TUI display that uncertainty. Verified free models have zero rates with `PricingUnknown` false.
 
 When both `Input` and `Output` token counts are known, compute cost as:
 
@@ -120,7 +120,7 @@ Layers merge left-to-right (later wins):
 
 ### 4.3 Top-Level `affer.json` Schema
 Validate strictly (`additionalProperties: false`) against:
-`$schema`, `model` (string `"provider/id"` or `{provider, id}`), `smallModel`, `agents` (`coder`, `task`, `title`, `summarizer` each with `model`, `maxTokens`, `reasoningEffort`), `providers` (`type`: `anthropic` | `openai-compatible` | `gemini`, `baseURL`, `apiKey`, `disabled`, `models`, `headers` with `${VAR}` env expansion), `permissions` (per-tool modes, `modes`, `bashAllow`, `rules: {allow, ask, deny}`, `additionalDirectories`, `defaultMode`), `contextPaths`, `autoCompact`, `tui: {theme}`, `shell: {path, args}`, `bash: {banned, safeRead, defaultTimeoutMs, maxTimeoutMs}`, `mcpServers`, `lsp`, `hooks`, `data: {directory}`.
+`$schema`, `model` (string `"provider/id"` or `{provider, id}`), `smallModel`, `agents` (`main`, `coder`, `task`, `title`, `summarizer` each with `model`, `maxTokens`, `reasoningEffort`), `providers` (`type`: `anthropic` | `openai-responses` | `openai-compatible` | `gemini`, `baseURL`, `apiKey`, `disabled`, `models`, `headers` with `${VAR}` env expansion), `permissions` (per-tool modes, `modes`, `bashAllow`, `rules: {allow, ask, deny}`, `additionalDirectories`, `defaultMode`), `contextPaths`, `autoCompact`, `tui: {theme}`, `shell: {path, args}`, `bash: {banned, safeRead, defaultTimeoutMs, maxTimeoutMs}`, `mcpServers`, `lsp`, `hooks`, `data: {directory}`.
 
 ### 4.4 API Key Store (`auth.json`)
 * Stored at `<globalConfigDir>/auth.json` with mode `0600` (enforced on both load and save).
@@ -130,16 +130,21 @@ Validate strictly (`additionalProperties: false`) against:
 
 ## 5. AI Provider Layer (`internal/ai`)
 
-### 5.1 Three Native Adapter Families & Built-in Presets
-1. **`anthropic`**: Native Messages API (`POST <baseURL>/v1/messages`, `anthropic-version: 2023-06-01`, `x-api-key`). Supports ephemeral `cache_control` on system prompt, last tool, and last 2 messages (`anthropic-beta: prompt-caching-2024-07-31`), plus `thinking: {type:"enabled", budget_tokens}` (triggered by explicit `ThinkingBudget`, or `canReason && defaultShouldThink` when the last user prompt mentions `think`/`thinking`/`ultrathink`).
+### 5.1 Native Adapter Families & Built-in Presets
+1. **`anthropic`**: Native Messages API (`POST <baseURL>/v1/messages`, `anthropic-version: 2023-06-01`, `x-api-key`). Supports ephemeral `cache_control` on system prompt, last tool, and last 2 messages (`anthropic-beta: prompt-caching-2024-07-31`), plus `thinking: {type:"enabled", budget_tokens}` (enabled by explicit agent `reasoningEffort` through a token budget on older models, or adaptive thinking plus `output_config.effort` on Opus/Sonnet 4.6+).
 2. **`openai-compatible`**: Chat Completions API (`POST <baseURL>/chat/completions`, `Authorization: Bearer <key>`, `stream_options: {include_usage: true}`). Uses `max_completion_tokens` (instead of `max_tokens`) for `o1*`, `o3*`, `o4*`, and `gpt-5*` models. Handles parallel tool call chunks keyed by `id` (not just `index`) to support OpenAI-compat gateways that reuse `index: 0`. Computes `input = max(0, prompt_tokens - cached_tokens)`. Never replays `ReasoningPart` into `assistant.content`.
-3. **`gemini`**: Native Gemini v1beta API (`POST <baseURL>/models/<id>:streamGenerateContent?alt=sse`, `x-goog-api-key`). Uses `systemInstruction`, `tools[0].functionDeclarations` (stripping `$schema` and `additionalProperties`), `generationConfig.thinkingConfig: {includeThoughts: true, thinkingBudget?}` (with automatic retry without `thinkingConfig` if HTTP 400 mentions `thinking`). Preserves `thoughtSignature` in `ExtraContent` (`{google:{thought_signature}}`) for verbatim replay. Generates collision-free call IDs (`call_g_<12-hex-uuid>`) so resumed sessions never collide in `collectToolNames`. Sums `outputTokens = candidatesTokenCount + thoughtsTokenCount` whenever either field is present.
+3. **`openai-responses`**: Native Responses API (`POST <baseURL>/responses`, `Authorization: Bearer <key>`, `stream: true`, `store: false`). Uses `instructions`, `max_output_tokens`, flat function definitions, and `function_call_output` items. Persists ordered output items, including encrypted reasoning, message phase, and tool identifiers, in namespaced `ExtraContent` for stateless continuation after reload. Waits for a terminal response event before executing complete function calls. Reports cached input separately and counts reasoning tokens once in output usage.
+4. **`gemini`**: Native Gemini v1beta API (`POST <baseURL>/models/<id>:streamGenerateContent?alt=sse`, `x-goog-api-key`). Uses `systemInstruction`, `tools[0].functionDeclarations` (stripping `$schema` and `additionalProperties`), and model-specific `generationConfig.thinkingConfig`. Preserves `thoughtSignature` in `ExtraContent` (`{google:{thought_signature}}`) for verbatim replay. Generates collision-free call IDs (`call_g_<12-hex-uuid>`) so resumed sessions never collide in `collectToolNames`. Sums `outputTokens = candidatesTokenCount + thoughtsTokenCount` whenever either field is present.
 
 **Built-in presets**: `anthropic`, `openai`, `gemini` (`https://generativelanguage.googleapis.com/v1beta`), `groq`, `deepseek`, `openrouter`, `ollama` (`http://localhost:11434/v1`, no key required). If a custom `gemini` provider points at a `/openai` baseURL, route it to `openai-compatible`; if it omits `baseURL`, default to `https://generativelanguage.googleapis.com/v1beta`.
 
+The built-in `openai` preset uses `openai-responses`. Explicit `type: "openai-compatible"` selects Chat Completions for compatible gateways. Catalog consumers merge built-in and cached metadata with `EffectiveCatalog`; partial live discovery preserves verified rates and model capabilities through `MergeCatalog`.
+
+Agent tuning: `agents.main.reasoningEffort` and `maxTokens` are passed through CLI, TUI, and server runs. Helpers inherit them unless overridden by `agents.<profile>`. Accepted effort settings are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; adapters map them to the selected model's documented limits. Unset effort preserves provider defaults. Responses and OpenRouter use `reasoning.effort`; compatible Chat Completions endpoints use `reasoning_effort`. Gemini uses a token budget or thinking level according to model capability.
+
 ### 5.2 Wire Normalization, Replay Capping & HTTP Resilience
 * **Self-healing history normalization**: Before wire conversion, insert synthetic `is_error` `tool_result` parts immediately after any assistant `tool_call` lacking a matching `tool_result` so providers never reject the conversation.
-* **Bounded tool-result replay**: Store full tool outputs in SQLite, but cap replayed `tool_result` text on the wire to `12,000` chars (65% head, 35% tail) with an explicit omission marker.
+* **Bounded tool results and replay**: The registry returns at most `11,500` bytes of text per result before events or history persistence. Larger results are saved under the tool context's output directory; the UTF-8-safe excerpt identifies the saved file and omitted line range for paged recovery. Save failures are reported explicitly. This stays below the adapters' `12,000`-byte replay cap.
 * **SSE reader**: CRLF-tolerant, ignores `:` comment lines, enforces a 4 MB max single-event buffer cap, and reports `StopReason = "truncated"` if EOF occurs without a clean stop/finish signal.
 * **Fail-fast credentials**: Before sending HTTP requests to non-local endpoints (not `localhost`, `127.*`, `10.*`, `192.168.*`, `172.16-31.*`, `*.local`, bare hostnames), verify API key or auth header is present; otherwise emit an immediate `401` error event with the exact env var hint.
 * **Context clamping & adaptive retry**: Pre-clamp `max_tokens` against `contextWindow - estimatedInputTokens` (floor `1024`, safety margin `1000`); emit recoverable `status: 413` if exhausted. Retry up to **8 attempts** on HTTP `429`, `529`, `5xx`, rate-limit body strings, or transient network errors with exponential backoff `2000ms * 2^(n-1) + up to 20% jitter` (capped at `60s`, honoring `Retry-After`). On HTTP `400`/`422` context overflow errors, parse reported token counts and shrink `max_tokens` (up to 3 adaptations).
@@ -237,7 +242,7 @@ ALTER TABLE sessions ADD COLUMN last_input_tokens INTEGER DEFAULT 0;
 
 ### 7.1 Agent Loop (`internal/agent`)
 * Guard concurrency per `sessionID` with an in-memory `activeSessions` mutex/map.
-* Lifecycle: `SessionStart` hook → `UserPromptSubmit` hook (can block) → `RepairTrailingToolCalls` → persist user message + attachments → loop up to `MaxRounds` (default `25`).
+* Lifecycle: `SessionStart` hook → `UserPromptSubmit` hook (can block) → `RepairTrailingToolCalls` → persist user message + attachments → loop up to `MaxRounds` (default `100`). Exhaustion reports incomplete work; the final three rounds include a remaining-budget instruction. Each user turn adds a bounded snapshot of the OS, Bash environment, project/current directory, local time, and scoped Git status.
 * Stream `provider.Chat(...)`. Extract `<thought>`, `<thinking>`, `<think>` tags into `ReasoningPart` **only** when properly closed and **outside** fenced code blocks (`` ```...``` ``).
 * Persist assistant turn atomically (`text`, `tool_call`s, `reasoning`, `finish`).
 * If provider emits `status: 413` (context exhausted), trigger `recoverContext(keepLastUserTurn=true)` once and retry the round.
@@ -270,7 +275,7 @@ Expand `@path` imports recursively up to depth 5, **strictly bounded** inside th
 
 ### 7.4 Hooks, Subagents & Custom Commands
 * **Hooks (`internal/hooks`)**: 8 events (`PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SubagentStop`, `PreCompact`, `SessionStart`, `SessionEnd`). Match optional regex against `tool_name` (or `event`). Spawn shell with JSON payload on stdin and `AFFER_PROJECT_DIR` in env, 60s timeout. Exit code `2` or stdout JSON `{"decision":"block"}` / `{"permissionDecision":"deny"}` blocks.
-* **Subagents (`internal/subagents`)**: Built-in `task` agent + `~/.config/affer/agents/*.md` + `.affer/agents/*.md` (YAML-like frontmatter: `name`, `description`, `tools`, `model`; body = system prompt). Reject any `name` containing `/`, `\`, or `..` when saving. Child sessions have `parent_session_id` set, `maxRounds <= 10`, cannot spawn nested `task` calls, and roll up cost/tokens to the parent with `updateLastInput=false`.
+* **Subagents (`internal/subagents`)**: Built-in `task` agent + `~/.config/affer/agents/*.md` + `.affer/agents/*.md` (YAML-like frontmatter: `name`, `description`, `tools`, `model`, `maxRounds`; body = system prompt). Reject any `name` containing `/`, `\`, or `..` when saving. Child sessions have `parent_session_id` set, use a default 50-round budget and honor explicit positive `maxRounds` values, cannot spawn nested `task` calls, and roll up cost/tokens to the parent with `updateLastInput=false`. CLI and TUI return only the final assistant round. Limits, cancellation, missing completion, and failures return an error plus available partial findings; failed children are not marked completed.
 * **Custom Commands (`internal/commands`)**: Load `*.md` recursively from `~/.config/affer/commands/` (`user:`) and `.affer/commands/` (`project:`), joining subdirs with `:`. Expand `$ARGUMENTS` and `$NAME` using literal replacement (no regex `$&`/`$1` expansion). Expand `@file` only within project root. Expand `` !`cmd` `` lines with optional `confirmShell` gate, 30s timeout, concurrent stdout+stderr draining, and OS-appropriate shell (`bash.exe` on Windows).
 
 ---
@@ -281,15 +286,15 @@ Implement all 15 built-in tools with exact names and JSON Schemas:
 
 | Tool | Key Parameters | Required Behavior & Safeguards |
 |---|---|---|
-| `read` | `path`, `offset` (1-based), `limit` (1..2000) | 250 KB UTF-8-boundary cap, 2000-char line cap, binary detection, image MIME sniff hint, similar-file suggestions on ENOENT, records `lastReadMtime` per session |
+| `read` | `path`, `offset` (1-based), `limit` (1..2000) | 10 KiB content pages plus explicit total-line/next-offset metadata, kept below the provider replay cap; offsets across the whole file, 2000-byte line cap, binary detection, image MIME sniff hint, similar-file suggestions on ENOENT, records `lastReadMtime` per session |
 | `write` | `path`, `content` | `mkdir -p`, `0644`, refuses identical content, pre/post checkpoint snapshots, updates `lastReadMtime`, appends LSP `<file_diagnostics>` |
-| `edit` | `path`, `oldText`/`old_string`, `newText`/`new_string`, `replaceAll`/`replace_all` | Empty `oldText` creates new file; enforces stale-read `mtime` guard; normalizes & preserves CRLF; requires unique match unless `replaceAll`; literal replacement; unified diff + checkpoint + LSP diagnostics |
+| `edit` | `path`, `oldText`/`old_string`, `newText`/`new_string`, `replaceAll`/`replace_all` | Empty `oldText` creates new file; enforces stale-read `mtime` guard; matches LF/CRLF equivalently and preserves unaffected line endings; requires unique match unless `replaceAll`; literal replacement; unified diff + checkpoint + LSP diagnostics |
 | `patch` | `patch_text` (alias `patch`) | Multi-file `*** Begin Patch` / `*** End Patch` (`Update File`, `Add File`, `Delete File`, `Move to`); all-or-nothing in-memory validation; fuzz `0..2`; **preserves CRLF**; snapshots pre-existing `Move to` destination; checkpoints + LSP |
-| `bash` | `command`, `timeout`/`timeout_ms`, `run_in_background`, `description` | Default 120s / max 600s timeout; 30,000-char middle truncation; persists `cd` cwd across commands; banned commands (`curl`, `wget`, `nc`, etc.) scanned across wrappers (`sudo`/`env`/`xargs`/`timeout`), `bash -c`, subshells (`$(...)`, backticks, `<(...)`), and Windows `.exe`/backslash paths; **kills entire process group on timeout** and bounds reader drain so detached children cannot hang; background mode stores up to 256 KB ring buffer with 5m post-exit retention |
+| `bash` | `command`, `timeout`/`timeout_ms`, `run_in_background`, `description` | Default 120s / max 600s timeout; 30,000-byte middle truncation; persists `cd` cwd across commands; banned commands (`curl`, `wget`, `nc`, etc.) scanned across wrappers (`sudo`/`env`/`xargs`/`timeout`), `bash -c`, subshells (`$(...)`, backticks, `<(...)`), and Windows `.exe`/backslash paths; **kills entire process group on timeout** and bounds reader drain so detached children cannot hang; background mode stores up to 256 KB ring buffer with 5m post-exit retention |
 | `bash_output` | `shell_id` | Returns incremental unread stdout/stderr + running/exited status |
 | `kill_shell` | `shell_id` | Terminates background process group and removes entry |
-| `glob` | `pattern`, `path` | Pruned directory walk (skips `.git`, `node_modules`, `dist`, `build`, dotfiles except `.github`), 100-result cap |
-| `grep` | `pattern`, `path`, `include`, `literal`, `case_insensitive`, `output_mode` (`content`\|`files`\|`count`), `head_limit` | Supports `(?i)` prefix, binary skip, 400-char line cap, **handles single-file `path` directly** (not just directories) |
+| `glob` | `pattern`, `path` | Git-aware enumeration with a pruned-walk fallback (skips `.git`, `node_modules`, `dist`, `build`, dotfiles except `.github`), 100-result cap |
+| `grep` | `pattern`, `path`, `include`, `literal`, `case_insensitive`, `output_mode` (`content`\|`files`\|`count`), `head_limit` | Respects Git ignore rules; counts all matching lines independently of `head_limit`; reports shown/total counts; supports `(?i)`, binary skip, 400-byte line cap, **handles single-file `path` directly** (not just directories) |
 | `ls` | `path`, `ignore` | Tree renderer (`├──` / `└──`), 1000-entry cap, max depth 8 |
 | `fetch` | `url`, `format` (`markdown`\|`text`\|`html`), `timeout_s` (1..120) | HTTP/HTTPS only, `User-Agent: affer/0.2.0`, streaming 5 MB cap (cancels body early), HTML→Markdown converter, 15m 64-entry LRU cache |
 | `todo` | `todos: [{content, status, activeForm?}]` | Full replace, validates at most one `in_progress` item, persists to `sessions.todos_json` |
@@ -320,7 +325,7 @@ Evaluate in strict priority order:
 ### 10.1 MCP Client
 * Transports: `stdio` (newline-delimited JSON-RPC 2.0 over stdin/stdout with background stderr tail drainer capped at 32 KB) and `http`/`sse` (POST JSON-RPC 2.0 with `Accept: application/json, text/event-stream`, tracking `Mcp-Session-Id` header, and parsing either JSON or SSE `data:` responses).
 * Concurrent `ConnectAll` with per-server init budget (`AFFER_MCP_INIT_BUDGET`, default `1500ms`), `initialize` (`protocolVersion: "2024-11-05"`), `notifications/initialized`, `tools/list`, and optional `prompts/list` (`AFFER_MCP_PROMPTS=1`).
-* Expose tools as `mcp__<server>__<tool>` with 300s call timeout and 30,000-char middle truncation.
+* Expose tools as `mcp__<server>__<tool>` with 300s call timeout and 30,000-byte middle truncation.
 * `Close()` MUST reject all in-flight pending RPC promises immediately before killing the child process.
 
 ### 10.2 LSP Client

@@ -3,17 +3,22 @@ package tools
 import (
 	"bytes"
 	"fmt"
+	"github.com/affer-dev/affer/internal/schema"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/affer-dev/affer/internal/paths"
 )
 
 const (
-	maxReadBytes = 250 * 1024
-	maxLineChars = 2000
-	diffCtxLines = 80 // capped unified diff preview lines
+	maxReadBytes = MaxOutputBytes - 512 // reserve space for pagination metadata
+	// Keep a complete read page below the providers' 12,000-character replay
+	// cap, so its next offset cannot skip content removed by wire truncation.
+	maxReadPageBytes = 10 * 1024
+	maxLineChars     = 2000
+	diffCtxLines     = 80 // capped unified diff preview lines
 )
 
 // lastReadMtimes guards edit against stale reads (path → mtime ns, per Context).
@@ -22,7 +27,7 @@ func (c *Context) noteRead(path string, mtime int64) {
 	if c == nil {
 		return
 	}
-	key := filepath.Clean(path)
+	key := paths.CanonicalPath(path)
 	c.mtimesMu.Lock()
 	defer c.mtimesMu.Unlock()
 	if c.mtimes == nil {
@@ -35,7 +40,7 @@ func (c *Context) lastReadMtime(path string) (int64, bool) {
 	if c == nil {
 		return 0, false
 	}
-	key := filepath.Clean(path)
+	key := paths.CanonicalPath(path)
 	c.mtimesMu.Lock()
 	defer c.mtimesMu.Unlock()
 	if c.mtimes == nil {
@@ -48,15 +53,24 @@ func (c *Context) lastReadMtime(path string) (int64, bool) {
 func registerRead(r *Registry) {
 	r.add(Def{
 		Name: "read",
-		Description: "Read a text file with 1-based offset and limit (max 2000 lines). " +
-			"Handles a 250KB cap, long-line cap, and binary detection; suggests similar files on miss.",
+		Description: "Read a text file before editing it. Paths are absolute or project-relative. " +
+			"offset is a 1-based line number; limit defaults to 2000 lines. Pages hold up to 10 KiB plus metadata. " +
+			"When more lines remain, the result reports the next offset; call read again with that offset. " +
+			"Lines longer than 2000 bytes are explicitly marked as truncated. Binary files are refused.",
 		Params: objSchema(map[string]any{
-			"path":   strP("File path (absolute or project-relative)"),
-			"offset": map[string]any{"type": "integer", "description": "1-based start line"},
-			"limit":  map[string]any{"type": "integer", "description": "number of lines (1..2000)"},
+			"encoding": strP("auto (default), utf-8, utf-16le, utf-16be, windows-1252, or gbk"),
+			"path":     strP("File path (absolute or project-relative)"),
+			"offset":   map[string]any{"type": "integer", "description": "1-based start line"},
+			"limit":    map[string]any{"type": "integer", "description": "number of lines (1..2000)"},
 		}, "path"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
+		if err := ctx.CheckWorkspace(p); err != nil && !IsToolOutputFile(p) {
+			return Result{IsErr: true, Output: err.Error()}
+		}
+		if ctx.CanReadPath != nil && !ctx.CanReadPath(p) {
+			return Result{IsErr: true, Output: "read access denied: " + p}
+		}
 		if ctx.OnFileTouch != nil {
 			ctx.OnFileTouch(p)
 		}
@@ -72,19 +86,22 @@ func registerRead(r *Registry) {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		if kind := imageKind(data); kind != "" {
+			if ctx.SupportsImages && len(data) <= 10*1024*1024 {
+				mime := "image/" + strings.ToLower(kind)
+				if kind == "JPEG" {
+					mime = "image/jpeg"
+				}
+				return Result{Output: fmt.Sprintf("Image %s (%s, %d bytes) attached for visual inspection.", p, kind, len(data)),
+					Attachments: []schema.AttachmentData{{Path: p, Mime: mime}}}
+			}
 			return Result{IsErr: true, Output: fmt.Sprintf("%s appears to be a binary %s image (%d bytes); refusing to render as text", p, kind, len(data))}
 		}
-		if !utf8.Valid(data) || isBinary(data) {
-			return Result{IsErr: true, Output: fmt.Sprintf("%s appears to be binary (%d bytes); refusing to render", p, len(data))}
+		decoded, format, err := decodeFileText(data, argStr(args, "encoding"))
+		if err != nil {
+			return Result{IsErr: true, Output: p + ": " + err.Error()}
 		}
-		if len(data) > maxReadBytes {
-			n := maxReadBytes
-			for n > 0 && !utf8.RuneStart(data[n]) {
-				n--
-			}
-			data = data[:n]
-		}
-		text := strings.ReplaceAll(string(data), "\r\n", "\n")
+		ctx.noteEncoding(p, format.name)
+		text := strings.ReplaceAll(decoded, "\r\n", "\n")
 		lines := strings.Split(text, "\n")
 		offset := 1
 		if v, ok := argInt(args, "offset"); ok && v > 0 {
@@ -102,12 +119,25 @@ func registerRead(r *Registry) {
 			end = len(lines)
 		}
 		var b strings.Builder
+		next := offset - 1
 		for i := offset - 1; i < end; i++ {
 			line := lines[i]
 			if len(line) > maxLineChars {
 				line = utf8Prefix(line, maxLineChars) + "…[line truncated]"
 			}
-			fmt.Fprintf(&b, "%6d\t%s\n", i+1, line)
+			rendered := fmt.Sprintf("%6d\t%s\n", i+1, line)
+			if b.Len()+len(rendered) > maxReadPageBytes {
+				break
+			}
+			b.WriteString(rendered)
+			next = i + 1
+		}
+		if next < len(lines) {
+			fmt.Fprintf(&b, "[Showing lines %d-%d of %d; more content remains. Continue with read offset=%d.]\n",
+				offset, next, len(lines), next+1)
+		}
+		if format.name != "utf-8" && format.name != "utf8" {
+			fmt.Fprintf(&b, "[Decoded as %s; edits preserve this encoding.]\n", format.name)
 		}
 		ctx.noteRead(p, info.ModTime().UnixNano())
 		return Result{Output: b.String()}
@@ -199,17 +229,31 @@ func staleReadError(c *Context, path string) string {
 
 func registerWrite(r *Registry) {
 	r.add(Def{
-		Name:        "write",
-		Description: "Create or overwrite a file (mkdir -p, mode 0644). Refuses identical content. Existing files must have been read first.",
+		Name: "write",
+		Description: "Create a new file with its complete content, creating parent directories as needed. " +
+			"For a small change to an existing file, prefer edit or patch. Overwriting an existing file requires a prior read " +
+			"in this session and fails if it changed on disk; re-read before retrying a stale-read error.",
 		Params: objSchema(map[string]any{
 			"path":    strP("File path"),
 			"content": strP("Full file content"),
 		}, "path", "content"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
+		if err := ctx.CheckWorkspace(p); err != nil {
+			return Result{IsErr: true, Output: err.Error()}
+		}
 		content := argStr(args, "content")
+		encoded := []byte(content)
 		if old, err := os.ReadFile(p); err == nil {
-			if string(old) == content {
+			_, format, err := decodeFileText(old, ctx.fileEncoding(p))
+			if err != nil {
+				return Result{IsErr: true, Output: err.Error()}
+			}
+			encoded, err = format.encode(content)
+			if err != nil {
+				return Result{IsErr: true, Output: err.Error()}
+			}
+			if bytes.Equal(old, encoded) {
 				return Result{IsErr: true, Output: "refusing to write: content identical to disk"}
 			}
 			if msg := staleReadError(ctx, p); msg != "" {
@@ -220,7 +264,7 @@ func registerWrite(r *Registry) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(p, encoded, 0o644); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		if info, err := os.Stat(p); err == nil {
@@ -229,7 +273,7 @@ func registerWrite(r *Registry) {
 		if ctx.OnFileWrite != nil {
 			ctx.OnFileWrite(ctx.SessionID, p)
 		}
-		return Result{Output: fmt.Sprintf("wrote %d bytes to %s", len(content), p)}
+		return Result{Output: fmt.Sprintf("wrote %d bytes to %s", len(encoded), p)}
 	})
 }
 
@@ -246,8 +290,11 @@ func normalizeCRLF(s string) string {
 func registerEdit(r *Registry) {
 	r.add(Def{
 		Name: "edit",
-		Description: "Replace text in a file. Empty oldText creates a new file. " +
-			"Requires the file to have been read first (stale-read guard) and a unique match unless replaceAll.",
+		Description: "Replace an exact text span in a file that was read in this session. " +
+			"Copy oldText without read's line-number prefixes; include enough context for one unique match. " +
+			"LF and CRLF match equivalently while surrounding line endings are preserved. " +
+			"replaceAll intentionally replaces every occurrence. If matching fails or the file changed, re-read and correct oldText. " +
+			"Empty oldText creates a new file and never overwrites an existing file.",
 		Params: objSchema(map[string]any{
 			"path":       strP("File path"),
 			"oldText":    strP("Text to replace (aliases: old_string). Empty creates a new file."),
@@ -256,6 +303,9 @@ func registerEdit(r *Registry) {
 		}, "path"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
+		if err := ctx.CheckWorkspace(p); err != nil {
+			return Result{IsErr: true, Output: err.Error()}
+		}
 		oldText := argStr(args, "oldText", "old_string")
 		newText := argStr(args, "newText", "new_string")
 		replaceAll := argBool(args, "replaceAll", "replace_all")
@@ -267,7 +317,10 @@ func registerEdit(r *Registry) {
 			}
 			disk = nil
 		}
-		orig := string(disk)
+		orig, format, decodeErr := decodeFileText(disk, ctx.fileEncoding(p))
+		if decodeErr != nil && disk != nil {
+			return Result{IsErr: true, Output: decodeErr.Error()}
+		}
 
 		// Stale-read guard: existing files must have been read/written this session
 		// with an mtime matching what we last observed.
@@ -284,36 +337,38 @@ func registerEdit(r *Registry) {
 			}
 			updated = newText
 		} else {
-			// Match tolerating LF-vs-CRLF and convert replacement per edit.
-			needle := oldText
-			repl := newText
-			if detectCRLF(orig) {
-				if !detectCRLF(needle) {
-					needle = normalizeCRLF(oldText)
-				}
-				if !detectCRLF(repl) {
-					repl = normalizeCRLF(newText)
-				}
-			}
-			count := strings.Count(orig, needle)
+			matches := textMatches(orig, oldText)
+			count := len(matches)
 			if count == 0 {
-				return Result{IsErr: true, Output: "oldText not found in " + p}
+				return Result{IsErr: true, Output: "oldText not found in " + p +
+					"; re-read the target lines and copy the exact text without line-number prefixes (LF/CRLF differences are already tolerated)" + closestContext(orig, oldText)}
 			}
 			if count > 1 && !replaceAll {
 				return Result{IsErr: true, Output: fmt.Sprintf("oldText matches %d times; pass replaceAll to replace every occurrence", count)}
 			}
-			if replaceAll {
-				updated = strings.ReplaceAll(orig, needle, repl)
-			} else {
-				updated = strings.Replace(orig, needle, repl, 1)
+			if !replaceAll {
+				matches = matches[:1]
 			}
+			var b strings.Builder
+			cursor := 0
+			for _, m := range matches {
+				b.WriteString(orig[cursor:m.start])
+				b.WriteString(replacementEndings(orig, m.start, m.end, newText))
+				cursor = m.end
+			}
+			b.WriteString(orig[cursor:])
+			updated = b.String()
 		}
 
+		encoded, encodeErr := format.encode(updated)
+		if encodeErr != nil {
+			return Result{IsErr: true, Output: encodeErr.Error()}
+		}
 		ctx.snapshotBefore(p)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
-		if err := os.WriteFile(p, []byte(updated), 0o644); err != nil {
+		if err := os.WriteFile(p, encoded, 0o644); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		if info, err := os.Stat(p); err == nil {
@@ -323,9 +378,6 @@ func registerEdit(r *Registry) {
 			ctx.OnFileWrite(ctx.SessionID, p)
 		}
 		diff := unifiedDiff(orig, updated, p)
-		if len(strings.Split(diff, "\n")) > diffCtxLines {
-			diff = truncDiff(diff)
-		}
 		return Result{Output: "edited " + p + "\n" + diff}
 	})
 }

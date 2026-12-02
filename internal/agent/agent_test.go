@@ -106,10 +106,10 @@ func findEvent(evs []schema.AgentEvent, typ string) *schema.AgentEvent {
 }
 
 type testEnv struct {
-	dir    string
-	st     *store.Store
-	fp     *fakeProvider
-	ag     *Agent
+	dir string
+	st  *store.Store
+	fp  *fakeProvider
+	ag  *Agent
 }
 
 func newEnv(t *testing.T) (*testEnv, string) {
@@ -221,10 +221,18 @@ func TestToolRoundFeedsResultsBack(t *testing.T) {
 
 func TestParallelReadBatchConcurrent(t *testing.T) {
 	env, _ := newEnv(t)
-	taskSleep := 250 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
 	env.ag.opts.Task = func(desc, prompt, agentName string) (string, error) {
-		time.Sleep(taskSleep)
-		return "done " + desc, nil
+		started <- struct{}{}
+		select {
+		case <-release:
+			return "done " + desc, nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
 	env.fp.scripts = [][]schema.AiEvent{
 		{
@@ -234,13 +242,23 @@ func TestParallelReadBatchConcurrent(t *testing.T) {
 		},
 		textScript("ok"),
 	}
-	ch, _ := env.ag.RunSession(context.Background(), "s1", "go", nil)
-	start := time.Now()
+	ch, err := env.ag.RunSession(ctx, "s1", "go", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both callbacks must enter before either is allowed to finish.
+	concurrent := true
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			concurrent = false
+		}
+	}
+	close(release)
 	evs := drain(t, ch)
-	elapsed := time.Since(start)
-
-	if elapsed >= 2*taskSleep {
-		t.Fatalf("tasks ran sequentially: %v elapsed", elapsed)
+	if !concurrent {
+		t.Fatal("both tasks must start before either finishes")
 	}
 	results := 0
 	for _, e := range evs {
@@ -276,6 +294,43 @@ func TestPermissionDenial(t *testing.T) {
 	done := findEvent(evs, "complete")
 	if done == nil || done.Reason != schema.CompletionReason("permission_denied") {
 		t.Fatalf("expected permission_denied, got %+v", done)
+	}
+}
+
+func TestOutsideWorkspaceApprovalReachesOnlyCurrentCall(t *testing.T) {
+	env, root := newEnv(t)
+	outside := t.TempDir()
+	approved := filepath.Join(outside, "approved.txt")
+	denied := filepath.Join(outside, "denied.txt")
+	asks := 0
+	perm := &permissions.Engine{Cfg: permissions.Config{Root: root, Mode: permissions.ModeAcceptEdits}}
+	perm.AskFn = func(permissions.ToolCall, string) (permissions.Tier, error) {
+		asks++
+		if asks == 1 {
+			return permissions.TierAllowOnce, nil
+		}
+		return permissions.TierDeny, nil
+	}
+	env.ag.opts.Perm = perm
+	for i, path := range []string{approved, denied} {
+		env.fp.scripts = append(env.fp.scripts, []schema.AiEvent{
+			{Type: "tool_call", CallID: fmt.Sprintf("write-%d", i), Tool: "write", Args: map[string]any{"path": path, "content": "approved"}},
+			{Type: "end", StopReason: schema.StopToolUse},
+		})
+	}
+	stream, err := env.ag.RunSession(context.Background(), "s1", "write the selected files", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(t, stream)
+	if data, err := os.ReadFile(approved); err != nil || string(data) != "approved" {
+		t.Fatalf("approved call did not reach the filesystem: %q, %v", data, err)
+	}
+	if _, err := os.Stat(denied); !os.IsNotExist(err) {
+		t.Fatalf("denied sibling path was created: %v", err)
+	}
+	if asks != 2 || len(perm.AdditionalDirsList()) != 0 {
+		t.Fatalf("approval leaked: asks=%d directories=%v", asks, perm.AdditionalDirsList())
 	}
 }
 
@@ -374,9 +429,10 @@ func TestAutoCompactAtThreshold(t *testing.T) {
 	if sess.LastInputTokens != compact.EstimateTokens("compact summary text") {
 		t.Fatalf("last_input_tokens = %d, want %d", sess.LastInputTokens, compact.EstimateTokens("compact summary text"))
 	}
-	// Round usage (900) + summarizer usage (900, updateLastInput=false).
-	if sess.PromptTokens != 1800 {
-		t.Fatalf("prompt tokens = %d, want 1800 (round + summarizer usage recorded)", sess.PromptTokens)
+	// This summarizer returns no usage record; do not record the main
+	// round again as if it were a separate summarizer call.
+	if sess.PromptTokens != 900 {
+		t.Fatalf("prompt tokens = %d, want 900 (main round recorded once)", sess.PromptTokens)
 	}
 }
 
