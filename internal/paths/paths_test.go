@@ -87,11 +87,23 @@ func TestFindProjectRootAbsFallback(t *testing.T) {
 
 func canonicalMissingForTest(t *testing.T, path string) string {
 	t.Helper()
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return filepath.Clean(path)
+	var tail []string
+	cur := filepath.Clean(path)
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(path)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
-	return filepath.Join(parent, filepath.Base(path))
 }
 
 func TestCanonicalPathResolvesDanglingLinks(t *testing.T) {
