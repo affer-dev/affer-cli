@@ -68,14 +68,14 @@ type RunFlags struct {
 }
 
 // parseRunFlags parses `affer run` arguments. Unknown flags are usage errors.
-func parseRunFlags(args []string) (*RunFlags, int) {
+func parseRunFlags(args []string, stdout, stderr io.Writer) (*RunFlags, int) {
 	f := &RunFlags{OutputFormat: "text", InputFormat: "text"}
 	var positional []string
 	bad := func(format string, a any) int {
 		if a == nil {
-			fmt.Fprintln(os.Stderr, "affer run: "+format)
+			fmt.Fprintln(stderr, "affer run: "+format)
 		} else {
-			fmt.Fprintf(os.Stderr, "affer run: "+format+"\n", a)
+			fmt.Fprintf(stderr, "affer run: "+format+"\n", a)
 		}
 		return ExitUsage
 	}
@@ -245,7 +245,7 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 			}
 			f.ConfigPath = v
 		case a == "--help" || a == "-h":
-			fmt.Fprint(os.Stdout, "usage: affer run [flags] [prompt]\n")
+			fmt.Fprint(stdout, "usage: affer run [flags] [prompt]\n")
 			return nil, ExitOK
 		case a == "--":
 			positional = append(positional, args[i+1:]...)
@@ -501,7 +501,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}()
 	defer close(done)
 
-	attachments, aerr := tools.ResolveAttachments(root, flags.Prompt, flags.Images, perm.ReadPathAllowed, perm.PathWithinWorkspace)
+	attachments, aerr := tools.ResolveAttachmentsWithOptions(root, flags.Prompt, flags.Images, tools.ResolveAttachmentOptions{CanRead: perm.ReadPathAllowed, AllowOutside: perm.PathWithinWorkspace, BlobDir: filepath.Join(c.effectiveDataDir(cfg), "attachments")})
 	if aerr != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", aerr)
 		return RunResult{SessionID: sessionID}, ExitUsage

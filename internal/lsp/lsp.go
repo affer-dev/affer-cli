@@ -279,10 +279,7 @@ func (c *Conn) storeDiagnostics(params json.RawMessage) {
 		byID = map[string][]Diagnostic{}
 		c.diagByID[c.cfg.Name] = byID
 	}
-	diags := make([]Diagnostic, 0, len(pd.Diagnostics))
-	for _, d := range pd.Diagnostics {
-		diags = append(diags, d)
-	}
+	diags := append([]Diagnostic(nil), pd.Diagnostics...)
 	byID[rel] = diags
 }
 

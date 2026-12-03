@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 )
@@ -42,7 +41,7 @@ func (c *CLI) cmdUpgrade(args []string) int {
 	}
 	fmt.Fprintf(c.out(), "update available: affer %s -> %s\n", Version, latest)
 	fmt.Fprintln(c.out(), "download the new release from https://github.com/affer-dev/affer-cli/releases/latest")
-	return ExitError
+	return ExitOK
 }
 
 // githubAPIBase is the GitHub API root; a variable so tests can point it at a
@@ -200,5 +199,3 @@ func atoi(s string) int {
 	}
 	return n
 }
-
-var _ = os.Getenv

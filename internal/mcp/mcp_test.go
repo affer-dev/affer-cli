@@ -29,19 +29,6 @@ func pythonBinary() string {
 	return "python3"
 }
 
-// fakeMCPBinary wraps mockmcp.Serve as a stdio server script.
-func fakeMCPBinary(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "mockmcp.go")
-	os.WriteFile(bin, []byte(`//go:build ignore
-`), 0o644)
-	// We can't `go run` a separate module easily; use a shell wrapper around
-	// a tiny python-free stdio echo server instead — simplest: build a helper
-	// binary from the test itself via os.Exec? Use a prebuilt script.
-	return bin
-}
-
 // stdioServerFixture writes a self-contained python stdio MCP fixture.
 func stdioServerFixture(t *testing.T) string {
 	t.Helper()

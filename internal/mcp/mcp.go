@@ -619,13 +619,6 @@ func (c *Conn) write(ctx context.Context, reqID int64, body []byte, expectReply 
 	}
 	return c.httpWrite(ctx, reqID, body, expectReply)
 }
-
-func (c *Conn) notify(method string, params any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), cancelNoticeTimeout)
-	defer cancel()
-	return c.notifyContext(ctx, method, params)
-}
-
 func (c *Conn) notifyContext(ctx context.Context, method string, params any) error {
 	req := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
 	body, _ := json.Marshal(req)

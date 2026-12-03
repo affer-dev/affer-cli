@@ -43,7 +43,7 @@ func TestAppendAndTailOffsetSkipsPartialLine(t *testing.T) {
 		t.Fatalf("unexpected nextOrd=%d off1=%d", nextOrd, off1)
 	}
 
-	nextOrd, off2, err := AppendRecord(p, nextOrd, TypeTurnContext, TurnContextPayload{
+	_, off2, err := AppendRecord(p, nextOrd, TypeTurnContext, TurnContextPayload{
 		TurnID:    "turn_1",
 		UserInput: "hello",
 		Model:     "gemini-2.5-flash",

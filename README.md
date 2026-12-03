@@ -12,9 +12,9 @@
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![Single Static Binary](https://img.shields.io/badge/CGO-0%20(SQLite%20WAL)-9ECE6A?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/go.mod)
 [![Themes](https://img.shields.io/badge/Themes-4%20Built--in-D97757?style=flat-square)](#themes)
-[![License: MIT](https://img.shields.io/badge/License-MIT-7AA2F7?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-7AA2F7?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/LICENSE)
 
-[Quick Start](#quick-start) · [Interactive TUI](#interactive-tui) · [Split-Pane Diff](#split-pane-diff-viewer) · [Self-Improvement (RSI)](#recursive-self-improvement-rsi) · [CLI Reference](#cli-reference) · [Architecture](#architecture)
+[Quick Start](#quick-start) · [Interactive TUI](#interactive-tui) · [Split-Pane Diff](#split-pane-diff-viewer) · [Self-Improvement (RSI)](#recursive-self-improvement-rsi) · [CLI Reference](#cli-reference) · [Architecture](#architecture) · [Security](SECURITY.md)
 
 </div>
 
@@ -55,7 +55,7 @@ Verify the `affer` command is installed:
 affer --version
 ```
 
-Prebuilt targets bundled in `@affer-dev/cli`: `win32-x64` (Windows x64), `linux-x64`, `linux-arm64`, `darwin-x64` (macOS Intel), and `darwin-arm64` (macOS Apple Silicon).
+Prebuilt targets bundled in `@affer-dev/cli`: `win32-x64` (Windows x64), `win32-arm64` (Windows ARM64), `linux-x64`, `linux-arm64`, `darwin-x64` (macOS Intel), and `darwin-arm64` (macOS Apple Silicon).
 
 ### Install from Source (Go 1.27+)
 
@@ -199,13 +199,24 @@ affer rsi loop --from-sim
 | `affer models` | List catalog models & provider availability |
 | `affer auth <login\|logout\|status\|list>` | Manage provider credentials (`anthropic`, `openai`, `gemini`, `groq`, `deepseek`, `openrouter`, `ollama`) |
 | `affer config <list\|show\|get\|set>` | Inspect or edit JSONC configuration (`~/.config/affer/affer.json` & project `affer.json`) |
-| `affer mcp <list\|add\|remove\|serve-proxy>` | Configure stdio / Streamable HTTP MCP servers |
+| `affer mcp <list\|add\|remove\|get\|serve-proxy>` | Configure stdio / Streamable HTTP MCP servers |
 | `affer trust` / `affer untrust` | Trust or revoke project `affer.json` in the current folder |
 | `affer telemetry <action>` | Inspect/toggle telemetry (`status`, `enable`, `disable`, `stats`, `rsi`, `inspect`, `clear`, `flush`) |
 | `affer serve [--port 3457]` | Start local REST + NDJSON streaming HTTP API |
 | `affer doctor` / `affer upgrade` / `affer completion` | Environment checks, release updates, & shell completions (`bash`, `zsh`, `fish`) |
 
 ---
+
+
+## Security & Permission Model
+
+`affer` can edit files and execute shell commands. Keep the default permission mode for normal use; use `acceptEdits` or `bypassPermissions` only in trusted workspaces. The CLI flags `--allowed-tools` and `--disallowed-tools` adjust permission rules for a run: `--allowed-tools` is an allow rule, not a hard whitelist of every tool exposed to the model. Subagent definitions may additionally use a hard exposure filter for their own tool surface.
+
+Project `affer.json` files are untrusted until explicitly approved with `affer trust`. Untrusted project configuration cannot enable hooks, custom shells, MCP/LSP servers, provider redirects, telemetry endpoints, or looser permission rules. Trusting a project means accepting executable configuration in that project: hooks and MCP/LSP servers can run local programs. affer filters credential-shaped variables from subprocess environments by default, but explicitly configured server/hook environment variables are still passed as configured.
+
+Provider keys are resolved from environment variables, then the owner-only `auth.json`, then plaintext config keys (with warnings where applicable). Configuration and credential files are created owner-only (`0600`).
+
+For vulnerability reports, see [SECURITY.md](SECURITY.md).
 
 ## Themes
 
@@ -219,6 +230,17 @@ Switch themes live with `/theme <name>` or `Ctrl+T`:
 Also respects `NO_COLOR`.
 
 ---
+
+
+## Release Verification
+
+Release workflows cross-compile the npm binaries, smoke-test the Linux binary, publish `SHA256SUMS.txt`, and publish a `provenance.json` manifest containing the package version, commit, workflow run, target names, and byte sizes. After downloading a release asset, verify it with:
+
+```bash
+sha256sum --check SHA256SUMS.txt
+```
+
+Reproducible end-to-end byte-for-byte builds are not yet guaranteed across platforms/toolchains, but every distributed binary has a checksum and machine-readable build provenance.
 
 ## Architecture
 

@@ -1601,7 +1601,7 @@ func (m *model) renderModalBox() string {
 					lblStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))
 					dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))
 
-					lblText := it.Label
+					var lblText string
 					if it.Sublabel != "" {
 						// Render sublabel dimmed.
 						availLbl := max(4, leftMax-ansi.StringWidth(it.Prefix))

@@ -1950,6 +1950,18 @@ func (a *App) expandCustomCommand(ctx context.Context, cmd commands.Command, arg
 	})
 }
 
+func (a *App) trackEphemeralAttachment(path string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.ephemeral || a.sessionID == "" {
+		return
+	}
+	if a.clipboardEphemeral == nil {
+		a.clipboardEphemeral = make(map[string][]string)
+	}
+	a.clipboardEphemeral[a.sessionID] = append(a.clipboardEphemeral[a.sessionID], path)
+}
+
 func (a *App) resolveAttachments(prompt string) ([]schema.AttachmentData, error) {
 	var canRead func(string) bool
 	if a.permEngine != nil {
@@ -1965,5 +1977,9 @@ func (a *App) resolveAttachments(prompt string) ([]schema.AttachmentData, error)
 		rel, err := filepath.Rel(paths.CanonicalPath(attachmentsDir), paths.CanonicalPath(path))
 		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 	}
-	return tools.ResolveAttachments(a.Root, prompt, nil, canRead, allowOutside)
+	blobDir := ""
+	if a.dataDir != "" {
+		blobDir = filepath.Join(a.dataDir, "attachments")
+	}
+	return tools.ResolveAttachmentsWithOptions(a.Root, prompt, nil, tools.ResolveAttachmentOptions{CanRead: canRead, AllowOutside: allowOutside, BlobDir: blobDir, TrackBlob: a.trackEphemeralAttachment})
 }

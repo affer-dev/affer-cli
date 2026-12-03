@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Build all npm binaries
+        run: npm run build:npm
+      - name: Generate checksums and provenance manifest
+        run: |
+          set -euo pipefail
+          mkdir -p release-artifacts
+          (cd dist && sha256sum */affer* | sed 's#  #  dist/#' > ../release-artifacts/SHA256SUMS.txt)
+          node - <<'NODE'
+          const fs = require('fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const files = [];
+          for (const target of fs.readdirSync('dist')) {
+            const name = target.startsWith('win32') ? 'affer.exe' : 'affer';
+            const p = `dist/${target}/${name}`;
+            if (fs.existsSync(p)) files.push({ target, path: p, bytes: fs.statSync(p).size });
+          }
+          fs.writeFileSync('release-artifacts/provenance.json', JSON.stringify({
+            package: pkg.name,
+            version: pkg.version,
+            commit: process.env.GITHUB_SHA,
+            workflow: process.env.GITHUB_WORKFLOW,
+            runId: process.env.GITHUB_RUN_ID,
+            files,
+          }, null, 2) + '\n');
+          NODE
+      - name: Smoke test linux binary
+        run: ./dist/linux-x64/affer --version
+      - name: Package npm tarball
+        run: npm pack
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-artifacts/SHA256SUMS.txt
+            release-artifacts/provenance.json
+            affer-dev-cli-*.tgz
+      - name: Publish npm package
+        # Set the repository variable NPM_PUBLISH=true and secret NPM_TOKEN to publish.
+        if: vars.NPM_PUBLISH == 'true'
+        run: npm publish affer-dev-cli-*.tgz --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

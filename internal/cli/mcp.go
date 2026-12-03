@@ -426,8 +426,6 @@ func valueEnd(src string, n *schema.Node) (int, bool) {
 	}
 }
 
-func _bool(i int, src string, start int) (int, bool) { return i, true }
-
 // mcpConfigPath picks the file mutated by mcp add/remove: the extra
 // --config layer when given, else the global affer.json.
 func (c *CLI) mcpConfigPath() string {

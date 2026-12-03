@@ -479,7 +479,7 @@ func TestToolsTier3Fixes(t *testing.T) {
 	}
 
 	// 9. MSYS / Git-Bash path normalization and ls file/missing errors.
-	if got := normalizeMSYSDrive(`/c/Users/arkyyf/Documents`); got != `C:\Users\arkyyf\Documents` {
+	if got := normalizeMSYSDrive(`/c/Users/devuser/Documents`); got != `C:\Users\devuser\Documents` {
 		t.Fatalf("normalizeMSYSDrive(/c/...) = %q", got)
 	}
 	if got := normalizeMSYSDrive(`/d`); got != `D:\` {

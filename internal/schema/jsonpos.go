@@ -10,16 +10,16 @@ import (
 
 // Node is a JSONC AST node with 1-based source positions.
 type Node struct {
-	Kind  NodeKind
-	Line  int
-	Col   int
-	Str   string      // string / number raw / bool raw
-	Num   float64
-	Bool  bool
-	Keys  []string          // object keys in order
+	Kind   NodeKind
+	Line   int
+	Col    int
+	Str    string // string / number raw / bool raw
+	Num    float64
+	Bool   bool
+	Keys   []string         // object keys in order
 	KeyPos map[string]Pos   // key positions
-	Items []*Node           // array items
-	Props map[string]*Node  // object values
+	Items  []*Node          // array items
+	Props  map[string]*Node // object values
 }
 
 // NodeKind enumerates AST node kinds.
@@ -50,9 +50,7 @@ func (e *ParseError) Error() string {
 // ParseJSONC parses JSONC (BOM, // and /* */ comments, trailing commas)
 // into a Node tree with exact positions.
 func ParseJSONC(src string) (*Node, error) {
-	if strings.HasPrefix(src, "\uFEFF") {
-		src = strings.TrimPrefix(src, "\uFEFF")
-	}
+	src = strings.TrimPrefix(src, "\uFEFF")
 	p := &jsoncParser{src: []rune(src), line: 1, col: 1}
 	if err := p.skipWS(); err != nil {
 		return nil, err

@@ -135,3 +135,14 @@ func TestResolveKeyEnvNameNormalization(t *testing.T) {
 		t.Errorf("got %+v, want AFFER_CORP_RELAY_API_KEY", r)
 	}
 }
+
+func TestResolveKeyReportsMalformedAuthStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(path, []byte(`{"broken":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := ResolveKey("anthropic", NewDefault(), nil, path)
+	if r.Err == nil || r.Key != "" {
+		t.Fatalf("malformed auth store was silently ignored: %+v", r)
+	}
+}

@@ -75,11 +75,6 @@ func (a *App) recordPermMode(mode string) {
 	st.LastPermMode = string(permissions.NormalizeMode(permissions.Mode(mode)))
 	a.saveTUIState(st)
 }
-
-func (a *App) statePath() string {
-	return modelselect.StatePath(a.dataDir)
-}
-
 func (a *App) loadTUIState() tuiState {
 	return modelselect.LoadState(a.dataDir)
 }

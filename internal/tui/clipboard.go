@@ -142,22 +142,9 @@ func saveClipboardImage(dataDir string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	file, err := os.CreateTemp(dir, "clipboard-*.png")
-	if err != nil {
-		return "", err
-	}
-	path := file.Name()
-	if _, err = file.Write(data); err != nil {
-		_ = file.Close()
-		_ = os.Remove(path)
-		return "", err
-	}
-	if err = file.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", err
-	}
-	// Keep the file across runs: persisted conversation attachments reference it.
-	return path, nil
+	// Keep the content-addressed file across runs: persisted conversation
+	// attachments reference it, while identical pastes converge on one blob.
+	return tools.StoreAttachmentBlob(data, "image/png", dir)
 }
 
 type clipboardRunner func(context.Context, int, string, ...string) ([]byte, error)

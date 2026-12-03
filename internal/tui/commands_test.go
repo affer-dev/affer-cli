@@ -418,7 +418,7 @@ func TestRunningBlocksSendingAndShowsInterruptHint(t *testing.T) {
 	m = nextModel.(model)
 	beforeMsgs := len(app.VM.Messages)
 	nextModel, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	m = nextModel.(model)
+	_ = nextModel.(model)
 	if cmd != nil {
 		t.Fatalf("expected nil cmd when sending while running")
 	}

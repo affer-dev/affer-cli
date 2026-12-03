@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/affer-dev/affer/internal/paths"
 )
@@ -323,17 +322,6 @@ func registerWrite(r *Registry) {
 		return Result{Output: fmt.Sprintf("wrote %d bytes to %s", len(encoded), p)}
 	})
 }
-
-// detectCRLF reports whether the file content uses CRLF endings.
-func detectCRLF(content string) bool {
-	return strings.Contains(content, "\r\n")
-}
-
-// normalizeCRLF converts LF line endings in s to CRLF.
-func normalizeCRLF(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
-}
-
 func registerEdit(r *Registry) {
 	r.add(Def{
 		Name: "edit",
@@ -428,11 +416,3 @@ func registerEdit(r *Registry) {
 		return Result{Output: "edited " + p + "\n" + diff}
 	})
 }
-
-func truncDiff(d string) string {
-	lines := strings.Split(d, "\n")
-	return strings.Join(lines[:diffCtxLines], "\n") + fmt.Sprintf("\n[... diff truncated, %d more lines]", len(lines)-diffCtxLines)
-}
-
-// touchedClock is a monotonic helper for tests.
-var touchedClock = time.Now

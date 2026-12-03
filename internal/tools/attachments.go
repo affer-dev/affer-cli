@@ -52,13 +52,32 @@ func AttachmentPaths(text string) []string {
 	return out
 }
 
+// ResolveAttachmentOptions controls attachment permission and immutable storage.
+type ResolveAttachmentOptions struct {
+	CanRead      func(string) bool
+	AllowOutside func(string) bool
+	BlobDir      string
+	// TrackBlob is called when a mutable source image is copied to immutable storage.
+	TrackBlob func(string)
+}
+
 // ResolveAttachments reads only explicitly selected files, bounds their size,
 // and preserves text as text rather than pretending every attachment is an image.
 func ResolveAttachments(root, prompt string, explicit []string, canRead func(string) bool, allowOutside ...func(string) bool) ([]schema.AttachmentData, error) {
-	paths := append(append([]string(nil), explicit...), AttachmentPaths(prompt)...)
+	opts := ResolveAttachmentOptions{CanRead: canRead}
+	if len(allowOutside) > 0 {
+		opts.AllowOutside = allowOutside[0]
+	}
+	return ResolveAttachmentsWithOptions(root, prompt, explicit, opts)
+}
+
+// ResolveAttachmentsWithOptions is ResolveAttachments with explicit immutable-copy storage.
+func ResolveAttachmentsWithOptions(root, prompt string, explicit []string, opts ResolveAttachmentOptions) ([]schema.AttachmentData, error) {
+	canRead := opts.CanRead
+	rawPaths := append(append([]string(nil), explicit...), AttachmentPaths(prompt)...)
 	var out []schema.AttachmentData
 	seen := map[string]bool{}
-	for _, raw := range paths {
+	for _, raw := range rawPaths {
 		path := raw
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(root, path)
@@ -77,11 +96,8 @@ func ResolveAttachments(root, prompt string, explicit []string, canRead func(str
 		}
 		if !explicitlySelected && !pathWithinRoot(root, path) {
 			allowed := false
-			for _, fn := range allowOutside {
-				if fn != nil && fn(path) {
-					allowed = true
-					break
-				}
+			if opts.AllowOutside != nil && opts.AllowOutside(path) {
+				allowed = true
 			}
 			if !allowed {
 				return nil, fmt.Errorf("attachment %q is outside the workspace; pass it explicitly or add its directory", raw)
@@ -117,6 +133,22 @@ func ResolveAttachments(root, prompt string, explicit []string, canRead func(str
 			if kind == "JPEG" {
 				attachment.Mime = "image/jpeg"
 			}
+			blobDir := opts.BlobDir
+			if blobDir == "" {
+				blobDir = filepath.Join(paths.DataDir(), "attachments")
+			}
+			stored := attachmentBlobPath(blobDir, data, attachment.Mime)
+			if filepath.Clean(path) != filepath.Clean(stored) {
+				var err error
+				stored, err = persistAttachmentBlob(data, attachment.Mime, blobDir)
+				if err != nil {
+					return nil, fmt.Errorf("attachment %q: persist immutable copy: %w", raw, err)
+				}
+				if opts.TrackBlob != nil {
+					opts.TrackBlob(stored)
+				}
+			}
+			attachment.Path = stored
 		} else {
 			text, err := DecodeText(data)
 			if err != nil {
@@ -140,7 +172,12 @@ func pathWithinRoot(root, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func persistAttachmentBlob(data []byte, mime string) (string, error) {
+// StoreAttachmentBlob writes image bytes into content-addressed immutable storage.
+func StoreAttachmentBlob(data []byte, mime, blobDir string) (string, error) {
+	return persistAttachmentBlob(data, mime, blobDir)
+}
+
+func attachmentBlobPath(blobDir string, data []byte, mime string) string {
 	sum := sha256.Sum256(data)
 	ext := ".bin"
 	switch mime {
@@ -153,11 +190,18 @@ func persistAttachmentBlob(data []byte, mime string) (string, error) {
 	case "image/webp":
 		ext = ".webp"
 	}
-	dir := filepath.Join(paths.DataDir(), "attachments", "blobs")
+	return filepath.Join(blobDir, fmt.Sprintf("%x%s", sum[:16], ext))
+}
+
+func persistAttachmentBlob(data []byte, mime, blobDir string) (string, error) {
+	dir := blobDir
+	if dir == "" {
+		dir = filepath.Join(paths.DataDir(), "attachments")
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%x%s", sum[:16], ext))
+	path := attachmentBlobPath(dir, data, mime)
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}

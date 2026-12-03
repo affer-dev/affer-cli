@@ -87,7 +87,7 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 			cur = &ops[len(ops)-1]
 		case strings.HasPrefix(ln, "*** Move to: "):
 			if cur == nil {
-				return nil, fmt.Errorf("Move to without a preceding file header")
+				return nil, fmt.Errorf("move-to without a preceding file header")
 			}
 			cur.MoveTo = strings.TrimSpace(strings.TrimPrefix(ln, "*** Move to: "))
 		case ln == "*** End of File":
@@ -183,7 +183,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		switch op.Kind {
 		case "add":
 			if _, err := os.Stat(abs); err == nil {
-				return "", fmt.Errorf("Add File: %s already exists", op.Path)
+				return "", fmt.Errorf("add file: %s already exists", op.Path)
 			}
 			content := op.Content
 			if len(op.Chunks) > 0 {
@@ -199,22 +199,22 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 		case "delete":
 			if msg := staleReadError(ctx, abs); msg != "" {
-				return "", fmt.Errorf("Delete File: %s: %s", op.Path, msg)
+				return "", fmt.Errorf("delete file: %s: %s", op.Path, msg)
 			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
-				return "", fmt.Errorf("Delete File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("delete file: %s: %w", op.Path, err)
 			}
 			origs[abs] = string(data)
 			rawOrigs[abs] = string(data)
 			plan = append(plan, pending{path: abs, delete: true})
 		case "move":
 			if msg := staleReadError(ctx, abs); msg != "" {
-				return "", fmt.Errorf("Move: %s: %s", op.Path, msg)
+				return "", fmt.Errorf("move: %s: %s", op.Path, msg)
 			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
-				return "", fmt.Errorf("Move: %s: %w", op.Path, err)
+				return "", fmt.Errorf("move: %s: %w", op.Path, err)
 			}
 			origs[abs] = string(data)
 			rawOrigs[abs] = string(data)
@@ -223,21 +223,21 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				return "", err
 			}
 			if _, err := os.Stat(dst); err == nil {
-				return "", fmt.Errorf("Move to destination %s already exists", op.MoveTo)
+				return "", fmt.Errorf("move-to destination %s already exists", op.MoveTo)
 			}
 			plan = append(plan, pending{path: dst, content: string(data), write: true, moveSrc: abs})
 		case "update":
 			if msg := staleReadError(ctx, abs); msg != "" {
-				return "", fmt.Errorf("Update File: %s: %s", op.Path, msg)
+				return "", fmt.Errorf("update file: %s: %s", op.Path, msg)
 			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
-				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
 			rawOrigs[abs] = string(data)
 			orig, format, err := decodeFileText(data, ctx.fileEncoding(abs))
 			if err != nil {
-				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
 			origs[abs] = orig
 			// `*** Move to:` may follow an Update header
@@ -248,7 +248,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 					return "", err
 				}
 				if _, err := os.Stat(dst); err == nil {
-					return "", fmt.Errorf("Move to destination %s already exists", op.MoveTo)
+					return "", fmt.Errorf("move-to destination %s already exists", op.MoveTo)
 				}
 				moveSrc = abs
 			}
@@ -308,7 +308,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			encoded, err := format.encode(updated)
 			if err != nil {
-				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
 			if moveSrc != "" {
 				plan = append(plan, pending{path: absPath(ctx, op.MoveTo), content: string(encoded), write: true, moveSrc: abs})

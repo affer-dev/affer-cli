@@ -80,12 +80,6 @@ func (r *ringBuf) readFrom(off int) (string, int) {
 	return string(r.data[off-r.baseOff:]), end
 }
 
-func (r *ringBuf) size() int {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	return r.baseOff + len(r.data)
-}
-
 // captureBuffer collects a foreground command's combined output, keeping the
 // first bashCaptureHead bytes and the last bashCaptureTail bytes.
 type captureBuffer struct {
@@ -132,14 +126,6 @@ func newShellTable() *ShellTable { return &ShellTable{shells: map[string]*ShellE
 
 // NewShellTable returns an initialized ShellTable for callers sharing shells across calls.
 func NewShellTable() *ShellTable { return newShellTable() }
-
-func (t *ShellTable) get(id string) (*ShellEntry, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	s, ok := t.shells[id]
-	return s, ok
-}
-
 func (t *ShellTable) pruneExpiredLocked(excludeID string) {
 	now := time.Now()
 	for id, e := range t.shells {
@@ -416,8 +402,6 @@ func stripFDRedup(s string) string {
 	return fdDupRe.ReplaceAllString(s, " ")
 }
 
-var wrapperUnwrapRe = regexp.MustCompile(`(?:^|[\s;&|("'` + "`" + `])(?:/[\w./-]+/)?(?:sudo|env|xargs|timeout|nice|nohup|command|exec|eval|bash|sh|zsh|cmd|powershell|pwsh)(?:["'` + "`" + `])?(\s+(?:-\S+|\d+[smhd]?|\w+=\S*)\s*)*`)
-
 // CheckBannedCommand scans a command (including wrappers, subshells and
 // Windows .exe paths) for banned binaries. Returns the offending binary or "".
 // This is a guardrail against accidental use of network/OS tools, not a
@@ -435,33 +419,6 @@ func CheckBannedCommand(command string, banned []string) string {
 		}
 	}
 	return ""
-}
-
-func wordBoundaryContains(s, word string) bool {
-	start := 0
-	for {
-		idx := strings.Index(s[start:], word)
-		if idx < 0 {
-			return false
-		}
-		idx += start
-		// require the match to be a full token
-		okBefore := idx == 0 || isBoundary(rune(s[idx-1]))
-		after := idx + len(word)
-		okAfter := after >= len(s) || isBoundary(rune(s[after]))
-		if okBefore && okAfter {
-			return true
-		}
-		start = idx + 1
-	}
-}
-
-func isBoundary(r rune) bool {
-	switch r {
-	case ' ', '	', '\n', '\r', '&', ';', '|', '(', ')', '<', '>', '`', '$', '"', '\'', '=', ',', '/', '\\':
-		return true
-	}
-	return false
 }
 
 // HasBashInjection reports shell metacharacter injection risk: command

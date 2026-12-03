@@ -97,14 +97,14 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 		title += " v" + in.Version
 	}
 
-	welcomeStyle := t.Text.Copy().Bold(true)
-	headingStyle := t.Text.Copy().Bold(true)
-	accentStyle := t.Accent.Copy()
-	primaryStyle := t.Text.Copy()
-	secondaryStyle := t.Secondary.Copy()
-	mutedStyle := t.Dim.Copy()
-	borderStyle := t.Border.Copy()
-	titleStyle := t.Accent.Copy().Bold(true)
+	welcomeStyle := t.Text.Bold(true)
+	headingStyle := t.Text.Bold(true)
+	accentStyle := t.Accent
+	primaryStyle := t.Text
+	secondaryStyle := t.Secondary
+	mutedStyle := t.Dim
+	borderStyle := t.Border
+	titleStyle := t.Accent.Bold(true)
 	if t.NoColor {
 		plain := lipgloss.NewStyle()
 		welcomeStyle = plain
@@ -301,7 +301,7 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 
 	prefix := strings.Repeat(" ", marginLeft)
 	top := prefix + borderStyle.Render("╭─ ") + titleStyle.Render(titleClip) + borderStyle.Render(" "+strings.Repeat("─", dashes)+"╮")
-	bottom := prefix + borderStyle.Render("╰" + strings.Repeat("─", innerSpan) + "╯")
+	bottom := prefix + borderStyle.Render("╰"+strings.Repeat("─", innerSpan)+"╯")
 	side := borderStyle.Render("│")
 	blankRow := prefix + side + strings.Repeat(" ", innerSpan) + side
 	hPad := strings.Repeat(" ", padX)
@@ -347,9 +347,9 @@ func bannerLogoTones(t Theme) map[logoTone]lipgloss.Style {
 	return map[logoTone]lipgloss.Style{
 		logoSunTop:  lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Strong)),
 		logoSunMid:  lipgloss.NewStyle().Foreground(lipgloss.Color(midHex)),
-		logoSunBase: t.Accent.Copy(),
-		logoBar1:    t.Secondary.Copy(),
-		logoBar2:    t.Dim.Copy(),
+		logoSunBase: t.Accent,
+		logoBar1:    t.Secondary,
+		logoBar2:    t.Dim,
 	}
 }
 

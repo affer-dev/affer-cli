@@ -68,6 +68,9 @@ func SaveAuth(path string, store AuthStore) error {
 // ResolveResult reports where a key came from.
 type ResolveResult struct {
 	Key string
+	// Err reports an unreadable or malformed auth store. Callers that need a
+	// key should surface this instead of falling through to a generic "no key".
+	Err error
 	// Literal is true when the key came from the apiKey field in the
 	// config file, so the caller can warn about a plaintext secret.
 	Literal bool
@@ -137,7 +140,11 @@ func ResolveKey(provider string, cfg *Config, auth AuthStore, path string) Resol
 		}
 	}
 	if auth == nil && path != "" {
-		auth, _ = LoadAuth(path)
+		loaded, err := LoadAuth(path)
+		if err != nil {
+			return ResolveResult{Err: err}
+		}
+		auth = loaded
 	}
 	if auth != nil {
 		if v, ok := auth[provider]; ok && v != "" {

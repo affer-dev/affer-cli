@@ -37,7 +37,7 @@ func TestLayoutPolishWideAndCompactViewports(t *testing.T) {
 				}},
 				VM:         NewViewModel(),
 				Theme:      th,
-				Root:       `C:\Users\arkyyf`,
+				Root:       `C:\Users\devuser`,
 				modelRef:   "openrouter/baidu/ernie-5.5-flash-preview:free",
 				permEngine: &permissions.Engine{Cfg: permissions.Config{Mode: permissions.ModeBypass}},
 			}
@@ -157,9 +157,9 @@ func TestRenderBannerRightColumnUniformRhythm(t *testing.T) {
 	out := RenderBanner(BannerInfo{
 		AppName: "affer",
 		Version: "0.0.3",
-		User:    `AKHILESH\arkyyf`,
+		User:    `EXAMPLE\devuser`,
 		Model:   "openrouter/baidu/ernie-5.5-flash-preview:free",
-		Cwd:     `C:\Users\arkyyf`,
+		Cwd:     `C:\Users\devuser`,
 	}, th, 160)
 	lines := strings.Split(out, "\n")
 

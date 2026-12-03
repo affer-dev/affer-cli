@@ -482,9 +482,7 @@ func parseUnifiedDiff(raw string) []DiffFile {
 			cur.Lines = append(cur.Lines, DiffLine{Kind: DiffLineHunk, Text: ln})
 		case inHunk:
 			text := ln
-			if strings.HasPrefix(text, " ") {
-				text = text[1:]
-			}
+			text = strings.TrimPrefix(text, " ")
 			cur.Lines = append(cur.Lines, DiffLine{Kind: DiffLineContext, OldNum: oldNum, NewNum: newNum, Text: text})
 			oldNum++
 			newNum++

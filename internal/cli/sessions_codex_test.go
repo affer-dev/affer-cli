@@ -96,7 +96,7 @@ func TestCodexCLISubcommandsLifecycle(t *testing.T) {
 	}
 
 	// Verify parseRunFlags supports Codex flags (--ephemeral, --last, --name, --all).
-	rf, code := parseRunFlags([]string{"--ephemeral", "--last", "--all", "--name", "Quick Run", "hello"})
+	rf, code := parseRunFlagsWithDiscard([]string{"--ephemeral", "--last", "--all", "--name", "Quick Run", "hello"})
 	if code != -1 || !rf.Ephemeral || !rf.Last || !rf.AllProjects || rf.Name != "Quick Run" || rf.Prompt != "hello" {
 		t.Fatalf("parseRunFlags Codex flags mismatch: code=%d rf=%+v", code, rf)
 	}

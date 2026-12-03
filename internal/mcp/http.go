@@ -154,10 +154,7 @@ func (c *Conn) readSSEResponse(r io.Reader, reqID int64) (bool, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			part := strings.TrimPrefix(line, "data:")
-			if strings.HasPrefix(part, " ") {
-				part = part[1:]
-			}
+			part := strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " ")
 			if dataBuf.Len() > 0 {
 				dataBuf.WriteByte('\n')
 			}
