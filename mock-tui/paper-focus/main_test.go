@@ -56,7 +56,7 @@ func TestWelcomePreservesWorkspaceArchitecture(t *testing.T) {
 	plain := ansi.Strip(snapshotForTest(sceneWelcome, overlayNone, 100, 32))
 	for _, want := range []string{
 		"affer v0.0.3",
-		"Welcome back, arkyyf!",
+		"Welcome back, affer!",
 		"Focus notes",
 		"context 0 tokens · $0.0000",
 		"openrouter/baidu/ernie-5.5-flash-preview:free",

@@ -1,7 +1,7 @@
 package main
 
 const mockModelRef = "openrouter/baidu/ernie-5.5-flash-preview:free"
-const mockWorkspace = `C:\Users\arkyyf`
+const mockWorkspace = `C:\Users\affer`
 
 type commandItem struct {
 	Name string

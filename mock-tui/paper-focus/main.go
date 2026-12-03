@@ -19,9 +19,9 @@ func defaultMockState() mockState {
 	return mockState{
 		scene:   sceneWelcome,
 		overlay: overlayNone,
-		user:    "arkyyf",
+		user:    "affer",
 		model:   "openrouter/baidu/ernie-5.5-flash-preview:free",
-		cwd:     `C:\Users\arkyyf`,
+		cwd:     `C:\Users\affer`,
 	}
 }
 
