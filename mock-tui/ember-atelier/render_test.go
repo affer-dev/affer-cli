@@ -36,7 +36,7 @@ func TestSceneContentInvariants(t *testing.T) {
 		scene string
 		want  []string
 	}{
-		{"welcome", []string{"affer v0.0.3 · ember atelier", "Welcome back, arkyyf!", "Tips for getting started", "/help", "Ask anything"}},
+		{"welcome", []string{"affer v0.0.3 · ember atelier", "Welcome back, affer!", "Tips for getting started", "/help", "Ask anything"}},
 		{"transcript", []string{"fix the failing layout tests", "read", "edit", "The regression is spacing, not structure.", "diff — visual language"}},
 		{"connect", []string{"Connect an integration", "POPULAR", "Google Gemini", "PROVIDERS", "Configure key enter"}},
 		{"commands", []string{"Commands", "/add-dir <dir>", "/connect", "Select enter", "Complete tab"}},

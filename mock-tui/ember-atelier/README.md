@@ -88,4 +88,3 @@ go build ./mock-tui/ember-atelier
 - `scenes.go` — welcome, transcript, connect, and command-palette compositions.
 - `render_test.go` — lightweight width, height, content, and token invariants.
 - `snapshot-welcome.txt` — representative no-color rendered frame.
-- `snapshot-welcome.png` — representative color rendering of the launch scene.

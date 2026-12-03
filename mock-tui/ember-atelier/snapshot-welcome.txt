@@ -3,7 +3,7 @@
      ╭─ affer v0.0.3 · ember atelier ───────────────────────────────────────────────────────────────────╮     
      │                                                                                                  │     
      │          EMBER ATELIER · MOCK 01          │  Tips for getting started                            │     
-     │           Welcome back, arkyyf!           │                                                      │     
+     │            Welcome back, affer!           │                                                      │     
      │                                           │  Ask affer to edit files or run commands             │     
      │                 ▄▄██████▄▄                │                                                      │     
      │               ▄████████████▄              │  /help for commands & shortcuts                      │     
@@ -12,7 +12,7 @@
      │                 ▀▀▀▀▀▀▀▀▀▀                │                                                      │     
      │                                           │  Esc or Ctrl+C to interrupt · Ctrl+C ×2 to quit      │     
      │      openrouter/ernie-5.5-flash · low     │                                                      │     
-     │              C:\Users\arkyyf              │                                                      │     
+     │               C:\Users\affer              │                                                      │     
      │                                                                                                  │     
      ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯     
                                                                                                               

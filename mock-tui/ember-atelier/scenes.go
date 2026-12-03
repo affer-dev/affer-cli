@@ -67,14 +67,14 @@ func renderWelcomeLines(width int, t Theme) []string {
 	if width < 80 {
 		rows = append(rows,
 			centered("EMBER ATELIER · MOCK 01", contentW, t.Eyebrow),
-			centered("Welcome back, arkyyf!", contentW, t.TextStrong),
+			centered("Welcome back, affer!", contentW, t.TextStrong),
 			strings.Repeat(" ", contentW),
 		)
 		rows = append(rows, renderLogo(contentW, t)...)
 		rows = append(rows,
 			strings.Repeat(" ", contentW),
 			centered("openrouter/baidu/ernie-5.5-flash-preview:free · low effort", contentW, t.Secondary),
-			centered(`C:\Users\arkyyf`, contentW, t.Dim),
+			centered(`C:\Users\affer`, contentW, t.Dim),
 			strings.Repeat(" ", contentW),
 			horizontalRule(contentW, t),
 			strings.Repeat(" ", contentW),
@@ -93,14 +93,14 @@ func renderWelcomeLines(width int, t Theme) []string {
 
 		left := []string{
 			centered("EMBER ATELIER · MOCK 01", leftW, t.Eyebrow),
-			centered("Welcome back, arkyyf!", leftW, t.TextStrong),
+			centered("Welcome back, affer!", leftW, t.TextStrong),
 			strings.Repeat(" ", leftW),
 		}
 		left = append(left, renderLogo(leftW, t)...)
 		left = append(left,
 			strings.Repeat(" ", leftW),
 			centered("openrouter/ernie-5.5-flash · low", leftW, t.Secondary),
-			centered(`C:\Users\arkyyf`, leftW, t.Dim),
+			centered(`C:\Users\affer`, leftW, t.Dim),
 		)
 		right := renderTips(rightW, t)
 		rows = joinColumns(left, leftW, divider, right, rightW)
