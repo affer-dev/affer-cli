@@ -1,0 +1,34 @@
+                                                                                                              
+                                                                                                              
+     ╭─ affer v0.0.3 · ember atelier ───────────────────────────────────────────────────────────────────╮     
+     │                                                                                                  │     
+     │          EMBER ATELIER · MOCK 01          │  Tips for getting started                            │     
+     │           Welcome back, arkyyf!           │                                                      │     
+     │                                           │  Ask affer to edit files or run commands             │     
+     │                 ▄▄██████▄▄                │                                                      │     
+     │               ▄████████████▄              │  /help for commands & shortcuts                      │     
+     │               ▀▀▀▀▀▀▀▀▀▀▀▀▀▀              │                                                      │     
+     │              ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀             │  /session to switch, rename, or delete chats         │     
+     │                 ▀▀▀▀▀▀▀▀▀▀                │                                                      │     
+     │                                           │  Esc or Ctrl+C to interrupt · Ctrl+C ×2 to quit      │     
+     │      openrouter/ernie-5.5-flash · low     │                                                      │     
+     │              C:\Users\arkyyf              │                                                      │     
+     │                                                                                                  │     
+     ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯     
+                                                                                                              
+                      a calm charcoal workspace · warm ember action · editorial measure                       
+                                                                                                              
+                                                                                                              
+                                                                                                              
+                                                                                                              
+                                                                                                              
+                                                                                                              
+                                                                                                              
+                                                                                                              
+                                                                                                              
+                                                                                                              
+context 0 tokens · $0.0000                                     ● openrouter/baidu/ernie-5.5-flash-preview:free
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  > ▏Ask anything...  try "fix the failing tests"                                                           │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+▸▸ bypass permissions on (shift+tab) · /help · /model · /session · ctrl+p · pgup/wheel scroll · tab scenes    
