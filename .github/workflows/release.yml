@@ -49,6 +49,8 @@ jobs:
         run: ./dist/linux-x64/affer --version
       - name: Package npm tarball
         run: npm pack
+      - name: Add tarball checksum
+        run: sha256sum affer-dev-cli-*.tgz >> release-artifacts/SHA256SUMS.txt
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:

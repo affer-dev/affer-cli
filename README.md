@@ -237,7 +237,9 @@ Also respects `NO_COLOR`.
 Release workflows cross-compile the npm binaries, smoke-test the Linux binary, publish `SHA256SUMS.txt`, and publish a `provenance.json` manifest containing the package version, commit, workflow run, target names, and byte sizes. After downloading a release asset, verify it with:
 
 ```bash
-sha256sum --check SHA256SUMS.txt
+tar -xzf affer-dev-cli-*.tgz
+cp SHA256SUMS.txt package/
+(cd package && sha256sum --check SHA256SUMS.txt)
 ```
 
 Reproducible end-to-end byte-for-byte builds are not yet guaranteed across platforms/toolchains, but every distributed binary has a checksum and machine-readable build provenance.
