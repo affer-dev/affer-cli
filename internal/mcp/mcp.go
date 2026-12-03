@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/affer-dev/affer/internal/version"
 )
 
 const (
@@ -410,7 +412,7 @@ func Connect(ctx context.Context, cfg ServerConfig) (*Conn, error) {
 	initParams := map[string]any{
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "affer", "version": "0.0.1"},
+		"clientInfo":      map[string]any{"name": "affer", "version": version.Version},
 	}
 	initRaw, err := conn.rpc(ctx, "initialize", initParams)
 	if err != nil {

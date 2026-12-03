@@ -17,13 +17,14 @@ import (
 	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
+	"github.com/affer-dev/affer/internal/version"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
 
 // appVersion matches the CLI version banner.
-const appVersion = "0.0.1"
+const appVersion = version.Version
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 

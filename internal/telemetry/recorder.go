@@ -20,6 +20,7 @@ import (
 	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/version"
 	"github.com/google/uuid"
 )
 
@@ -114,7 +115,7 @@ func NewRecorder(cfg *config.TelemetryConfig, dataDir, cliVersion string) *Recor
 	pol := ResolvePolicy(cfg)
 	rec := &Recorder{
 		dataDir:    dataDir,
-		cliVersion: nonEmpty(cliVersion, "0.0.1"),
+		cliVersion: nonEmpty(cliVersion, version.Version),
 		terminal:   DetectTerminal(),
 		client:     &http.Client{Timeout: defaultFlushWait},
 	}
@@ -469,7 +470,7 @@ func sendBatch(ctx context.Context, client *http.Client, endpoint, cliVer string
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "affer-cli/"+nonEmpty(cliVer, "0.0.1"))
+	req.Header.Set("User-Agent", "affer-cli/"+nonEmpty(cliVer, version.Version))
 	req.Header.Set("X-Affer-Schema", fmt.Sprintf("%d", SchemaVersion))
 
 	resp, err := client.Do(req)

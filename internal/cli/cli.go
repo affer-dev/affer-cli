@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/affer-dev/affer/internal/telemetry"
+	"github.com/affer-dev/affer/internal/version"
 )
 
 // Exit codes (SPEC §11.1).
@@ -21,7 +22,7 @@ const (
 )
 
 // Version is the released affer version.
-const Version = "0.0.2"
+const Version = version.Version
 
 // IO holds the streams Main writes to; injectable for tests.
 type IO struct {
@@ -87,7 +88,7 @@ func New(io IO, args []string) *CLI {
 	return &CLI{IO: io, Env: Env{}, Args: args}
 }
 
-const usageText = `affer 0.0.2 — coding agent CLI
+var usageText = fmt.Sprintf(`affer %s — coding agent CLI`, Version) + `
 
 Usage: affer <command> [flags]
 

@@ -17,13 +17,31 @@ type BannerInfo struct {
 	Cwd     string // project directory
 }
 
-// bannerLogo is a tiny ASCII creature glyph, Claude-Code-style.
-var bannerLogo = []string{
-	"╭─────╮",
-	"│ ◉ ◉ │",
-	"│  ▽  │",
-	"╰┬───┬╯",
-	" ╰───╯ ",
+// bannerLogo is Blink: a small terminal companion with cat ears, a smile,
+// and a live prompt block in its belly. Only two inks are used: the palette's
+// orange accent and a grey panel, with NO_COLOR falling back to plain glyphs.
+type logoTone int
+
+const (
+	logoOutline logoTone = iota // orange line work
+	logoFill                    // orange features on the grey panel
+	logoCursor                  // solid orange block, dark glyph
+	logoMuted                   // grey feet
+)
+
+type logoSegment struct {
+	text string
+	tone logoTone
+}
+
+var bannerLogo = [][]logoSegment{
+	{{"   ╭╮  ╭╮   ", logoOutline}},
+	{{" ╭─┴┴──┴┴─╮ ", logoOutline}},
+	{{" ││", logoOutline}, {" ●  ● ", logoFill}, {"││ ", logoOutline}},
+	{{" ││", logoOutline}, {" ╰──╯ ", logoFill}, {"││ ", logoOutline}},
+	{{" ╰┤", logoOutline}, {"  ", logoFill}, {"█", logoCursor}, {"   ", logoFill}, {"├╯ ", logoOutline}},
+	{{" ╰──┬──┬──╯ ", logoOutline}},
+	{{"    ╰─╯╰─╯  ", logoMuted}},
 }
 
 // bannerTips is the right-hand column content.
@@ -76,10 +94,7 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 	if !t.NoColor {
 		welcomeStyle = welcomeStyle.Background(surfaceBg).Bold(true)
 	}
-	logoStyle := t.Accent.Copy()
-	if !t.NoColor {
-		logoStyle = logoStyle.Background(surfaceBg)
-	}
+	logoTones := bannerLogoTones(t)
 	dimSurf := t.Dim.Copy()
 	if !t.NoColor {
 		dimSurf = dimSurf.Background(surfaceBg)
@@ -91,11 +106,28 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 
 	var leftLines []string
 	leftLines = append(leftLines, centerCell(welcome, welcomeStyle))
-	leftLines = append(leftLines, bgStyle.Render(strings.Repeat(" ", leftW)))
 	for _, ll := range bannerLogo {
-		leftLines = append(leftLines, centerCell(ll, logoStyle))
+		w := 0
+		for _, seg := range ll {
+			w += ansi.StringWidth(seg.text)
+		}
+		if w >= leftW {
+			var plain strings.Builder
+			for _, seg := range ll {
+				plain.WriteString(seg.text)
+			}
+			leftLines = append(leftLines, centerCell(plain.String(), logoTones[logoOutline]))
+			continue
+		}
+		lpad := (leftW - w) / 2
+		var line strings.Builder
+		line.WriteString(bgStyle.Render(strings.Repeat(" ", lpad)))
+		for _, seg := range ll {
+			line.WriteString(logoTones[seg.tone].Render(seg.text))
+		}
+		line.WriteString(bgStyle.Render(strings.Repeat(" ", leftW-w-lpad)))
+		leftLines = append(leftLines, line.String())
 	}
-	leftLines = append(leftLines, bgStyle.Render(strings.Repeat(" ", leftW)))
 	if meta != "" {
 		leftLines = append(leftLines, centerCell(meta, dimSurf))
 	}
@@ -160,6 +192,39 @@ func RenderBanner(in BannerInfo, t Theme, width int) string {
 	}
 	b.WriteString(bottom)
 	return b.String()
+}
+
+// bannerLogoTones keeps Blink to two inks: accent orange and a grey panel.
+// Every built-in palette supplies both; NO_COLOR returns plain styles.
+func bannerLogoTones(t Theme) map[logoTone]lipgloss.Style {
+	plain := lipgloss.NewStyle()
+	tones := map[logoTone]lipgloss.Style{
+		logoOutline: plain,
+		logoFill:    plain,
+		logoCursor:  plain,
+		logoMuted:   plain,
+	}
+	if t.NoColor {
+		return tones
+	}
+	colorOr := func(s, fallback string) lipgloss.Color {
+		if s == "" {
+			s = fallback
+		}
+		return lipgloss.Color(s)
+	}
+	accent := colorOr(t.Palette.Accent, "#D97757")
+	greyPanel := colorOr(t.Palette.UserBar, "#2A2A2E")
+	darkInk := colorOr(t.Palette.SelectFg, "#141414")
+	withSurface := func(st lipgloss.Style) lipgloss.Style {
+		return st.Background(t.surfaceBg())
+	}
+	return map[logoTone]lipgloss.Style{
+		logoOutline: withSurface(t.Accent),
+		logoFill:    lipgloss.NewStyle().Foreground(accent).Background(greyPanel),
+		logoCursor:  lipgloss.NewStyle().Foreground(darkInk).Background(accent),
+		logoMuted:   withSurface(t.Dim),
+	}
 }
 
 func maxInt(a, b int) int {

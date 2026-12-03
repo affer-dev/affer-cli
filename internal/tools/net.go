@@ -13,13 +13,15 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/affer-dev/affer/internal/version"
 )
 
 const (
 	fetchMaxBytes = 5 * 1024 * 1024
 	fetchCacheTTL = 15 * time.Minute
 	fetchCacheMax = 64
-	fetchUA       = "affer/0.0.2"
+	fetchUA       = "affer/" + version.Version
 )
 
 // ErrBlockedFetchAddr is returned when a fetch target is, or resolves to, a

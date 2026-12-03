@@ -25,6 +25,7 @@ import (
 	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/schema"
 	"github.com/affer-dev/affer/internal/store"
+	"github.com/affer-dev/affer/internal/version"
 )
 
 // ErrPermissionRequired is returned by headless Server runners when a tool requires interactive approval.
@@ -221,7 +222,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "affer-server", "version": "0.0.1"})
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "service": "affer-server", "version": version.Version})
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
