@@ -343,6 +343,41 @@ func TestImageAttachmentUsesImmutableContentAddressedCopy(t *testing.T) {
 	}
 }
 
+func TestPatchRollbackRestoresSymlinkTargetContents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions and symlinks are required for this rollback test")
+	}
+	ctx, dir := newTestCtx(t)
+	target := filepath.Join(dir, "target.txt")
+	link := filepath.Join(dir, "linked.txt")
+	readonlyDir := filepath.Join(dir, "readonly")
+	second := filepath.Join(readonlyDir, "second.txt")
+	_ = os.Mkdir(readonlyDir, 0o755)
+	_ = os.WriteFile(target, []byte("one\n"), 0o644)
+	if err := os.Symlink("target.txt", link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	_ = os.WriteFile(second, []byte("two\n"), 0o644)
+	markFileRead(t, ctx, link)
+	markFileRead(t, ctx, second)
+	if err := os.Chmod(readonlyDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(readonlyDir, 0o755)
+	_, err := ApplyPatch(ctx, "*** Begin Patch\n*** Update File: linked.txt\n-one\n+ONE\n*** Update File: readonly/second.txt\n-two\n+TWO\n*** End Patch")
+	if err == nil {
+		t.Fatal("patch unexpectedly succeeded in a read-only directory")
+	}
+	info, statErr := os.Lstat(link)
+	if statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("rollback did not restore symlink entry: info=%v err=%v", info, statErr)
+	}
+	data, _ := os.ReadFile(target)
+	if string(data) != "one\n" {
+		t.Fatalf("rollback left symlink target edited: %q", data)
+	}
+}
+
 func TestPatchCommitFailureRollsBackEarlierWrite(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX permissions are required for this rollback test")

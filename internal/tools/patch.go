@@ -353,6 +353,13 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		}
 		meta := metas[path]
 		if meta.isLink && meta.linkTarget != "" {
+			// If the symlink still exists, the patch wrote through it and its target
+			// must be restored before recreating the link entry. Delete/move
+			// operations remove the link without touching the target, so this write
+			// is conditional on the link still being present.
+			if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				_ = writeFileAtomic(path, []byte(raw), 0o644)
+			}
 			_ = os.Remove(path)
 			if err := os.Symlink(meta.linkTarget, path); err == nil {
 				return
