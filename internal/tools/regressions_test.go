@@ -84,6 +84,7 @@ func TestPatchLineBoundariesAnchorsAndNewlines(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.original), 0o644); err != nil {
 				t.Fatal(err)
 			}
+			markFileRead(t, ctx, path)
 			_, err := ApplyPatch(ctx, "*** Begin Patch\n*** Update File: file.txt\n"+tc.body+"*** End Patch")
 			if (err != nil) != tc.invalid {
 				t.Fatalf("unexpected patch result: %v", err)

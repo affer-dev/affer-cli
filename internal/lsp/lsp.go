@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/affer-dev/affer/internal/procenv"
 )
 
 // ServerConfig describes one LSP server.
@@ -118,7 +120,7 @@ func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, e
 		closedCh:    make(chan struct{}),
 	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
-	cmd.Env = os.Environ()
+	cmd.Env = procenv.Filtered(os.Environ())
 	for k, v := range cfg.Env {
 		cmd.Env = append(cmd.Env, k+"="+v)
 	}

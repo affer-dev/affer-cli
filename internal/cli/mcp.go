@@ -15,6 +15,7 @@ import (
 	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/procenv"
 	"github.com/affer-dev/affer/internal/schema"
 )
 
@@ -386,7 +387,7 @@ func (c *CLI) writeMCPEntry(name string, entry map[string]any) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		doc := map[string]any{"mcpServers": map[string]any{name: entry}}
 		data, _ := json.MarshalIndent(doc, "", "  ")
-		return os.WriteFile(path, append(data, '\n'), 0o644)
+		return os.WriteFile(path, append(data, '\n'), 0o600)
 	}
 	return config.SetInFile(path, "mcpServers."+name, entry)
 }
@@ -410,10 +411,7 @@ func (c *CLI) mcpServeProxy(args []string) int {
 		return ExitError
 	}
 	cmd := exec.Command(sc.Command, sc.Args...)
-	cmd.Env = os.Environ()
-	for k, v := range sc.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
+	cmd.Env = procenv.Merge(os.Environ(), sc.Env)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	stderr := io.Discard

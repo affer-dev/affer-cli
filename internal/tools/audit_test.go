@@ -122,6 +122,7 @@ func TestPatchMixedLineEndings(t *testing.T) {
 	ctx, dir := newTestCtx(t)
 	path := filepath.Join(dir, "mixed.txt")
 	_ = os.WriteFile(path, []byte("head\r\nalpha\nbeta\r\ntail\n"), 0o644)
+	markFileRead(t, ctx, path)
 	_, err := ApplyPatch(ctx, "*** Begin Patch\n*** Update File: mixed.txt\n@@\n-alpha\n-beta\n+one\n+two\n*** End Patch")
 	if err != nil {
 		t.Fatal(err)

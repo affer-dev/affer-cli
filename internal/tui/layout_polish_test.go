@@ -32,7 +32,9 @@ func TestLayoutPolishWideAndCompactViewports(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app := &App{
-				Cfg:        &config.Config{},
+				Cfg: &config.Config{Providers: map[string]*config.ProviderConfig{
+					"openrouter": {APIKey: "test-key"},
+				}},
 				VM:         NewViewModel(),
 				Theme:      th,
 				Root:       `C:\Users\arkyyf`,

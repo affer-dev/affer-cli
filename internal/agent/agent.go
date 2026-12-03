@@ -54,6 +54,13 @@ type Options struct {
 	HarnessLoader func() *harness.Spec
 	ProjectDir    string
 
+	// Shell execution policy from configuration.
+	ShellPath            string
+	ShellArgs            []string
+	BannedCommands       []string
+	BashDefaultTimeoutMs int
+	BashMaxTimeoutMs     int
+
 	Store           *storepkg.Store
 	Bus             *eventbus.Bus
 	Hooks           []hooks.Hook
@@ -510,7 +517,12 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		Todos: func(todosJSON string) error {
 			return store.SetSessionTodos(sessionID, todosJSON)
 		},
-		Shells: a.shells,
+		ShellPath:            a.opts.ShellPath,
+		ShellArgs:            append([]string(nil), a.opts.ShellArgs...),
+		Banned:               append([]string(nil), a.opts.BannedCommands...),
+		BashDefaultTimeoutMs: a.opts.BashDefaultTimeoutMs,
+		BashMaxTimeoutMs:     a.opts.BashMaxTimeoutMs,
+		Shells:               a.shells,
 	}
 	if opts.Perm != nil {
 		tctx.AdditionalDirs = opts.Perm.AdditionalDirsList()

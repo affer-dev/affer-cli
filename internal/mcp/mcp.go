@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/affer-dev/affer/internal/procenv"
 	"github.com/affer-dev/affer/internal/version"
 )
 
@@ -439,10 +440,7 @@ func Connect(ctx context.Context, cfg ServerConfig) (*Conn, error) {
 
 func (c *Conn) startStdio() error {
 	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
-	cmd.Env = os.Environ()
-	for k, v := range c.cfg.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
+	cmd.Env = procenv.Merge(os.Environ(), c.cfg.Env)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err

@@ -179,12 +179,13 @@ func registerBash(r *Registry) {
 		if reason := CheckBannedCommand(command, ctx.Banned); reason != "" {
 			return Result{IsErr: true, Output: "banned command: " + reason}
 		}
-		timeout := bashDefaultTimeout
+		defaultTimeout, maxTimeout := shellTimeouts(ctx)
+		timeout := defaultTimeout
 		if v, ok := argInt(args, "timeout", "timeout_ms"); ok && v > 0 {
 			timeout = time.Duration(v) * time.Millisecond
 		}
-		if timeout > bashMaxTimeout {
-			timeout = bashMaxTimeout
+		if timeout > maxTimeout {
+			timeout = maxTimeout
 		}
 
 		if argBool(args, "run_in_background") {
@@ -199,6 +200,30 @@ func shellFor(ctx *Context) string {
 		return ctx.ShellPath
 	}
 	return findBash()
+}
+
+func shellCommand(ctx *Context, command string) *exec.Cmd {
+	args := []string{"-c", command}
+	if ctx != nil && len(ctx.ShellArgs) > 0 {
+		args = append(append([]string(nil), ctx.ShellArgs...), args...)
+	}
+	return exec.Command(shellFor(ctx), args...)
+}
+
+func shellTimeouts(ctx *Context) (time.Duration, time.Duration) {
+	def, maxOut := bashDefaultTimeout, bashMaxTimeout
+	if ctx != nil {
+		if ctx.BashDefaultTimeoutMs > 0 {
+			def = time.Duration(ctx.BashDefaultTimeoutMs) * time.Millisecond
+		}
+		if ctx.BashMaxTimeoutMs > 0 {
+			maxOut = time.Duration(ctx.BashMaxTimeoutMs) * time.Millisecond
+		}
+	}
+	if maxOut < def {
+		maxOut = def
+	}
+	return def, maxOut
 }
 
 func wrapCommandWithCwd(command, cwdFile string) string {
@@ -218,7 +243,7 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 		}
 	}
 
-	cmd := exec.Command(shellFor(ctx), "-c", execCmd)
+	cmd := shellCommand(ctx, execCmd)
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	var out captureBuffer
@@ -285,7 +310,7 @@ func runBackground(ctx *Context, command string) Result {
 	ctx.Shells.pruneExpiredLocked("")
 	ctx.Shells.seq++
 	id := fmt.Sprintf("shell_%d", ctx.Shells.seq)
-	cmd := exec.Command(shellFor(ctx), "-c", command)
+	cmd := shellCommand(ctx, command)
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	entry := &ShellEntry{ID: id, cmd: cmd, buf: &ringBuf{}, running: true, StartedAt: time.Now()}

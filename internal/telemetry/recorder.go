@@ -31,12 +31,16 @@ const (
 )
 
 var (
-	reWinPath  = regexp.MustCompile(`[A-Za-z]:\\[^\s"'` + "`" + `:]+`)
-	reUnixPath = regexp.MustCompile(`/(?:Users|home|tmp|var|etc|opt|mnt|c)/[^\s"'` + "`" + `:]+`)
-	reUUID     = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
-	reDuration = regexp.MustCompile(`\b(?:\d+(?:\.\d+)?(?:ms|us|µs|ns|h|m|s))+\b`)
-	reDigits   = regexp.MustCompile(`\b\d+\b`)
-	reSpace    = regexp.MustCompile(`\s+`)
+	reWinPath = regexp.MustCompile(`[A-Za-z]:\\[^\s"'` + "`" + `:]+`)
+	// reUnixPath recognizes absolute, home-relative, and dot-relative Unix path
+	// tokens after common delimiters. The delimiter is preserved by the replacement.
+	reUnixPath = regexp.MustCompile(`(^|[\s"'` + "`" + `(=:])((?:/|~/|\.{1,2}/)[^\s"'` + "`" + `:]+)`)
+	// reRelativePath catches ordinary relative paths such as src/foo.go.
+	reRelativePath = regexp.MustCompile(`(^|[\s"'` + "`" + `(=:])((?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+)`)
+	reUUID         = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+	reDuration     = regexp.MustCompile(`\b(?:\d+(?:\.\d+)?(?:ms|us|µs|ns|h|m|s))+\b`)
+	reDigits       = regexp.MustCompile(`\b\d+\b`)
+	reSpace        = regexp.MustCompile(`\s+`)
 )
 
 // ResolvePolicy determines active telemetry mode from config + privacy env overrides.
@@ -612,14 +616,15 @@ func SanitizeSignature(raw string) string {
 		}
 	}
 	s = reWinPath.ReplaceAllString(s, "<path>")
-	s = reUnixPath.ReplaceAllString(s, "<path>")
+	s = reUnixPath.ReplaceAllString(s, "$1<path>")
+	s = reRelativePath.ReplaceAllString(s, "$1<path>")
 	s = reUUID.ReplaceAllString(s, "<uuid>")
 	s = reDuration.ReplaceAllString(s, "<dur>")
 	s = reDigits.ReplaceAllString(s, "<n>")
 	s = reSpace.ReplaceAllString(s, " ")
 	s = strings.TrimSpace(s)
-	if len(s) > 120 {
-		s = s[:120]
+	if rs := []rune(s); len(rs) > 120 {
+		s = string(rs[:120])
 	}
 	return s
 }

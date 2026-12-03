@@ -185,6 +185,7 @@ func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *ht
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
 			ResponseHeaderTimeout: timeout,
 			DialContext:           dialer.DialContext,
 		},

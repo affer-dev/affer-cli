@@ -197,6 +197,9 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				plan[len(plan)-1].content += "\n"
 			}
 		case "delete":
+			if msg := staleReadError(ctx, abs); msg != "" {
+				return "", fmt.Errorf("Delete File: %s: %s", op.Path, msg)
+			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
 				return "", fmt.Errorf("Delete File: %s: %w", op.Path, err)
@@ -204,6 +207,9 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			origs[abs] = string(data)
 			plan = append(plan, pending{path: abs, delete: true})
 		case "move":
+			if msg := staleReadError(ctx, abs); msg != "" {
+				return "", fmt.Errorf("Move: %s: %s", op.Path, msg)
+			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
 				return "", fmt.Errorf("Move: %s: %w", op.Path, err)
@@ -218,6 +224,9 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			plan = append(plan, pending{path: dst, content: string(data), write: true, moveSrc: abs})
 		case "update":
+			if msg := staleReadError(ctx, abs); msg != "" {
+				return "", fmt.Errorf("Update File: %s: %s", op.Path, msg)
+			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
 				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)

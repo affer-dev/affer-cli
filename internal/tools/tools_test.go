@@ -15,6 +15,15 @@ func newTestCtx(t *testing.T) (*Context, string) {
 	return &Context{Root: dir, Shells: newShellTable()}, dir
 }
 
+func markFileRead(t *testing.T, ctx *Context, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx.noteRead(path, info.ModTime().UnixNano())
+}
+
 // --- Section 14 invariant 1: bash injection detector ---
 func TestHasBashInjection(t *testing.T) {
 	if !HasBashInjection("ls >& /tmp/out") {
@@ -184,6 +193,7 @@ func TestEditPreservesCRLF(t *testing.T) {
 func TestPatchCRLFAndMoveTo(t *testing.T) {
 	ctx, dir := newTestCtx(t)
 	os.WriteFile(filepath.Join(dir, "f.txt"), []byte("a\r\nb\r\n"), 0o644)
+	markFileRead(t, ctx, filepath.Join(dir, "f.txt"))
 	res := run(t, ctx, "patch", `{"patch_text":"*** Begin Patch\n*** Update File: f.txt\n-a\n+b\n*** End Patch"}`)
 	_ = res
 	// update -a → +b on a CRLF file: line a disappears
@@ -197,6 +207,7 @@ func TestPatchCRLFAndMoveTo(t *testing.T) {
 
 	// Move to existing destination must fail
 	os.WriteFile(filepath.Join(dir, "src.txt"), []byte("s"), 0o644)
+	markFileRead(t, ctx, filepath.Join(dir, "src.txt"))
 	os.WriteFile(filepath.Join(dir, "dst.txt"), []byte("d"), 0o644)
 	res = run(t, ctx, "patch", `{"patch_text":"*** Begin Patch\n*** Update File: src.txt\n*** Move to: dst.txt\n*** End Patch"}`)
 	if !res.IsErr || !strings.Contains(res.Output, "already exists") {
@@ -207,6 +218,7 @@ func TestPatchCRLFAndMoveTo(t *testing.T) {
 func TestPatchAllOrNothing(t *testing.T) {
 	ctx, dir := newTestCtx(t)
 	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one"), 0o644)
+	markFileRead(t, ctx, filepath.Join(dir, "a.txt"))
 	res := run(t, ctx, "patch", `{"patch_text":"*** Begin Patch\n*** Update File: a.txt\n-one\n+ONE\n*** Update File: missing.txt\n-zz\n+yy\n*** End Patch"}`)
 	if !res.IsErr {
 		t.Fatal("patch with a bad op must fail entirely")
@@ -406,6 +418,7 @@ func TestToolsTier3Fixes(t *testing.T) {
 	// 5. patch fuzz level 2 (indentation) + multi-chunk Add File + blank separator tolerance.
 	fuzzPath := filepath.Join(dir, "fuzz.txt")
 	_ = os.WriteFile(fuzzPath, []byte("start\r\n    indentedOne()\r\n    indentedTwo()\r\nend\r\n"), 0o644)
+	markFileRead(t, ctx, fuzzPath)
 	patchBody := "*** Begin Patch\n" +
 		"*** Update File: fuzz.txt\n" +
 		"@@\n" +

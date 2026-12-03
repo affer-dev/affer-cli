@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -162,8 +163,8 @@ func parseRunFlags(args []string) (*RunFlags, int) {
 			if !ok {
 				return nil, bad("--max-turns requires a value", nil)
 			}
-			n := 0
-			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n <= 0 {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
 				return nil, bad("invalid --max-turns %q", v)
 			}
 			f.MaxTurns = n
@@ -356,26 +357,31 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}
 
 	ag := agent.New(agent.Options{
-		Model:             model,
-		TitleModel:        titleModel,
-		System:            flags.SystemPrompt,
-		SystemAppend:      flags.AppendSystemPrompt,
-		HarnessLoader:     loadHarness,
-		MaxRounds:         flags.MaxTurns,
-		MaxTokens:         cfg.AgentTuning("main").MaxTokens,
-		ReasoningEffort:   cfg.AgentTuning("main").ReasoningEffort,
-		ProjectDir:        root,
-		Store:             st,
-		Bus:               bus,
-		Hooks:             parseHooksFromConfig(cfg.Hooks),
-		Perm:              perm,
-		Registry:          registry,
-		ResolveProvider:   resolver,
-		MemoryLoader:      memLoader,
-		SubtreeLoader:     afercontext.LoadSubtree,
-		CompactSummarizer: summarizer,
-		AutoCompact:       cfg.AutoCompact,
-		Diagnostics:       lspDiagnosticsFn(lspMgr),
+		Model:                model,
+		TitleModel:           titleModel,
+		System:               flags.SystemPrompt,
+		SystemAppend:         flags.AppendSystemPrompt,
+		HarnessLoader:        loadHarness,
+		MaxRounds:            flags.MaxTurns,
+		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
+		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
+		ProjectDir:           root,
+		ShellPath:            cfg.Shell.Path,
+		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
+		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
+		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
+		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+		Store:                st,
+		Bus:                  bus,
+		Hooks:                parseHooksFromConfig(cfg.Hooks),
+		Perm:                 perm,
+		Registry:             registry,
+		ResolveProvider:      resolver,
+		MemoryLoader:         memLoader,
+		SubtreeLoader:        afercontext.LoadSubtree,
+		CompactSummarizer:    summarizer,
+		AutoCompact:          cfg.AutoCompact,
+		Diagnostics:          lspDiagnosticsFn(lspMgr),
 		OnBeforeFileWrite: func(sessionID, p string) {
 			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
 		},
@@ -848,23 +854,28 @@ func makeTaskFnWithContext(root, primaryModel string, st *store.Store, bus *even
 			model = primaryModel
 		}
 		child := agent.New(agent.Options{
-			Model:               model,
-			System:              def.System,
-			SystemAppend:        harness.DefaultTaskPrompt,
-			HarnessLoader:       func() *harness.Spec { return harness.LoadForProject(root) },
-			ProjectDir:          root,
-			Store:               st,
-			Bus:                 bus,
-			Perm:                perm,
-			Registry:            registry,
-			ResolveProvider:     resolver,
-			MaxRounds:           def.MaxRounds,
-			MaxTokens:           cfg.AgentTuning(agentName).MaxTokens,
-			ReasoningEffort:     cfg.AgentTuning(agentName).ReasoningEffort,
-			IsSubagent:          true,
-			SessionAllowedTools: def.Tools,
-			Telemetry:           rec,
-			SessionKind:         "subagent",
+			Model:                model,
+			System:               def.System,
+			SystemAppend:         harness.DefaultTaskPrompt,
+			HarnessLoader:        func() *harness.Spec { return harness.LoadForProject(root) },
+			ProjectDir:           root,
+			ShellPath:            cfg.Shell.Path,
+			ShellArgs:            append([]string(nil), cfg.Shell.Args...),
+			BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
+			BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
+			BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+			Store:                st,
+			Bus:                  bus,
+			Perm:                 perm,
+			Registry:             registry,
+			ResolveProvider:      resolver,
+			MaxRounds:            def.MaxRounds,
+			MaxTokens:            cfg.AgentTuning(agentName).MaxTokens,
+			ReasoningEffort:      cfg.AgentTuning(agentName).ReasoningEffort,
+			IsSubagent:           true,
+			SessionAllowedTools:  def.Tools,
+			Telemetry:            rec,
+			SessionKind:          "subagent",
 			OnBeforeFileWrite: func(sessionID, p string) {
 				_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
 			},
