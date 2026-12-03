@@ -1955,5 +1955,15 @@ func (a *App) resolveAttachments(prompt string) ([]schema.AttachmentData, error)
 	if a.permEngine != nil {
 		canRead = a.permEngine.ReadPathAllowed
 	}
-	return tools.ResolveAttachments(a.Root, prompt, nil, canRead)
+	allowOutside := func(path string) bool {
+		if a.permEngine != nil && a.permEngine.PathWithinWorkspace(path) {
+			return true
+		}
+		// Clipboard images are explicit user-selected attachments created by
+		// affer itself in the private data directory.
+		attachmentsDir := filepath.Join(a.dataDir, "attachments")
+		rel, err := filepath.Rel(paths.CanonicalPath(attachmentsDir), paths.CanonicalPath(path))
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return tools.ResolveAttachments(a.Root, prompt, nil, canRead, allowOutside)
 }

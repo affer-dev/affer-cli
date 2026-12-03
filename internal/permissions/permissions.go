@@ -601,6 +601,36 @@ func (e *Engine) AdditionalDirsList() []string {
 	return append([]string(nil), e.Cfg.AdditionalDirs...)
 }
 
+// PathWithinWorkspace reports whether path resolves inside Root or an
+// additional directory. It is used for user-selected content that is not
+// itself a mutating tool call.
+func (e *Engine) PathWithinWorkspace(path string) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	root := e.Cfg.Root
+	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
+	e.mu.RUnlock()
+	canon := paths.CanonicalPath(path)
+	inside := func(base string) bool {
+		if strings.TrimSpace(base) == "" {
+			return false
+		}
+		rel, err := filepath.Rel(paths.CanonicalPath(base), canon)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if inside(root) {
+		return true
+	}
+	for _, dir := range addDirs {
+		if inside(dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // ReadPathAllowed applies read restrictions to each file selected by a search.
 func (e *Engine) ReadPathAllowed(path string) bool {
 	if e == nil {

@@ -218,6 +218,8 @@ func stripUntrustedProject(layer map[string]any) []string {
 			drop(sm, "args", "mcpServers."+name+".args")
 			drop(sm, "url", "mcpServers."+name+".url")
 			drop(sm, "env", "mcpServers."+name+".env")
+			drop(sm, "headers", "mcpServers."+name+".headers")
+			drop(sm, "transport", "mcpServers."+name+".transport")
 		}
 	}
 

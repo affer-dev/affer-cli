@@ -501,7 +501,7 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}()
 	defer close(done)
 
-	attachments, aerr := tools.ResolveAttachments(root, flags.Prompt, flags.Images, perm.ReadPathAllowed)
+	attachments, aerr := tools.ResolveAttachments(root, flags.Prompt, flags.Images, perm.ReadPathAllowed, perm.PathWithinWorkspace)
 	if aerr != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", aerr)
 		return RunResult{SessionID: sessionID}, ExitUsage
