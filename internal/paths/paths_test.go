@@ -85,6 +85,15 @@ func TestFindProjectRootAbsFallback(t *testing.T) {
 	}
 }
 
+func canonicalMissingForTest(t *testing.T, path string) string {
+	t.Helper()
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(parent, filepath.Base(path))
+}
+
 func TestCanonicalPathResolvesDanglingLinks(t *testing.T) {
 	root, outside := t.TempDir(), t.TempDir()
 	for _, tail := range []string{"missing.txt", filepath.Join("missing-dir", "new.txt")} {
@@ -93,10 +102,10 @@ func TestCanonicalPathResolvesDanglingLinks(t *testing.T) {
 		if err := os.Symlink(target, link); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
-		if got := CanonicalPath(link); got != filepath.Clean(target) {
+		if got := CanonicalPath(link); got != canonicalMissingForTest(t, target) {
 			t.Errorf("dangling link resolved to %q, want %q", got, target)
 		}
-		if got := CanonicalPath(filepath.Join(link, "child.txt")); got != filepath.Join(target, "child.txt") {
+		if got := CanonicalPath(filepath.Join(link, "child.txt")); got != filepath.Join(canonicalMissingForTest(t, target), "child.txt") {
 			t.Errorf("dangling parent link resolved to %q", got)
 		}
 	}

@@ -190,7 +190,7 @@ func attachmentBlobPath(blobDir string, data []byte, mime string) string {
 	case "image/webp":
 		ext = ".webp"
 	}
-	return filepath.Join(blobDir, fmt.Sprintf("%x%s", sum[:16], ext))
+	return filepath.Join(blobDir, fmt.Sprintf("%x%s", sum[:], ext))
 }
 
 func persistAttachmentBlob(data []byte, mime, blobDir string) (string, error) {

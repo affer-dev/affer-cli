@@ -25,6 +25,7 @@ func markFileRead(t *testing.T, ctx *Context, path string) {
 }
 
 // --- Section 14 invariant 1: bash injection detector ---
+
 func TestHasBashInjection(t *testing.T) {
 	if !HasBashInjection("ls >& /tmp/out") {
 		t.Error(">& file must be detected as injection")
@@ -469,7 +470,7 @@ func TestToolsTier3Fixes(t *testing.T) {
 	if res := run(t, ctxCwd, "bash", `{"command":"cd pkg && pwd"}`); res.IsErr {
 		t.Fatalf("cd pkg failed: %q", res.Output)
 	}
-	if filepath.Clean(cwd) != filepath.Clean(filepath.Join(dir, "pkg")) {
+	if filepath.Clean(cwd) != canonicalExistingForTest(t, filepath.Join(dir, "pkg")) {
 		t.Fatalf("expected persisted cwd %s, got %s", filepath.Join(dir, "pkg"), cwd)
 	}
 

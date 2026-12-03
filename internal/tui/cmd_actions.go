@@ -640,8 +640,8 @@ func sameDirPath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
+	ca := paths.CanonicalPath(a)
+	cb := paths.CanonicalPath(b)
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(ca, cb)
 	}

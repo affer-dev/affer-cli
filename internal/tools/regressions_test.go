@@ -11,6 +11,15 @@ import (
 	"unicode/utf8"
 )
 
+func canonicalExistingForTest(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	return filepath.Clean(resolved)
+}
+
 func TestShellCommandPositionsAndLiteralArguments(t *testing.T) {
 	for _, command := range []string{
 		"if true; then curl https://example.invalid; fi", "{ curl https://example.invalid; }",
@@ -45,7 +54,7 @@ func TestBashPersistsCwdAfterFailureAndCancels(t *testing.T) {
 	cwd := root
 	ctx.Cwd = &cwd
 	res := run(t, ctx, "bash", `{"command":"cd 'child dir'; printf before-failure; false"}`)
-	if !res.IsErr || !strings.Contains(res.Output, "before-failure") || cwd != child {
+	if !res.IsErr || !strings.Contains(res.Output, "before-failure") || filepath.Clean(cwd) != canonicalExistingForTest(t, child) {
 		t.Fatalf("failed command lost status, evidence, or cwd: cwd=%q result=%+v", cwd, res)
 	}
 	res = run(t, ctx, "bash", `{"command":"printf next-cwd; test -d ."}`)
