@@ -11,8 +11,8 @@
 [![npm](https://img.shields.io/npm/v/@affer-dev/cli?style=flat-square&logo=npm&logoColor=white&color=CB3837)](https://www.npmjs.com/package/@affer-dev/cli)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
 [![Single Static Binary](https://img.shields.io/badge/CGO-0%20(SQLite%20WAL)-9ECE6A?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/go.mod)
-[![Themes](https://img.shields.io/badge/Themes-4%20Built--in-D97757?style=flat-square)](#themes)
-[![License: MIT](https://img.shields.io/badge/License-MIT-7AA2F7?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/LICENSE)
+[![Themes](https://img.shields.io/badge/Themes-4%20Built--in-E07A5F?style=flat-square)](#themes)
+[![License: MIT](https://img.shields.io/badge/License-MIT-A6ACB8?style=flat-square)](https://github.com/affer-dev/affer-cli/blob/main/LICENSE)
 
 [Quick Start](#quick-start) · [Interactive TUI](#interactive-tui) · [Split-Pane Diff](#split-pane-diff-viewer) · [Self-Improvement (RSI)](#recursive-self-improvement-rsi) · [CLI Reference](#cli-reference) · [Architecture](#architecture) · [Security](SECURITY.md)
 
@@ -21,7 +21,7 @@
 ---
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/tui-workspace.png" alt="affer interactive terminal UI workspace showing welcome card, tool execution, markdown reply, and composer" width="92%" />
+  <img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/tui-workspace.png" alt="affer interactive terminal UI workspace showing gradient sunrise welcome card, tool execution, markdown reply, and single-row composer" width="92%" />
 </p>
 
 ## Why affer?
@@ -121,7 +121,11 @@ affer --no-telemetry ...                # one invocation
 
 ## Interactive TUI
 
-Launch `affer` (or `affer tui`) in any workspace for the full terminal environment:
+Launch `affer` (or `affer tui`) in any workspace for the updated transparent terminal interface — featuring a centered half-block gradient sunrise card (with responsive single-column stacking below 80 columns), unified terracotta (`#E07A5F`) & amber (`#E5A93C`) accents, a single-row left/right `context` + `● model` status bar, and an accent-highlighted input composer:
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/affer-dev/affer-cli/main/docs/assets/tui-welcome.png" alt="affer centered welcome screen with 3-shade warm sunrise emblem, highlighted tips, single-row status bar, focused input box, and warning mode indicator" width="92%" />
+</p>
 
 ### Split-Pane `/diff` Viewer
 
@@ -222,7 +226,7 @@ For vulnerability reports, see [SECURITY.md](SECURITY.md).
 
 Switch themes live with `/theme <name>` or `Ctrl+T`:
 
-- **`affer`** — Matte charcoal (`#181818`) with warm terracotta (`#D97757`) & ice-blue (`#7AA2F7`) accents
+- **`affer`** — Native terminal surface with warm terracotta (`#E07A5F`), amber warning (`#E5A93C`), and 3-tier neutral slate text (`#ECEEF2` · `#A6ACB8` · `#636976`)
 - **`catppuccin`** — Mocha palette (`#1E1E2E`) with lavender (`#CBA6F7`) & green (`#A6E3A1`)
 - **`gruvbox`** — Retro dark (`#282828`) with warm orange (`#FE8019`) & yellow (`#B8BB26`)
 - **`tokyonight`** — Deep indigo (`#1A1B26`) with cyan (`#7DCFFF`) & cobalt (`#7AA2F7`)
