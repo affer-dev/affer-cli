@@ -8,72 +8,55 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-func TestBannerLogoFeaturesAndAlignment(t *testing.T) {
-	if len(bannerLogo) != 7 {
-		t.Fatalf("logo has %d lines, want 7", len(bannerLogo))
+func TestBannerLogoShapeAndAlignment(t *testing.T) {
+	if len(bannerLogo) != 5 {
+		t.Fatalf("logo has %d lines, want 5", len(bannerLogo))
 	}
 	width := ansi.StringWidth(bannerLogo[0][0].text)
 	for i, line := range bannerLogo {
-		var plain strings.Builder
 		w := 0
 		for _, seg := range line {
-			plain.WriteString(seg.text)
 			w += ansi.StringWidth(seg.text)
 		}
 		if w != width {
-			t.Errorf("logo line %d width = %d, want %d: %q", i, w, width, plain.String())
+			t.Errorf("logo line %d width = %d, want %d", i, w, width)
 		}
 	}
-	plain := ""
-	for _, line := range bannerLogo {
-		for _, seg := range line {
-			plain += seg.text
+	// Three warm gradient bands crown->mid->base above two horizon bars.
+	wantTones := []logoTone{logoSunTop, logoSunMid, logoSunBase, logoBar1, logoBar2}
+	for i, want := range wantTones {
+		if bannerLogo[i][0].tone != want {
+			t.Errorf("line %d tone = %v, want %v", i, bannerLogo[i][0].tone, want)
 		}
 	}
-	for _, want := range []string{"╭╮  ╭╮", "●  ●", "╰──╯", "█", "╰─╯╰─╯"} {
-		if !strings.Contains(plain, want) {
-			t.Errorf("logo missing %q: %q", want, plain)
-		}
+	bar1 := strings.TrimSpace(bannerLogo[3][0].text)
+	bar2 := strings.TrimSpace(bannerLogo[4][0].text)
+	if ansi.StringWidth(bar1) <= ansi.StringWidth(bar2) {
+		t.Errorf("expected upper bar (%d) wider than lower bar (%d)", ansi.StringWidth(bar1), ansi.StringWidth(bar2))
 	}
 }
 
-func TestBannerLogoTonesUseGreyAndOrange(t *testing.T) {
+func TestBannerLogoTonesTransparentGradient(t *testing.T) {
 	for _, name := range ThemeNames() {
 		t.Run(name, func(t *testing.T) {
 			th := NewTheme(builtinPalettes[name], false)
 			tones := bannerLogoTones(th)
-			accent := lipgloss.Color(th.Palette.Accent)
-			grey := lipgloss.Color(th.Palette.UserBar)
-			ink := lipgloss.Color(th.Palette.SelectFg)
-			checks := []struct {
-				tone logoTone
-				fg   lipgloss.TerminalColor
-				bg   lipgloss.TerminalColor
-			}{
-				{logoOutline, accent, lipgloss.Color(th.Palette.Surface)},
-				{logoFill, accent, grey},
-				{logoCursor, ink, accent},
-				{logoMuted, lipgloss.Color(th.Palette.Dim), lipgloss.Color(th.Palette.Surface)},
+
+			if got := tones[logoSunTop].GetForeground(); got != lipgloss.Color(th.Palette.Strong) {
+				t.Errorf("%s logoSunTop foreground = %v, want %v", name, got, th.Palette.Strong)
 			}
-			for _, c := range checks {
-				st := tones[c.tone]
-				if got := st.GetForeground(); got != c.fg {
-					t.Errorf("%s tone %d foreground = %v, want %v", name, c.tone, got, c.fg)
-				}
-				if got := st.GetBackground(); got != c.bg {
-					t.Errorf("%s tone %d background = %v, want %v", name, c.tone, got, c.bg)
-				}
+			if got := tones[logoSunBase].GetForeground(); got != lipgloss.Color(th.Palette.Accent) {
+				t.Errorf("%s logoSunBase foreground = %v, want %v", name, got, th.Palette.Accent)
 			}
-			for _, banned := range []lipgloss.Color{
-				lipgloss.Color(th.Palette.Success),
-				lipgloss.Color(th.Palette.Strong),
-				lipgloss.Color(th.Palette.Tool),
-			} {
-				for _, tone := range []logoTone{logoOutline, logoFill, logoCursor, logoMuted} {
-					st := tones[tone]
-					if st.GetForeground() == banned || st.GetBackground() == banned {
-						t.Errorf("%s tone %d uses off-palette color %v", name, tone, banned)
-					}
+			if got := tones[logoBar1].GetForeground(); got != lipgloss.Color(th.Palette.Secondary) {
+				t.Errorf("%s logoBar1 foreground = %v, want %v", name, got, th.Palette.Secondary)
+			}
+			if got := tones[logoBar2].GetForeground(); got != lipgloss.Color(th.Palette.Dim) {
+				t.Errorf("%s logoBar2 foreground = %v, want %v", name, got, th.Palette.Dim)
+			}
+			for _, tone := range []logoTone{logoSunTop, logoSunMid, logoSunBase, logoBar1, logoBar2} {
+				if bg := tones[tone].GetBackground(); bg != (lipgloss.NoColor{}) {
+					t.Errorf("%s tone %v should inherit transparent background, got %v", name, tone, bg)
 				}
 			}
 		})
@@ -87,9 +70,64 @@ func TestBannerLogoRendersUnderNoColor(t *testing.T) {
 	if strings.Contains(out, "\x1b[") {
 		t.Fatalf("no-color banner contains ANSI: %q", out)
 	}
-	for _, want := range []string{"●  ●", "╰──╯", "█"} {
+	for _, want := range []string{"▄▄██████▄▄", "▄████████████▄", "▀▀▀▀▀▀▀▀▀▀▀▀▀▀", "▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀", "▀▀▀▀▀▀▀▀▀▀"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no-color banner missing %q", want)
 		}
+	}
+}
+
+func TestRenderBannerDomainStripWidthCapAndResponsive(t *testing.T) {
+	th := NewTheme(builtinPalettes["affer"], true)
+
+	// Wide (160 cols): domain stripped, max card width capped at 100 and centered cleanly.
+	wide := RenderBanner(BannerInfo{
+		AppName: "affer",
+		Version: "0.0.3",
+		User:    `AKHILESH\arkyyf`,
+		Model:   "openrouter/baidu/very-long-organization/model-name-that-exceeds-column-width",
+		Cwd:     `C:\Users\arkyyf`,
+	}, th, 160)
+	if !strings.Contains(wide, "Welcome back, arkyyf!") {
+		t.Fatalf("expected stripped username in banner, got:\n%s", wide)
+	}
+	if strings.Contains(wide, `AKHILESH\`) {
+		t.Fatalf("expected domain prefix stripped from banner, got:\n%s", wide)
+	}
+	wideLines := strings.Split(wide, "\n")
+	if got := ansi.StringWidth(wideLines[0]); got != 130 { // marginLeft (160-100)/2=30 + cardW 100
+		t.Fatalf("wide line width = %d, want 130 (30 margin + 100 card)", got)
+	}
+	if strings.Contains(wideLines[1], "│   ") {
+		// Inner padding row has outer borders only (inset vertical column divider).
+		t.Logf("row 1: %q", wideLines[1])
+	}
+	if strings.Count(wideLines[1], "│") != 2 {
+		t.Fatalf("top inner padding row should not draw center column divider, got %q", wideLines[1])
+	}
+	if strings.Count(wideLines[2], "│") != 3 {
+		t.Fatalf("content row should draw inset center column divider, got %q", wideLines[2])
+	}
+
+	// Narrow (< 80 cols): stacks columns vertically without corner bleed or jagged widths.
+	narrow := RenderBanner(BannerInfo{
+		AppName: "affer",
+		Version: "0.0.3",
+		User:    `CORP\dev`,
+		Model:   "openrouter/very-long-provider-name/very-long-model-name-for-compact-view",
+		Cwd:     `C:\Users\dev`,
+	}, th, 72)
+	narrowLines := strings.Split(narrow, "\n")
+	wantW := ansi.StringWidth(narrowLines[0])
+	for i, l := range narrowLines {
+		if w := ansi.StringWidth(l); w != wantW {
+			t.Errorf("narrow line %d width = %d, want %d: %q", i, w, wantW, l)
+		}
+	}
+	if !strings.Contains(narrow, "Tips for getting started") || !strings.Contains(narrow, "Welcome back, dev!") {
+		t.Fatalf("narrow stacked banner missing core sections:\n%s", narrow)
+	}
+	if !strings.Contains(narrow, "…") {
+		t.Fatalf("expected long model name truncated with ellipsis in narrow view:\n%s", narrow)
 	}
 }

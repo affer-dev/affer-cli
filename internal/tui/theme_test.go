@@ -9,7 +9,7 @@ func TestAllThemesHaveNonZeroPalettes(t *testing.T) {
 	for _, name := range ThemeNames() {
 		th := NewTheme(builtinPalettes[name], false)
 		p := th.Palette
-		for _, c := range []string{p.Accent, p.Dim, p.Error, p.Success, p.Border, p.Text, p.Bg} {
+		for _, c := range []string{p.Accent, p.Secondary, p.Dim, p.Warning, p.Error, p.Success, p.Border, p.Text, p.Bg} {
 			if c == "" {
 				t.Errorf("theme %s has an empty color", name)
 			}
@@ -34,7 +34,7 @@ func TestNoColorYieldsZeroColors(t *testing.T) {
 		t.Error("NoColor not detected")
 	}
 	p := th.Palette
-	for _, c := range []string{p.Accent, p.Dim, p.Error, p.Success, p.Border, p.Text, p.Bg} {
+	for _, c := range []string{p.Accent, p.Secondary, p.Dim, p.Warning, p.Error, p.Success, p.Border, p.Text, p.Bg} {
 		if c != "" {
 			t.Errorf("NO_COLOR but color %q set", c)
 		}

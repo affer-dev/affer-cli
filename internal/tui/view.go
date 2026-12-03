@@ -36,11 +36,11 @@ const (
 var userNameOnce sync.Once
 var userName string
 
-// currentUserName returns the OS username once, "" on failure.
+// currentUserName returns the OS username once (stripping Windows domain prefixes), "" on failure.
 func currentUserName() string {
 	userNameOnce.Do(func() {
 		if u, err := user.Current(); err == nil {
-			userName = u.Username
+			userName = cleanUserName(u.Username)
 		}
 	})
 	return userName
@@ -1013,41 +1013,41 @@ func (m model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m model) renderFooter(maxScrollOff int) string {
 	t := m.app.Theme
 	running := m.app.IsRunning()
-	var footBuf strings.Builder
-	// Keep one blank breathing line between transcript content and footer controls.
-	footBuf.WriteString("\n")
+	focused := m.modal == modalNone && m.req == nil
+
+	// Lead with one blank breathing line above footer controls.
+	footParts := []string{""}
 	if s := RenderStatus(m.app.VM, t, m.elapsed()); s != "" {
-		footBuf.WriteString(s + "\n")
+		footParts = append(footParts, s)
 	}
 	if m.req != nil {
-		footBuf.WriteString(m.renderRequestPrompt() + "\n")
+		footParts = append(footParts, m.renderRequestPrompt())
 	}
 	if m.confirm && !running {
-		footBuf.WriteString(t.Error.Render("press Ctrl+C again to quit") + "\n")
+		footParts = append(footParts, t.Error.Render("press Ctrl+C again to quit"))
 	}
 	if m.scrollOffset > 0 && maxScrollOff > 0 {
 		clamped := min(m.scrollOffset, maxScrollOff)
 		if m.scrollPinned {
 			clamped = max(0, maxScrollOff-m.scrollTop)
 		}
-		footBuf.WriteString(t.Dim.Render(fmt.Sprintf("↑ scrolled %d / %d lines (pgdn/esc to return)", clamped, maxScrollOff)) + "\n")
+		footParts = append(footParts, t.Dim.Render(fmt.Sprintf("↑ scrolled %d / %d lines (pgdn/esc to return)", clamped, maxScrollOff)))
 	}
 	if matches := m.completionMatches(); len(matches) > 0 {
 		m.clampSlashIdx(matches)
-		footBuf.WriteString(renderSlashPopup(matches, m.slashIdx, m.width, t) + "\n")
+		footParts = append(footParts, renderSlashPopup(matches, m.slashIdx, m.width, t))
 		if running {
-			footBuf.WriteString(RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()) + "\n")
+			footParts = append(footParts, RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()))
 		}
 	} else if m.hasNoSlashMatchPopup() {
-		footBuf.WriteString(renderNoMatchSlashPopup(m.width, t) + "\n")
+		footParts = append(footParts, renderNoMatchSlashPopup(m.width, t))
 		if running {
-			footBuf.WriteString(RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()) + "\n")
+			footParts = append(footParts, RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()))
 		}
-	} else {
-		if running {
-			footBuf.WriteString(RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()) + "\n")
-		}
-		footBuf.WriteString("\n")
+	} else if running {
+		footParts = append(footParts, RenderRunningHintWithQueue(t, m.width, m.app.QueuedCount()))
+		// Keep one blank gap between streaming hint and combined status/composer block.
+		footParts = append(footParts, "")
 	}
 
 	curProv, _ := ai.ParseModelRef(m.app.ModelRef())
@@ -1065,8 +1065,9 @@ func (m model) renderFooter(maxScrollOff int) string {
 		if m.historyMatch >= 0 && m.historyMatch < len(m.history) {
 			match = m.history[m.historyMatch]
 		}
-		footBuf.WriteString("\n" + t.Dim.Render(ansi.Truncate("history search: "+m.historyQuery+" → "+match, max(20, m.width), "…")))
+		footParts = append(footParts, t.Dim.Render(ansi.Truncate("history search: "+m.historyQuery+" → "+match, max(20, m.width), "…")))
 	}
+
 	used, limit, cost := m.app.ContextUsage()
 	meter := fmt.Sprintf("context %d tokens · $%.4f", used, cost)
 	if limit > 0 {
@@ -1075,15 +1076,9 @@ func (m model) renderFooter(maxScrollOff int) string {
 	if m.app.PricingUnknown() {
 		meter = strings.ReplaceAll(meter, fmt.Sprintf("$%.4f", cost), fmt.Sprintf("known $%.4f (partial; rates unknown)", cost))
 	}
-	footBuf.WriteString("\n" + t.Dim.Render(ansi.Truncate(meter, max(20, m.width), "…")))
-	// Keep the extra breathing line while a scrolled/running transcript is
-	// visible; avoid consuming the last viewport row on a fresh short session.
-	composerGap := "\n"
-	if running && m.scrollOffset > 0 {
-		composerGap = "\n\n"
-	}
-	footBuf.WriteString(composerGap + renderComposer(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, vimTag))
-	return footBuf.String()
+
+	footParts = append(footParts, renderComposer(m.app.Input, m.cursor, t, m.width, m.app.ModelRef(), m.app.PermMode(), hasAuth, running, focused, vimTag, meter))
+	return strings.Join(footParts, "\n")
 }
 
 func (m model) layoutParts() (bodyLines []string, vpH int, footStr string) {
@@ -1154,12 +1149,17 @@ func (m model) View() string {
 			}
 			bodyStr = strings.Join(lines[start:end], "\n")
 		} else {
-			// Pad between body and footer so the composer stays docked at the bottom.
+			// When chat history is empty, vertically center the welcome card in the
+			// empty viewport; once messages exist, keep transcript top-aligned.
 			padLines := vpH - len(lines)
-			bodyStr = strings.Join(lines, "\n")
-			if padLines > 0 {
-				bodyStr += strings.Repeat("\n", padLines)
+			emptyHistory := m.app.VM == nil || (len(m.app.VM.Messages) == 0 && m.app.VM.Notice == "" && m.app.VM.Error == "")
+			topPad := 0
+			botPad := padLines
+			if emptyHistory && padLines > 1 {
+				topPad = padLines / 2
+				botPad = padLines - topPad
 			}
+			bodyStr = strings.Repeat("\n", topPad) + strings.Join(lines, "\n") + strings.Repeat("\n", max(0, botPad))
 		}
 	} else {
 		bodyStr = strings.Join(lines, "\n")

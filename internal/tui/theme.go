@@ -16,24 +16,26 @@ import (
 // user-message bar background, DiffAdd / DiffDel are the faint green/red
 // backgrounds used in diff blocks.
 type Palette struct {
-	Name     string
-	Accent   string
-	Dim      string
-	Error    string
-	Success  string
-	Border   string
-	Text     string
-	Bg       string
-	Surface  string
-	SelectFg string
-	Tool     string
-	UserBar  string
-	DiffAdd  string
-	DiffDel  string
-	Strong   string
-	Em       string
-	Code     string
-	CodeBg   string
+	Name      string
+	Accent    string
+	Dim       string
+	Secondary string
+	Warning   string
+	Error     string
+	Success   string
+	Border    string
+	Text      string
+	Bg        string
+	Surface   string
+	SelectFg  string
+	Tool      string
+	UserBar   string
+	DiffAdd   string
+	DiffDel   string
+	Strong    string
+	Em        string
+	Code      string
+	CodeBg    string
 }
 
 // Theme bundles a palette with ready-to-use lipgloss styles. When
@@ -42,8 +44,10 @@ type Theme struct {
 	Palette   Palette
 	NoColor   bool
 	Text      lipgloss.Style
+	Secondary lipgloss.Style
 	Dim       lipgloss.Style
 	Accent    lipgloss.Style
+	Warning   lipgloss.Style
 	Error     lipgloss.Style
 	Success   lipgloss.Style
 	Border    lipgloss.Style
@@ -71,84 +75,92 @@ type Theme struct {
 
 var builtinPalettes = map[string]Palette{
 	"affer": {
-		Name:     "affer",
-		Accent:   "#D97757",
-		Dim:      "#767676",
-		Error:    "#F7768E",
-		Success:  "#9ECE6A",
-		Border:   "#4A4A4A",
-		Text:     "#D4D4D4",
-		Bg:       "#181818",
-		Surface:  "#1A1A1E",
-		SelectFg: "#141414",
-		Tool:     "#7AA2F7",
-		UserBar:  "#2A2A2E",
-		DiffAdd:  "23",
-		DiffDel:  "52",
-		Strong:   "#F2CC8F",
-		Em:       "#B4BEFE",
-		Code:     "#7DCFFF",
-		CodeBg:   "#25262C",
+		Name:      "affer",
+		Accent:    "#E07A5F",
+		Dim:       "#636976",
+		Secondary: "#A6ACB8",
+		Warning:   "#E5A93C",
+		Error:     "#E06C75",
+		Success:   "#9ECE6A",
+		Border:    "#3A3F4B",
+		Text:      "#ECEEF2",
+		Bg:        "#181818",
+		Surface:   "#1A1A1E",
+		SelectFg:  "#141414",
+		Tool:      "#7AA2F7",
+		UserBar:   "#22252C",
+		DiffAdd:   "23",
+		DiffDel:   "52",
+		Strong:    "#F2B866",
+		Em:        "#E89B7E",
+		Code:      "#A6ACB8",
+		CodeBg:    "#22252C",
 	},
 	"catppuccin": {
-		Name:     "catppuccin",
-		Accent:   "#CBA6F7",
-		Dim:      "#6C7086",
-		Error:    "#F38BA8",
-		Success:  "#A6E3A1",
-		Border:   "#45475A",
-		Text:     "#CDD6F4",
-		Bg:       "#1E1E2E",
-		Surface:  "#181825",
-		SelectFg: "#11111B",
-		Tool:     "#89B4FA",
-		UserBar:  "#313244",
-		DiffAdd:  "23",
-		DiffDel:  "52",
-		Strong:   "#F9E2AF",
-		Em:       "#F5C2E7",
-		Code:     "#94E2D5",
-		CodeBg:   "#313244",
+		Name:      "catppuccin",
+		Accent:    "#CBA6F7",
+		Dim:       "#6C7086",
+		Secondary: "#BAC2DE",
+		Warning:   "#F9E2AF",
+		Error:     "#F38BA8",
+		Success:   "#A6E3A1",
+		Border:    "#45475A",
+		Text:      "#CDD6F4",
+		Bg:        "#1E1E2E",
+		Surface:   "#181825",
+		SelectFg:  "#11111B",
+		Tool:      "#89B4FA",
+		UserBar:   "#313244",
+		DiffAdd:   "23",
+		DiffDel:   "52",
+		Strong:    "#F9E2AF",
+		Em:        "#F5C2E7",
+		Code:      "#94E2D5",
+		CodeBg:    "#313244",
 	},
 	"gruvbox": {
-		Name:     "gruvbox",
-		Accent:   "#FE8019",
-		Dim:      "#928374",
-		Error:    "#FB4934",
-		Success:  "#B8BB26",
-		Border:   "#504945",
-		Text:     "#EBDBB2",
-		Bg:       "#282828",
-		Surface:  "#1D2021",
-		SelectFg: "#1D2021",
-		Tool:     "#83A598",
-		UserBar:  "#3C3836",
-		DiffAdd:  "23",
-		DiffDel:  "52",
-		Strong:   "#FABD2F",
-		Em:       "#D3869B",
-		Code:     "#8EC07C",
-		CodeBg:   "#32302F",
+		Name:      "gruvbox",
+		Accent:    "#FE8019",
+		Dim:       "#928374",
+		Secondary: "#BDAE93",
+		Warning:   "#FABD2F",
+		Error:     "#FB4934",
+		Success:   "#B8BB26",
+		Border:    "#504945",
+		Text:      "#EBDBB2",
+		Bg:        "#282828",
+		Surface:   "#1D2021",
+		SelectFg:  "#1D2021",
+		Tool:      "#83A598",
+		UserBar:   "#3C3836",
+		DiffAdd:   "23",
+		DiffDel:   "52",
+		Strong:    "#FABD2F",
+		Em:        "#D3869B",
+		Code:      "#8EC07C",
+		CodeBg:    "#32302F",
 	},
 	"tokyonight": {
-		Name:     "tokyonight",
-		Accent:   "#7DCFFF",
-		Dim:      "#565F89",
-		Error:    "#F7768E",
-		Success:  "#9FE6A0",
-		Border:   "#292E42",
-		Text:     "#C0CAF5",
-		Bg:       "#1A1B26",
-		Surface:  "#16161E",
-		SelectFg: "#15161E",
-		Tool:     "#7AA2F7",
-		UserBar:  "#292E42",
-		DiffAdd:  "23",
-		DiffDel:  "52",
-		Strong:   "#E0AF68",
-		Em:       "#BB9AF7",
-		Code:     "#73DACA",
-		CodeBg:   "#24283B",
+		Name:      "tokyonight",
+		Accent:    "#7DCFFF",
+		Dim:       "#565F89",
+		Secondary: "#A9B1D6",
+		Warning:   "#E0AF68",
+		Error:     "#F7768E",
+		Success:   "#9FE6A0",
+		Border:    "#292E42",
+		Text:      "#C0CAF5",
+		Bg:        "#1A1B26",
+		Surface:   "#16161E",
+		SelectFg:  "#15161E",
+		Tool:      "#7AA2F7",
+		UserBar:   "#292E42",
+		DiffAdd:   "23",
+		DiffDel:   "52",
+		Strong:    "#E0AF68",
+		Em:        "#BB9AF7",
+		Code:      "#73DACA",
+		CodeBg:    "#24283B",
 	},
 }
 
@@ -180,15 +192,25 @@ func NewTheme(p Palette, noColor bool) Theme {
 	}
 	t := Theme{Palette: p, NoColor: noColor}
 	c := func(s string) lipgloss.Color { return lipgloss.Color(s) }
+	sec := p.Secondary
+	if sec == "" {
+		sec = p.Text
+	}
+	warn := p.Warning
+	if warn == "" {
+		warn = p.Error
+	}
 	t.Text = lipgloss.NewStyle().Foreground(c(p.Text))
+	t.Secondary = lipgloss.NewStyle().Foreground(c(sec))
 	t.Dim = lipgloss.NewStyle().Foreground(c(p.Dim))
 	t.Accent = lipgloss.NewStyle().Foreground(c(p.Accent))
+	t.Warning = lipgloss.NewStyle().Foreground(c(warn))
 	t.Error = lipgloss.NewStyle().Foreground(c(p.Error))
 	t.Success = lipgloss.NewStyle().Foreground(c(p.Success))
 	t.Border = lipgloss.NewStyle().Foreground(c(p.Border))
 	t.ToolRow = lipgloss.NewStyle().Foreground(c(p.Text))
 	t.ToolName = lipgloss.NewStyle().Foreground(c(p.Tool))
-	t.InputBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(c(p.Border)).Padding(0, 1)
+	t.InputBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(c(p.Border)).Padding(0, 2)
 	t.UserMsg = lipgloss.NewStyle().Background(c(p.UserBar)).Padding(0, 1)
 	t.Thinking = lipgloss.NewStyle().Foreground(c(p.Dim))
 	t.StatusMsg = lipgloss.NewStyle().Foreground(c(p.Dim))

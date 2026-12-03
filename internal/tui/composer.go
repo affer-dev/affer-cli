@@ -64,9 +64,22 @@ func visibleComposerLines(text string, cursor, width int) []string {
 	return out
 }
 
+func composerPadX(width int) int {
+	if width < 40 {
+		return 1
+	}
+	return 2
+}
+
+func composerWrapWidth(width int) int {
+	w := max(24, width)
+	innerW := max(12, w-2-composerPadX(w)*2)
+	return max(4, innerW-3) // "> " prompt + cursor cell
+}
+
 func (m *model) moveInputVertical(delta int) bool {
 	runes := []rune(m.app.Input)
-	rows := inputRows(m.app.Input, max(4, max(24, m.width)-7))
+	rows := inputRows(m.app.Input, composerWrapWidth(m.width))
 	row := cursorInputRow(rows, m.cursor)
 	next := row + delta
 	if next < 0 || next >= len(rows) {

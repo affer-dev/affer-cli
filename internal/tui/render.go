@@ -547,50 +547,87 @@ func RenderPrompt(input string, t Theme, width int, modelRef, mode string) strin
 	return RenderComposer(input, len([]rune(input)), t, width, modelRef, mode, true)
 }
 
-// RenderComposer renders the bottom-docked composer in the unified affer surface theme.
+// RenderComposer renders the bottom-docked composer with transparent/native styling.
 func RenderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth bool) string {
-	return renderComposer(input, cursor, t, width, modelRef, mode, hasAuth, false, "")
+	return renderComposer(input, cursor, t, width, modelRef, mode, hasAuth, false, true, "", "")
 }
 
-func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running bool, vimTag string) string {
+func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string) string {
 	if width < 24 {
 		width = 24
 	}
 	var b strings.Builder
 
-	// Right-aligned model pill above composer card.
-	var modelLine string
+	// Single-row status bar above composer: context meter left, active model indicator right.
+	modelPlain := modelRef
+	var rightStatus string
 	if hasAuth {
-		modelLine = t.Accent.Render("● ") + t.Dim.Render(modelRef+" · /model · ctrl+p")
+		modelPlain = "● " + modelRef
+		rightStatus = t.Accent.Render("● ") + t.Secondary.Render(modelRef)
 	} else if strings.TrimSpace(modelRef) == "" {
-		modelLine = t.Error.Render("⚠ no model connected · /connect") + t.Dim.Render(" · /model")
+		modelPlain = "⚠ no model connected · /connect"
+		rightStatus = t.Error.Render("⚠ no model connected") + t.Dim.Render(" · ") + t.Secondary.Render("/connect")
 	} else {
-		modelLine = t.Error.Render("⚠ "+modelRef+" (no API key · /connect)") + t.Dim.Render(" · /model")
+		modelPlain = "⚠ " + modelRef + " (no key · /connect)"
+		rightStatus = t.Error.Render("⚠ ") + t.Secondary.Render(modelRef) + t.Dim.Render(" (no key · ") + t.Secondary.Render("/connect") + t.Dim.Render(")")
 	}
-	if pad := width - lipgloss.Width(modelLine); pad > 0 {
-		b.WriteString(strings.Repeat(" ", pad))
-	}
-	b.WriteString(modelLine + "\n")
 
-	// Rounded card matching the Select model popup (1 border + 1 pad on each side).
-	innerW := width - 4
+	leftText := meter
+	minGap := 2
+	if leftText != "" {
+		leftW := ansi.StringWidth(leftText)
+		rightW := ansi.StringWidth(modelPlain)
+		if leftW+minGap+rightW > width {
+			// Preserve left context meter up to the remaining budget, then clip model cleanly.
+			maxLeft := width - minGap - 16
+			if maxLeft < 12 {
+				maxLeft = max(4, width-minGap-8)
+			}
+			if leftW > maxLeft {
+				leftText = ansi.Truncate(leftText, maxLeft, "…")
+				leftW = ansi.StringWidth(leftText)
+			}
+			maxRight := max(6, width-minGap-leftW)
+			if hasAuth {
+				clippedModel := ansi.Truncate(modelRef, max(4, maxRight-2), "…")
+				rightStatus = t.Accent.Render("● ") + t.Secondary.Render(clippedModel)
+			} else {
+				clippedPlain := ansi.Truncate(modelPlain, maxRight, "…")
+				rightStatus = t.Error.Render(clippedPlain)
+			}
+		}
+		gap := max(1, width-leftW-ansi.StringWidth(rightStatus))
+		b.WriteString(t.Dim.Render(leftText) + strings.Repeat(" ", gap) + rightStatus + "\n")
+	} else {
+		if ansi.StringWidth(rightStatus) > width {
+			rightStatus = ansi.Truncate(rightStatus, width, "…")
+		}
+		if pad := width - lipgloss.Width(rightStatus); pad > 0 {
+			b.WriteString(strings.Repeat(" ", pad))
+		}
+		b.WriteString(rightStatus + "\n")
+	}
+
+	// Transparent rounded input card: 1-col border + 1..2-col inner horizontal padding each side.
+	padX := composerPadX(width)
+	innerW := width - 2 - padX*2
 	if innerW < 12 {
 		innerW = 12
 	}
 
-	surfaceBg := t.surfaceBg()
 	borderColor := lipgloss.Color(t.Palette.Border)
+	if focused {
+		borderColor = lipgloss.Color(t.Palette.Accent)
+	}
 	promptColor := lipgloss.Color(t.Palette.Accent)
 	if running {
 		promptColor = lipgloss.Color(t.Palette.Dim)
-	} else if mode == "plan" {
-		promptColor = lipgloss.Color(t.Palette.Tool)
 	}
 
 	renderInputLine := func(content string, isFirst bool) string {
 		prefix := "  "
 		if isFirst {
-			prefix = "› "
+			prefix = "> "
 		}
 		avail := max(4, innerW-2)
 		clipped := ansi.Truncate(content, avail, "…")
@@ -598,9 +635,9 @@ func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode
 		if t.NoColor {
 			return prefix + clipped + strings.Repeat(" ", pad)
 		}
-		pSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(promptColor).Bold(true)
-		tSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Text))
-		return pSt.Render(prefix) + tSt.Render(clipped+strings.Repeat(" ", pad))
+		pSt := lipgloss.NewStyle().Foreground(promptColor).Bold(true)
+		tSt := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))
+		return pSt.Render(prefix) + tSt.Render(clipped) + strings.Repeat(" ", pad)
 	}
 
 	var cardLines []string
@@ -609,16 +646,16 @@ func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode
 		if running {
 			placeholder = "Waiting for response… press Esc or Ctrl+C to interrupt"
 		}
-		avail := max(4, innerW-3) // "› " + "▏"
+		avail := max(4, innerW-3) // "> " + "▏"
 		phClipped := ansi.Truncate(placeholder, avail, "…")
 		pad := max(0, avail-ansi.StringWidth(phClipped))
 		if t.NoColor {
 			cardLines = append(cardLines, "> "+phClipped+strings.Repeat(" ", pad))
 		} else {
-			pSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(promptColor).Bold(true)
-			curSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(promptColor)
-			phSt := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))
-			cardLines = append(cardLines, pSt.Render("› ")+curSt.Render("▏")+phSt.Render(phClipped+strings.Repeat(" ", pad)))
+			pSt := lipgloss.NewStyle().Foreground(promptColor).Bold(true)
+			curSt := lipgloss.NewStyle().Foreground(promptColor)
+			phSt := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))
+			cardLines = append(cardLines, pSt.Render("> ")+curSt.Render("▏")+phSt.Render(phClipped)+strings.Repeat(" ", pad))
 		}
 	} else {
 		lines := visibleComposerLines(input, cursor, max(4, innerW-2))
@@ -630,24 +667,38 @@ func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode
 	cardBody := strings.Join(cardLines, "\n")
 	var card string
 	if t.NoColor {
-		card = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(cardBody)
+		card = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, padX).Render(cardBody)
 	} else {
 		card = lipgloss.NewStyle().
-			Background(surfaceBg).
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(borderColor).
-			BorderBackground(surfaceBg).
-			Padding(0, 1).
+			Padding(0, padX).
 			Render(cardBody)
 	}
 	b.WriteString(card + "\n")
 
+	modeLabel := ModeLabel(mode)
+	modeStyle := t.Accent
+	if modeLabel == "bypass permissions on" {
+		modeStyle = t.Warning
+	}
 	vimBadge := ""
 	if vimTag != "" {
-		vimBadge = " " + t.ToolName.Render("["+vimTag+"]")
+		vimBadge = " " + t.Secondary.Render("["+vimTag+"]")
 	}
-	footer := t.Accent.Render("⏵⏵ "+ModeLabel(mode)) + vimBadge +
-		t.Dim.Render(" (shift+tab) · /help · /model · /session · pgup/wheel scroll")
+
+	coreHints := t.Dim.Render(" (") +
+		t.Secondary.Render("shift+tab") + t.Dim.Render(") · ") +
+		t.Secondary.Render("/help") + t.Dim.Render(" · ") +
+		t.Secondary.Render("/model") + t.Dim.Render(" · ") +
+		t.Secondary.Render("/session") + t.Dim.Render(" · ") +
+		t.Secondary.Render("ctrl+p")
+	scrollHint := t.Dim.Render(" · ") + t.Secondary.Render("pgup/wheel") + t.Dim.Render(" scroll")
+
+	footer := modeStyle.Render("▸▸ "+modeLabel) + vimBadge + coreHints
+	if lipgloss.Width(footer+scrollHint) <= width {
+		footer += scrollHint
+	}
 	b.WriteString(ansi.Truncate(footer, width, "…"))
 	return b.String()
 }

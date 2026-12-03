@@ -171,26 +171,17 @@ func renderNoMatchSlashPopup(width int, t Theme) string {
 	if innerW < 24 {
 		innerW = 24
 	}
-	surfaceBg := t.surfaceBg()
 	msg := ansi.Truncate("  No matching commands (press Enter or /help)", innerW, "…")
 	if t.NoColor {
 		content := "Commands\n" + msg + "\nClose esc"
 		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(content)
 	}
-	fill := func(s string, st lipgloss.Style) string {
-		if w := ansi.StringWidth(s); w < innerW {
-			s += strings.Repeat(" ", innerW-w)
-		}
-		return st.Render(s)
-	}
-	header := fill("Commands", lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Tool)).Bold(true))
-	body := fill(msg, lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)))
-	footer := fill("Close esc", lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)))
+	header := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Accent)).Bold(true).Render("Commands")
+	body := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(msg)
+	footer := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render("Close esc")
 	return lipgloss.NewStyle().
-		Background(surfaceBg).
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		BorderBackground(surfaceBg).
 		Padding(0, 1).
 		Render(header + "\n" + body + "\n" + footer)
 }
@@ -273,10 +264,9 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 		descCol = 4
 	}
 
-	surfaceBg := t.surfaceBg()
 	selBg := lipgloss.Color(t.Palette.Accent)
 	selFg := t.selectFg()
-	headerFg := lipgloss.Color(t.Palette.Tool)
+	headerFg := lipgloss.Color(t.Palette.Accent)
 	if t.NoColor {
 		selBg = ""
 		headerFg = ""
@@ -301,7 +291,7 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 
 	var rows []string
 
-	// Header row: blue section title left, dim count + esc right.
+	// Header row: accent section title left, muted count + esc right.
 	hdrLeft := "Commands"
 	if matches[0].IsArg {
 		hdrLeft = "Arguments"
@@ -318,9 +308,9 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 		rows = append(rows, hdrLeft+strings.Repeat(" ", hdrGap)+hdrRight)
 	} else {
 		rows = append(rows,
-			lipgloss.NewStyle().Background(surfaceBg).Foreground(headerFg).Bold(true).Render(hdrLeft)+
-				lipgloss.NewStyle().Background(surfaceBg).Render(strings.Repeat(" ", hdrGap))+
-				lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(hdrRight))
+			lipgloss.NewStyle().Foreground(headerFg).Bold(true).Render(hdrLeft)+
+				strings.Repeat(" ", hdrGap)+
+				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(hdrRight))
 	}
 
 	for i := start; i < end; i++ {
@@ -361,7 +351,7 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 				rows = append(rows, ">"+line+sbGlyph)
 			} else {
 				st := lipgloss.NewStyle().Background(selBg).Foreground(selFg).Bold(true)
-				sb := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(sbGlyph)
+				sb := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(sbGlyph)
 				rows = append(rows, st.Render(line)+sb)
 			}
 		} else {
@@ -371,8 +361,8 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 			if t.NoColor {
 				rows = append(rows, " "+leftPart+rightPart+sbGlyph)
 			} else {
-				rowStr := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Text)).Render(leftPart) +
-					lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(rightPart+sbGlyph)
+				rowStr := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Render(leftPart) +
+					lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(rightPart+sbGlyph)
 				rows = append(rows, rowStr)
 			}
 		}
@@ -383,7 +373,7 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 	if t.NoColor {
 		rows = append(rows, footer)
 	} else {
-		rows = append(rows, fillRow(footer, lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))))
+		rows = append(rows, fillRow(footer, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
 	}
 
 	content := strings.Join(rows, "\n")
@@ -391,10 +381,8 @@ func renderSlashPopup(matches []slashMatch, selectedIdx int, width int, t Theme)
 		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(content)
 	}
 	return lipgloss.NewStyle().
-		Background(surfaceBg).
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		BorderBackground(surfaceBg).
 		Padding(0, 1).
 		Render(content)
 }
@@ -409,8 +397,7 @@ func renderRequestCard(title, section, body, inputLine, footer string, width int
 	if innerW < 24 {
 		innerW = 24
 	}
-	surfaceBg := t.surfaceBg()
-	headerFg := lipgloss.Color(t.Palette.Tool)
+	headerFg := lipgloss.Color(t.Palette.Accent)
 	if t.NoColor {
 		headerFg = ""
 	}
@@ -430,9 +417,9 @@ func renderRequestCard(title, section, body, inputLine, footer string, width int
 		lines = append(lines, title+strings.Repeat(" ", gap)+escTxt)
 	} else {
 		lines = append(lines,
-			lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(title)+
-				lipgloss.NewStyle().Background(surfaceBg).Render(strings.Repeat(" ", gap))+
-				lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt))
+			lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(title)+
+				strings.Repeat(" ", gap)+
+				lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt))
 	}
 
 	if section != "" {
@@ -440,7 +427,7 @@ func renderRequestCard(title, section, body, inputLine, footer string, width int
 		if t.NoColor {
 			lines = append(lines, sec)
 		} else {
-			lines = append(lines, fillRow(sec, lipgloss.NewStyle().Background(surfaceBg).Foreground(headerFg).Bold(true)))
+			lines = append(lines, fillRow(sec, lipgloss.NewStyle().Foreground(headerFg).Bold(true)))
 		}
 	}
 
@@ -450,7 +437,7 @@ func renderRequestCard(title, section, body, inputLine, footer string, width int
 			if t.NoColor {
 				lines = append(lines, bl)
 			} else {
-				lines = append(lines, fillRow(bl, lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Text))))
+				lines = append(lines, fillRow(bl, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))))
 			}
 		}
 	}
@@ -460,7 +447,7 @@ func renderRequestCard(title, section, body, inputLine, footer string, width int
 		if t.NoColor {
 			lines = append(lines, inClip)
 		} else {
-			lines = append(lines, fillRow(inClip, lipgloss.NewStyle().Background(lipgloss.Color(t.Palette.UserBar)).Foreground(lipgloss.Color(t.Palette.Text))))
+			lines = append(lines, fillRow(inClip, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))))
 		}
 	}
 
@@ -469,7 +456,7 @@ func renderRequestCard(title, section, body, inputLine, footer string, width int
 		if t.NoColor {
 			lines = append(lines, footClip)
 		} else {
-			lines = append(lines, fillRow(footClip, lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))))
+			lines = append(lines, fillRow(footClip, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
 		}
 	}
 
@@ -478,10 +465,8 @@ func renderRequestCard(title, section, body, inputLine, footer string, width int
 		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1).Render(content)
 	}
 	return lipgloss.NewStyle().
-		Background(surfaceBg).
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		BorderBackground(surfaceBg).
 		Padding(0, 1).
 		Render(content)
 }
@@ -1460,10 +1445,9 @@ func (m *model) renderModalBox() string {
 	boxW := min(68, max(38, m.width-8))
 	innerW := boxW - 4 // padding left/right
 
-	surfaceBg := t.surfaceBg()
 	selBg := lipgloss.Color(t.Palette.Accent)
 	selFg := t.selectFg()
-	headerFg := lipgloss.Color(t.Palette.Tool)
+	headerFg := lipgloss.Color(t.Palette.Accent)
 	if t.NoColor {
 		selBg = ""
 		headerFg = ""
@@ -1486,10 +1470,10 @@ func (m *model) renderModalBox() string {
 	if t.NoColor {
 		titleLine = title + subtitle + strings.Repeat(" ", gap) + escTxt
 	} else {
-		titleLine = lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(title) +
-			lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(subtitle) +
-			lipgloss.NewStyle().Background(surfaceBg).Render(strings.Repeat(" ", gap)) +
-			lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt)
+		titleLine = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text)).Bold(true).Render(title) +
+			lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(subtitle) +
+			strings.Repeat(" ", gap) +
+			lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim)).Render(escTxt)
 	}
 
 	fillRow := func(s string, st lipgloss.Style) string {
@@ -1502,12 +1486,12 @@ func (m *model) renderModalBox() string {
 
 	var lines []string
 	lines = append(lines, titleLine)
-	lines = append(lines, fillRow("", lipgloss.NewStyle().Background(surfaceBg)))
+	lines = append(lines, strings.Repeat(" ", innerW))
 
 	if m.modal == modalSessionRename {
 		info := "Enter a new title for this session"
-		lines = append(lines, fillRow(ansi.Truncate(info, innerW, "…"), lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))))
-		lines = append(lines, fillRow("", lipgloss.NewStyle().Background(surfaceBg)))
+		lines = append(lines, fillRow(ansi.Truncate(info, innerW, "…"), lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
+		lines = append(lines, strings.Repeat(" ", innerW))
 
 		display := "(type session title)"
 		fg := lipgloss.Color(t.Palette.Dim)
@@ -1515,8 +1499,8 @@ func (m *model) renderModalBox() string {
 			display = m.renameBuf + "▏"
 			fg = lipgloss.Color(t.Palette.Text)
 		}
-		lines = append(lines, fillRow("> "+ansi.Truncate(display, innerW-2, ""), lipgloss.NewStyle().Background(lipgloss.Color(t.Palette.UserBar)).Foreground(fg)))
-		lines = append(lines, fillRow("", lipgloss.NewStyle().Background(surfaceBg)))
+		lines = append(lines, fillRow("> "+ansi.Truncate(display, innerW-2, ""), lipgloss.NewStyle().Foreground(fg)))
+		lines = append(lines, strings.Repeat(" ", innerW))
 	} else if m.modal == modalConnectKey {
 		prov := m.connectTarget
 		envHint := ""
@@ -1525,8 +1509,8 @@ func (m *model) renderModalBox() string {
 		}
 		info := fmt.Sprintf("API key saved locally in ~/.config/affer/auth.json%s", envHint)
 		info = ansi.Truncate(info, innerW, "…")
-		lines = append(lines, fillRow(info, lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))))
-		lines = append(lines, fillRow("", lipgloss.NewStyle().Background(surfaceBg)))
+		lines = append(lines, fillRow(info, lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
+		lines = append(lines, strings.Repeat(" ", innerW))
 
 		masked := "(paste or type API key)"
 		fg := lipgloss.Color(t.Palette.Dim)
@@ -1539,8 +1523,8 @@ func (m *model) renderModalBox() string {
 			}
 			fg = lipgloss.Color(t.Palette.Text)
 		}
-		lines = append(lines, fillRow("> "+ansi.Truncate(masked, innerW-2, ""), lipgloss.NewStyle().Background(lipgloss.Color(t.Palette.UserBar)).Foreground(fg)))
-		lines = append(lines, fillRow("", lipgloss.NewStyle().Background(surfaceBg)))
+		lines = append(lines, fillRow("> "+ansi.Truncate(masked, innerW-2, ""), lipgloss.NewStyle().Foreground(fg)))
+		lines = append(lines, strings.Repeat(" ", innerW))
 	} else {
 		// Search input row.
 		searchDisplay := "Search"
@@ -1549,8 +1533,8 @@ func (m *model) renderModalBox() string {
 			searchDisplay = m.modalQuery + "▏"
 			searchFg = lipgloss.Color(t.Palette.Text)
 		}
-		lines = append(lines, fillRow(ansi.Truncate(searchDisplay, innerW, ""), lipgloss.NewStyle().Background(surfaceBg).Foreground(searchFg)))
-		lines = append(lines, fillRow("", lipgloss.NewStyle().Background(surfaceBg)))
+		lines = append(lines, fillRow(ansi.Truncate(searchDisplay, innerW, ""), lipgloss.NewStyle().Foreground(searchFg)))
+		lines = append(lines, strings.Repeat(" ", innerW))
 
 		items := m.buildModalItems()
 		maxBodyRows := max(6, min(16, m.height-11))
@@ -1559,7 +1543,7 @@ func (m *model) renderModalBox() string {
 			if m.modal == modalModel && m.modalQuery == "" {
 				emptyMsg = "  no connected providers (press ctrl+a or run /connect)"
 			}
-			lines = append(lines, fillRow(ansi.Truncate(emptyMsg, innerW, "…"), lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))))
+			lines = append(lines, fillRow(ansi.Truncate(emptyMsg, innerW, "…"), lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
 		} else {
 			start := m.modalScroll
 			if m.modalIdx < start {
@@ -1582,7 +1566,7 @@ func (m *model) renderModalBox() string {
 				it := items[i]
 				if it.IsHeader {
 					hdr := ansi.Truncate(it.Header, innerW, "…")
-					lines = append(lines, fillRow(hdr, lipgloss.NewStyle().Background(surfaceBg).Foreground(headerFg).Bold(true)))
+					lines = append(lines, fillRow(hdr, lipgloss.NewStyle().Foreground(headerFg).Bold(true)))
 					continue
 				}
 
@@ -1610,12 +1594,12 @@ func (m *model) renderModalBox() string {
 				} else if t.NoColor {
 					lines = append(lines, " "+leftTxt+midPad+badge)
 				} else {
-					prefStyle := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Accent))
+					prefStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Accent))
 					if it.PrefixOK {
-						prefStyle = lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Success))
+						prefStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Success))
 					}
-					lblStyle := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Text))
-					dimStyle := lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))
+					lblStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Text))
+					dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))
 
 					lblText := it.Label
 					if it.Sublabel != "" {
@@ -1642,21 +1626,19 @@ func (m *model) renderModalBox() string {
 				}
 			}
 		}
-		lines = append(lines, fillRow("", lipgloss.NewStyle().Background(surfaceBg)))
+		lines = append(lines, strings.Repeat(" ", innerW))
 	}
 
 	// Footer hint line.
-	lines = append(lines, fillRow(ansi.Truncate(footer, innerW, "…"), lipgloss.NewStyle().Background(surfaceBg).Foreground(lipgloss.Color(t.Palette.Dim))))
+	lines = append(lines, fillRow(ansi.Truncate(footer, innerW, "…"), lipgloss.NewStyle().Foreground(lipgloss.Color(t.Palette.Dim))))
 
 	content := strings.Join(lines, "\n")
 	if t.NoColor {
 		return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 1).Render(content)
 	}
 	return lipgloss.NewStyle().
-		Background(surfaceBg).
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color(t.Palette.Border)).
-		BorderBackground(surfaceBg).
 		Padding(1, 1).
 		Render(content)
 }
