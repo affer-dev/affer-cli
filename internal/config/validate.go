@@ -670,6 +670,15 @@ func decodeMCPServer(n *schema.Node) *MCPServerConfig {
 			for _, ek := range c.Keys {
 				s.Env[ek] = c.Props[ek].Str
 			}
+		case "transport":
+			s.Transport = c.Str
+		case "headers":
+			s.Headers = map[string]string{}
+			for _, hk := range c.Keys {
+				s.Headers[hk] = c.Props[hk].Str
+			}
+		case "disabled":
+			s.Disabled = c.Bool
 		default:
 			if s.Extra == nil {
 				s.Extra = map[string]any{}

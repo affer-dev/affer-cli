@@ -390,97 +390,6 @@ func bashDenyMatches(prefix, cmd string) bool {
 	}
 	return false
 }
-
-// shellNestedCommand returns the script passed to a shell -c flag or eval.
-func shellNestedCommand(seg string) string {
-	f := strings.Fields(seg)
-	if len(f) < 2 {
-		return ""
-	}
-	base := strings.ToLower(filepath.Base(f[0]))
-	switch base {
-	case "bash", "sh", "zsh", "dash", "ksh", "fish":
-		pos := len(f[0])
-		skipNext := false
-		for _, a := range f[1:] {
-			idx := strings.Index(seg[pos:], a)
-			if idx >= 0 {
-				pos += idx + len(a)
-			}
-			if skipNext {
-				skipNext = false
-				continue
-			}
-			if a == "--rcfile" || a == "--init-file" {
-				skipNext = true
-				continue
-			}
-			if !strings.HasPrefix(a, "-") || a == "--" {
-				break
-			}
-			isCmdFlag := (len(a) >= 2 && a[1] != '-' && strings.ContainsRune(a[1:], 'c')) || a == "--command"
-			if !isCmdFlag {
-				continue
-			}
-			return strings.Trim(strings.TrimSpace(seg[pos:]), "\"'")
-		}
-	case "eval":
-		return strings.Trim(strings.TrimSpace(seg[len(f[0]):]), "\"'")
-	}
-	return ""
-}
-
-// splitShellSegments breaks cmd at top-level separators (; | & newline) and
-// extracts command-substitution bodies ($(...) and backticks) so every command
-// in a chain is checked on its own.
-func splitShellSegments(cmd string) []string {
-	if strings.TrimSpace(cmd) == "" {
-		return nil
-	}
-	var segs []string
-	var cur strings.Builder
-	inS, inD := false, false
-	flush := func() {
-		s := strings.TrimSpace(cur.String())
-		cur.Reset()
-		for strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") && len(s) > 1 {
-			s = strings.TrimSpace(s[1 : len(s)-1])
-		}
-		if s != "" {
-			segs = append(segs, s)
-		}
-	}
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		switch {
-		case !inS && c == '$' && i+1 < len(cmd) && cmd[i+1] == '(':
-			flush()
-			i++
-		case !inS && c == 0x60:
-			flush()
-		case c == '\\' && !inS:
-			if i+1 < len(cmd) {
-				cur.WriteByte(cmd[i+1])
-				i++
-			}
-		case c == '\'' && !inD:
-			inS = !inS
-			cur.WriteByte(c)
-		case c == '"' && !inS:
-			inD = !inD
-			cur.WriteByte(c)
-		case inS || inD:
-			cur.WriteByte(c)
-		case c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r' || c == ')':
-			flush()
-		default:
-			cur.WriteByte(c)
-		}
-	}
-	flush()
-	return segs
-}
-
 func bashPrefixMatches(prefix, cmd string) bool {
 	prefix = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(prefix, ":*"), "*"))
 	if prefix == "" {
@@ -599,6 +508,36 @@ func (e *Engine) AdditionalDirsList() []string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return append([]string(nil), e.Cfg.AdditionalDirs...)
+}
+
+// PathWithinWorkspace reports whether path resolves inside Root or an
+// additional directory. It is used for user-selected content that is not
+// itself a mutating tool call.
+func (e *Engine) PathWithinWorkspace(path string) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	root := e.Cfg.Root
+	addDirs := append([]string(nil), e.Cfg.AdditionalDirs...)
+	e.mu.RUnlock()
+	canon := paths.CanonicalPath(path)
+	inside := func(base string) bool {
+		if strings.TrimSpace(base) == "" {
+			return false
+		}
+		rel, err := filepath.Rel(paths.CanonicalPath(base), canon)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if inside(root) {
+		return true
+	}
+	for _, dir := range addDirs {
+		if inside(dir) {
+			return true
+		}
+	}
+	return false
 }
 
 // ReadPathAllowed applies read restrictions to each file selected by a search.

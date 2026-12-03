@@ -103,6 +103,11 @@ func (s *Server) loadToken() (string, error) {
 	}
 	path := s.TokenPath()
 	readExisting := func() (string, bool) {
+		if info, err := os.Stat(path); err == nil && info.Mode().Perm() != 0o600 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return "", false
+			}
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return "", false
@@ -121,7 +126,7 @@ func (s *Server) loadToken() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -433,8 +438,10 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			var mbe *http.MaxBytesError
 			if errors.As(err, &mbe) {
 				writeErr(w, http.StatusBadRequest, "body_too_large")
-				return
+			} else {
+				writeErr(w, http.StatusBadRequest, "invalid_json")
 			}
+			return
 		}
 		updated, err := s.deps.Store.PinSession(id, body.Pinned)
 		if err != nil {
@@ -457,8 +464,10 @@ func (s *Server) handleSessionSub(w http.ResponseWriter, r *http.Request) {
 			var mbe *http.MaxBytesError
 			if errors.As(err, &mbe) {
 				writeErr(w, http.StatusBadRequest, "body_too_large")
-				return
+			} else {
+				writeErr(w, http.StatusBadRequest, "invalid_json")
 			}
+			return
 		}
 		forked, err := s.deps.Store.ForkSessionAt(id, store.NewUUIDv7(), body.BeforeTurnID, body.Title)
 		if err != nil {

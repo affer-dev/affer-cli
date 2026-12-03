@@ -395,7 +395,7 @@ func TestMarkdownRichColorsAndNoColorSafety(t *testing.T) {
 		"## Sub Heading",
 		"",
 		"Plain **bold** text and *italic* and `inline_code` plus ~~old~~.",
-		"**1. `C:\\Users\\arkyyf\\AFFER.md`** — 45 bytes, check snake_case_var.",
+		"**1. `C:\\Users\\devuser\\AFFER.md`** — 45 bytes, check snake_case_var.",
 		"> quoted note",
 		"- item one",
 		"",
@@ -436,7 +436,7 @@ func TestMarkdownRichColorsAndNoColorSafety(t *testing.T) {
 		if !strings.Contains(out, "snake_case_var") {
 			t.Fatalf("theme %q: snake_case identifier corrupted:\n%s", name, out)
 		}
-		if !strings.Contains(out, `C:\Users\arkyyf\AFFER.md`) {
+		if !strings.Contains(out, `C:\Users\devuser\AFFER.md`) {
 			t.Fatalf("theme %q: nested inline code path missing:\n%s", name, out)
 		}
 		if !strings.Contains(out, "│ x := 1") || !strings.Contains(out, "│ quoted note") {

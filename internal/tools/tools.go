@@ -72,8 +72,13 @@ type Context struct {
 
 	// ShellPath overrides the shell binary (e.g. bash.exe on Windows).
 	ShellPath string
+	// ShellArgs are inserted before -c when ShellPath is configured.
+	ShellArgs []string
 	// Banned overrides the default banned-command list.
 	Banned []string
+	// BashDefaultTimeoutMs and BashMaxTimeoutMs override shell timeouts.
+	BashDefaultTimeoutMs int
+	BashMaxTimeoutMs     int
 	// Shells tracks background shells (auto-initialized by bash).
 	Shells *ShellTable
 

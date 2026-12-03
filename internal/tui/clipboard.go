@@ -71,14 +71,11 @@ func (m model) applyClipboard(msg clipboardMsg) (tea.Model, tea.Cmd) {
 			m.app.Print("clipboard images cannot be attached to shell commands")
 			return m, nil
 		}
-		path, err := saveClipboardImage(m.app.dataDir, msg.content.Image)
-		if err != nil {
-			m.app.Print("clipboard paste failed: " + err.Error())
-			return m, nil
-		}
-		// Reuse explicit @path attachments, including their read rules, limits,
-		// queueing, and durable history. Spaces delimit the token at the caret.
-		text = "@\"" + filepath.ToSlash(path) + "\" "
+		// Validate insertion before writing the image, so a rejected paste does
+		// not create or delete any attachment object. The placeholder is replaced
+		// with the real path after validation succeeds.
+		placeholder := "affer-clipboard-preview.png"
+		text = "@\"" + placeholder + "\" "
 		runes := []rune(m.app.Input)
 		cursor := min(max(0, m.cursor), len(runes))
 		if cursor > 0 && !unicode.IsSpace(runes[cursor-1]) {
@@ -87,16 +84,21 @@ func (m model) applyClipboard(msg clipboardMsg) (tea.Model, tea.Cmd) {
 		candidate := string(runes[:cursor]) + text + string(runes[cursor:])
 		found := false
 		for _, attached := range tools.AttachmentPaths(candidate) {
-			if attached == filepath.ToSlash(path) {
+			if attached == placeholder {
 				found = true
 				break
 			}
 		}
 		if !found {
-			_ = os.Remove(path)
 			m.app.Print("clipboard images cannot be attached inside fenced code")
 			return m, nil
 		}
+		path, err := saveClipboardImage(m.app.dataDir, msg.content.Image, m.app.ephemeral)
+		if err != nil {
+			m.app.Print("clipboard paste failed: " + err.Error())
+			return m, nil
+		}
+		text = strings.Replace(text, placeholder, filepath.ToSlash(path), 1)
 		m.app.mu.Lock()
 		if m.app.ephemeral {
 			if m.app.clipboardEphemeral == nil {
@@ -125,7 +127,7 @@ func (m model) applyClipboard(msg clipboardMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func saveClipboardImage(dataDir string, data []byte) (string, error) {
+func saveClipboardImage(dataDir string, data []byte, ephemeral bool) (string, error) {
 	if len(data) > maxClipboardBytes {
 		return "", fmt.Errorf("clipboard image exceeds 10 MiB")
 	}
@@ -142,22 +144,14 @@ func saveClipboardImage(dataDir string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	file, err := os.CreateTemp(dir, "clipboard-*.png")
-	if err != nil {
-		return "", err
+	if ephemeral {
+		// Ephemeral copies are session-owned so deleting them cannot remove a
+		// durable session's identical content-addressed blob.
+		return tools.StoreAttachmentCopy(data, "image/png", dir)
 	}
-	path := file.Name()
-	if _, err = file.Write(data); err != nil {
-		_ = file.Close()
-		_ = os.Remove(path)
-		return "", err
-	}
-	if err = file.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", err
-	}
-	// Keep the file across runs: persisted conversation attachments reference it.
-	return path, nil
+	// Keep the content-addressed file across runs: persisted conversation
+	// attachments reference it, while identical durable pastes converge safely.
+	return tools.StoreAttachmentBlob(data, "image/png", dir)
 }
 
 type clipboardRunner func(context.Context, int, string, ...string) ([]byte, error)

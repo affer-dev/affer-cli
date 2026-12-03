@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1817,6 +1816,8 @@ func (s *Store) MigrateRollouts(apply bool, sessionIDs []string) (*schema.Migrat
 						}
 					}
 					if activeTurnID != "" {
+						// The updated ordinal is consumed by the next message iteration.
+						//lint:ignore SA4006 ordinal sequencing intentionally carries forward
 						ord, _, _ = rollout.AppendRecord(rp, ord, rollout.TypeEventMsg, rollout.EventMsgPayload{
 							TurnID:    activeTurnID,
 							EventType: "turn_completed",
@@ -1946,15 +1947,4 @@ func (s *Store) ForkSessionAt(srcID, newID, beforeTurnID, newTitle string) (*sch
 		}
 	}
 	return s.GetSession(newID)
-}
-
-func parseIntDefault(s string, def int) int {
-	if s == "" {
-		return def
-	}
-	v, err := strconv.Atoi(s)
-	if err != nil {
-		return def
-	}
-	return v
 }

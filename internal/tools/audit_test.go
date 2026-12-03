@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -122,6 +123,7 @@ func TestPatchMixedLineEndings(t *testing.T) {
 	ctx, dir := newTestCtx(t)
 	path := filepath.Join(dir, "mixed.txt")
 	_ = os.WriteFile(path, []byte("head\r\nalpha\nbeta\r\ntail\n"), 0o644)
+	markFileRead(t, ctx, path)
 	_, err := ApplyPatch(ctx, "*** Begin Patch\n*** Update File: mixed.txt\n@@\n-alpha\n-beta\n+one\n+two\n*** End Patch")
 	if err != nil {
 		t.Fatal(err)
@@ -272,5 +274,137 @@ func TestTaskToolPreservesPartialFindingsOnFailure(t *testing.T) {
 	if !res.IsErr || !strings.Contains(res.Output, "max_rounds") ||
 		!strings.Contains(res.Output, "Partial findings:") || !strings.Contains(res.Output, "internal/parser.go") {
 		t.Fatalf("incomplete helper result was hidden: %+v", res)
+	}
+}
+
+func TestWriteAtomicPreservesExistingMode(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	path := filepath.Join(dir, "protected.txt")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	markFileRead(t, ctx, path)
+	res := auditRun(t, ctx, "write", map[string]any{"path": "protected.txt", "content": "new"})
+	if res.IsErr {
+		t.Fatal(res.Output)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("atomic write changed mode to %o", info.Mode().Perm())
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != "new" {
+		t.Fatalf("content mismatch: %q", data)
+	}
+}
+
+func TestReadRefusesOversizedFileBeforeLoading(t *testing.T) {
+	ctx, dir := newTestCtx(t)
+	path := filepath.Join(dir, "huge.bin")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(maxToolFileBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	res := auditRun(t, ctx, "read", map[string]any{"path": "huge.bin"})
+	if !res.IsErr || !strings.Contains(res.Output, "safety limit") {
+		t.Fatalf("oversized file was not refused before loading: %+v", res)
+	}
+}
+
+func TestImageAttachmentUsesImmutableContentAddressedCopy(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "image.png")
+	original := append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, []byte("original-image-bytes")...)
+	if err := os.WriteFile(source, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blobDir := filepath.Join(t.TempDir(), "attachments")
+	atts, err := ResolveAttachmentsWithOptions(root, "@image.png", nil, ResolveAttachmentOptions{BlobDir: blobDir})
+	if err != nil || len(atts) != 1 {
+		t.Fatalf("resolve image: %+v %v", atts, err)
+	}
+	if atts[0].Path == source || filepath.Dir(atts[0].Path) != blobDir {
+		t.Fatalf("image was not copied to managed immutable storage: %q", atts[0].Path)
+	}
+	if err := os.WriteFile(source, []byte("mutated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := os.ReadFile(atts[0].Path)
+	if err != nil || string(stored) != string(original) {
+		t.Fatalf("stored attachment changed or unreadable: %q err=%v", stored, err)
+	}
+}
+
+func TestPatchRollbackRestoresSymlinkTargetContents(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions and symlinks are required for this rollback test")
+	}
+	ctx, dir := newTestCtx(t)
+	target := filepath.Join(dir, "target.txt")
+	link := filepath.Join(dir, "linked.txt")
+	readonlyDir := filepath.Join(dir, "readonly")
+	second := filepath.Join(readonlyDir, "second.txt")
+	_ = os.Mkdir(readonlyDir, 0o755)
+	_ = os.WriteFile(target, []byte("one\n"), 0o644)
+	if err := os.Symlink("target.txt", link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	_ = os.WriteFile(second, []byte("two\n"), 0o644)
+	markFileRead(t, ctx, link)
+	markFileRead(t, ctx, second)
+	if err := os.Chmod(readonlyDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(readonlyDir, 0o755)
+	_, err := ApplyPatch(ctx, "*** Begin Patch\n*** Update File: linked.txt\n-one\n+ONE\n*** Update File: readonly/second.txt\n-two\n+TWO\n*** End Patch")
+	if err == nil {
+		t.Fatal("patch unexpectedly succeeded in a read-only directory")
+	}
+	info, statErr := os.Lstat(link)
+	if statErr != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("rollback did not restore symlink entry: info=%v err=%v", info, statErr)
+	}
+	data, _ := os.ReadFile(target)
+	if string(data) != "one\n" {
+		t.Fatalf("rollback left symlink target edited: %q", data)
+	}
+}
+
+func TestPatchCommitFailureRollsBackEarlierWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permissions are required for this rollback test")
+	}
+	ctx, dir := newTestCtx(t)
+	first := filepath.Join(dir, "first.txt")
+	readonlyDir := filepath.Join(dir, "readonly")
+	second := filepath.Join(readonlyDir, "second.txt")
+	_ = os.Mkdir(readonlyDir, 0o755)
+	_ = os.WriteFile(first, []byte("one\n"), 0o755)
+	_ = os.Chmod(first, 0o755)
+	_ = os.WriteFile(second, []byte("two\n"), 0o644)
+	markFileRead(t, ctx, first)
+	markFileRead(t, ctx, second)
+	if err := os.Chmod(readonlyDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(readonlyDir, 0o755)
+	_, err := ApplyPatch(ctx, "*** Begin Patch\n*** Update File: first.txt\n-one\n+ONE\n*** Update File: readonly/second.txt\n-two\n+TWO\n*** End Patch")
+	if err == nil {
+		t.Fatal("patch unexpectedly succeeded in a read-only directory")
+	}
+	data, _ := os.ReadFile(first)
+	if string(data) != "one\n" {
+		t.Fatalf("failed patch was not rolled back: %q", data)
+	}
+	if info, statErr := os.Stat(first); statErr != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("rollback lost executable mode: info=%v err=%v", info, statErr)
 	}
 }

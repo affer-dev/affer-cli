@@ -74,9 +74,11 @@ func (m trustPromptModel) View() string {
 	}
 
 	body := "affer may read files in this folder. Reading untrusted files can " +
-		"make the agent behave in unexpected ways.\n\n" +
+		"expose secrets or make the agent behave in unexpected ways.\n\n" +
 		"With your permission, affer can also run hooks, MCP servers, LSPs, and " +
-		"shell commands configured by this folder. Executing untrusted code is unsafe."
+		"shell commands configured by this folder. Credential-shaped environment " +
+		"variables are filtered from child processes, but variables explicitly " +
+		"configured in this folder are passed through. Executing untrusted code is unsafe."
 
 	yes := "  1. Yes, proceed"
 	no := "  2. No, exit"

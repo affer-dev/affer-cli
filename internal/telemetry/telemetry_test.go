@@ -103,6 +103,16 @@ func TestSanitizeSignatureStripsSecretsAndPaths(t *testing.T) {
 	}
 }
 
+func TestSanitizeSignatureStripsNonstandardAndRelativePaths(t *testing.T) {
+	raw := "open /workspace/acme/private/token.go: no such file; also src secret/config.yaml and ~/keys/id_rsa"
+	got := SanitizeSignature(raw)
+	for _, forbidden := range []string{"acme", "token.go", "config.yaml", "id_rsa", "/workspace", "src secret"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("sanitized signature leaked %q: %q", forbidden, got)
+		}
+	}
+}
+
 func TestLocalJSONLRemoteBatchAndStatsSummary(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("DO_NOT_TRACK", "")

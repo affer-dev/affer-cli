@@ -13,11 +13,13 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/affer-dev/affer/internal/procenv"
 	"github.com/affer-dev/affer/internal/version"
 )
 
@@ -179,9 +181,7 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 		initBudget = defaultInitBudget
 	}
 	if env := os.Getenv("AFFER_MCP_INIT_BUDGET"); env != "" {
-		var ms int
-		fmt.Sscanf(env, "%d", &ms)
-		if ms > 0 {
+		if ms, err := strconv.Atoi(env); err == nil && ms > 0 {
 			initBudget = time.Duration(ms) * time.Millisecond
 		}
 	}
@@ -439,10 +439,8 @@ func Connect(ctx context.Context, cfg ServerConfig) (*Conn, error) {
 
 func (c *Conn) startStdio() error {
 	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
-	cmd.Env = os.Environ()
-	for k, v := range c.cfg.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
+	cmd.Env = procenv.Merge(os.Environ(), c.cfg.Env)
+	procenv.PrepareTree(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -621,13 +619,6 @@ func (c *Conn) write(ctx context.Context, reqID int64, body []byte, expectReply 
 	}
 	return c.httpWrite(ctx, reqID, body, expectReply)
 }
-
-func (c *Conn) notify(method string, params any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), cancelNoticeTimeout)
-	defer cancel()
-	return c.notifyContext(ctx, method, params)
-}
-
 func (c *Conn) notifyContext(ctx context.Context, method string, params any) error {
 	req := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
 	body, _ := json.Marshal(req)
@@ -769,9 +760,9 @@ func (c *Conn) Close() error {
 		case err = <-waitDone:
 		case <-time.After(150 * time.Millisecond):
 			if c.cmd.Process != nil {
-				err = c.cmd.Process.Kill()
+				procenv.KillTree(c.cmd)
 			}
-			<-waitDone
+			err = <-waitDone
 		}
 	}
 	return err

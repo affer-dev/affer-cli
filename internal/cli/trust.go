@@ -63,6 +63,7 @@ func (c *CLI) trustProject(args []string, approve bool) int {
 			return ExitError
 		}
 		fmt.Fprintf(c.out(), "trusted %s\n", target)
+		fmt.Fprintln(c.out(), "warning: trusted hooks, MCP servers, LSP servers, custom shells, provider endpoints, and permission rules from this project are now active")
 		return ExitOK
 	}
 	if err := config.UntrustProjectDir(abs); err != nil {

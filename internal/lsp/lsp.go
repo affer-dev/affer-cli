@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/affer-dev/affer/internal/procenv"
 )
 
 // ServerConfig describes one LSP server.
@@ -118,10 +120,8 @@ func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, e
 		closedCh:    make(chan struct{}),
 	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
-	cmd.Env = os.Environ()
-	for k, v := range cfg.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
+	cmd.Env = procenv.Merge(os.Environ(), cfg.Env)
+	procenv.PrepareTree(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -279,10 +279,7 @@ func (c *Conn) storeDiagnostics(params json.RawMessage) {
 		byID = map[string][]Diagnostic{}
 		c.diagByID[c.cfg.Name] = byID
 	}
-	diags := make([]Diagnostic, 0, len(pd.Diagnostics))
-	for _, d := range pd.Diagnostics {
-		diags = append(diags, d)
-	}
+	diags := append([]Diagnostic(nil), pd.Diagnostics...)
 	byID[rel] = diags
 }
 
@@ -573,9 +570,9 @@ func (c *Conn) Close() error {
 		case err = <-waitDone:
 		case <-time.After(300 * time.Millisecond):
 			if c.cmd.Process != nil {
-				err = c.cmd.Process.Kill()
+				procenv.KillTree(c.cmd)
 			}
-			<-waitDone
+			err = <-waitDone
 		}
 	}
 	return err

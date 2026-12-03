@@ -87,7 +87,7 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 			if rawMode {
 				mb.WriteString("> " + m.Text + "\n")
 			} else {
-				mb.WriteString(t.UserMsg.Copy().Width(width).Render(m.Text))
+				mb.WriteString(t.UserMsg.Width(width).Render(m.Text))
 				mb.WriteString("\n")
 			}
 		case schema.RoleAssistant:
@@ -410,7 +410,7 @@ func renderNoticeMessage(text string, t Theme, width int) string {
 	inDiff := false
 	for i, ln := range lines {
 		if i == 0 {
-			b.WriteString(t.Accent.Render("• ") + t.Text.Copy().Bold(true).Render(ln) + "\n")
+			b.WriteString(t.Accent.Render("• ") + t.Text.Bold(true).Render(ln) + "\n")
 			continue
 		}
 		tr := strings.TrimSpace(ln)

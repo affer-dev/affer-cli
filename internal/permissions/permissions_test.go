@@ -9,6 +9,15 @@ import (
 	"github.com/affer-dev/affer/internal/tools"
 )
 
+func canonicalMissingForTest(t *testing.T, path string) string {
+	t.Helper()
+	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(parent, filepath.Base(path))
+}
+
 func engine(cfg Config) *Engine {
 	return &Engine{Cfg: cfg, Session: &Session{}}
 }
@@ -325,7 +334,7 @@ func TestWorkspaceApprovalReturnsOnlyCallPaths(t *testing.T) {
 	if d.Tier != TierAllowOnce || !strings.Contains(d.Reason, "outside workspace") {
 		t.Fatalf("approval did not allow the path: %v (%s)", d.Tier, d.Reason)
 	}
-	if len(e.AdditionalDirsList()) != 0 || len(d.AllowedPaths) != 1 || d.AllowedPaths[0] != filepath.Join(outside, "x.txt") {
+	if len(e.AdditionalDirsList()) != 0 || len(d.AllowedPaths) != 1 || d.AllowedPaths[0] != canonicalMissingForTest(t, filepath.Join(outside, "x.txt")) {
 		t.Fatalf("one-time approval widened persistent directories or lost the exact grant: %+v dirs=%v", d, e.AdditionalDirsList())
 	}
 	e.AskFn = nil
@@ -448,7 +457,7 @@ func TestSessionOutsideApprovalDoesNotGrantSiblings(t *testing.T) {
 		t.Fatalf("missing initial scoped grant: %+v", got)
 	}
 	e.AskFn = nil
-	if got := e.Evaluate(call, ""); got.Tier != TierAllowSession || len(got.AllowedPaths) != 1 || got.AllowedPaths[0] != path {
+	if got := e.Evaluate(call, ""); got.Tier != TierAllowSession || len(got.AllowedPaths) != 1 || got.AllowedPaths[0] != canonicalMissingForTest(t, path) {
 		t.Fatalf("exact outside grant was not remembered: %+v", got)
 	}
 	if got := e.Evaluate(ToolCall{Tool: "write", Args: map[string]any{"path": filepath.Join(outside, "sibling.txt")}}, ""); got.Tier != TierDeny {

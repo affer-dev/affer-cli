@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,8 +60,8 @@ func (c *CLI) cmdSessions(args []string) int {
 			if !ok {
 				return ExitUsage
 			}
-			n := 0
-			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n <= 0 {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
 				fmt.Fprintf(c.err(), "affer sessions: invalid --limit %q\n", v)
 				return ExitUsage
 			}
@@ -70,8 +71,8 @@ func (c *CLI) cmdSessions(args []string) int {
 			if !ok {
 				return ExitUsage
 			}
-			n := 0
-			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n < 0 {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
 				fmt.Fprintf(c.err(), "affer sessions: invalid --offset %q\n", v)
 				return ExitUsage
 			}

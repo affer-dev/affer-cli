@@ -221,6 +221,28 @@ func TestClipboardAltVPasteAndBracketedText(t *testing.T) {
 	}
 }
 
+func TestClipboardDurableAndEphemeralCopiesHaveIndependentOwnership(t *testing.T) {
+	dataDir := t.TempDir()
+	data := clipboardPNG(t)
+	durable, err := saveClipboardImage(dataDir, data, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ephemeral, err := saveClipboardImage(dataDir, data, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if durable == ephemeral {
+		t.Fatal("ephemeral paste reused shared durable blob")
+	}
+	if err := os.Remove(ephemeral); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(durable); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("ephemeral cleanup damaged durable blob: err=%v", err)
+	}
+}
+
 func TestClipboardImageLifetime(t *testing.T) {
 	for _, mode := range []string{"ephemeral", "durable", "new session", "durable fork"} {
 		t.Run(mode, func(t *testing.T) {

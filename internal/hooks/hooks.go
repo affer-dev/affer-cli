@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/affer-dev/affer/internal/procenv"
 )
 
 // Event is one of the 8 hook events.
@@ -124,7 +126,7 @@ func Dispatch(ctx context.Context, hooks []Hook, ev Event, payload Payload, proj
 		}
 		cmd := exec.Command(shellPath(), "-c", command)
 		cmd.Dir = projectDir
-		cmd.Env = withEnvVar(os.Environ(), "AFFER_PROJECT_DIR", projectDir)
+		cmd.Env = withEnvVar(procenv.Filtered(os.Environ()), "AFFER_PROJECT_DIR", projectDir)
 		cmd.SysProcAttr = procAttrGroup()
 		cmd.Stdin = bytes.NewReader(payloadJSON)
 		var out bytes.Buffer

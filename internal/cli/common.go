@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -207,16 +206,6 @@ func upper(s string) string {
 	return string(out)
 }
 
-// writeJSONLine writes v as one compact JSON line.
-func writeJSONLine(w *os.File, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(append(data, '\n'))
-	return err
-}
-
 // isTTY reports whether f is an interactive terminal.
 func isTTY(f *os.File) bool {
 	fi, err := f.Stat()
@@ -264,6 +253,9 @@ func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelP
 	aiCfg := aiProviderConfig(providerName, provCfg, dataDir)
 	if !aiCfg.NoAuth && aiCfg.APIKey == "" {
 		rr := config.ResolveKey(providerName, cfg, auth, paths.AuthPath())
+		if rr.Err != nil {
+			return nil, schema.ModelPrice{}, fmt.Errorf("load credentials for provider %q: %w", providerName, rr.Err)
+		}
 		if rr.Key == "" {
 			return nil, schema.ModelPrice{}, fmt.Errorf("no API key for provider %q; set %s", providerName, envHint(cfg, providerName))
 		}
@@ -282,16 +274,4 @@ func resolveVia(cfg *config.Config, modelRef string) (ai.Provider, schema.ModelP
 		price = p
 	}
 	return prov, price, nil
-}
-
-// expandHome expands a leading ~ in paths.
-func expandHome(p string) string {
-	if p == "~" || filepath.IsAbs(p) || len(p) < 2 || p[:2] != "~/" {
-		return p
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return p
-	}
-	return filepath.Join(home, p[2:])
 }

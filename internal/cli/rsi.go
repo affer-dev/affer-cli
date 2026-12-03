@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,8 +48,8 @@ func (c *CLI) cmdRSI(args []string) int {
 			if !ok {
 				return 0, false
 			}
-			var n int
-			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n <= 0 {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
 				fmt.Fprintf(c.err(), "affer rsi: invalid %s %q\n", flag, v)
 				return 0, false
 			}

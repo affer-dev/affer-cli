@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -240,6 +241,45 @@ func TestMCPAddRemoveRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMCPGetShowsTransportHeadersAndDashArgs(t *testing.T) {
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "affer.json")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("AFFER_DATA_DIR", filepath.Join(tmp, "data"))
+	t.Setenv("HOME", tmp)
+	var out, errOut strings.Builder
+	run := func(args ...string) int {
+		out.Reset()
+		errOut.Reset()
+		return New(IO{Stdout: &out, Stderr: &errOut, Stdin: strings.NewReader("")}, append([]string{"--config", cfgPath}, args...)).Run()
+	}
+	if code := run("mcp", "add", "remote", "--transport", "http", "--url", "https://mcp.example.test", "--header", "Authorization=Bearer test"); code != ExitOK {
+		t.Fatalf("mcp add http exit=%d stderr=%s", code, errOut.String())
+	}
+	if code := run("mcp", "add", "dashcmd", "--", "python", "-m", "server", "--flag"); code != ExitOK {
+		t.Fatalf("mcp add dash args exit=%d stderr=%s", code, errOut.String())
+	}
+	if code := run("mcp", "get", "remote"); code != ExitOK {
+		t.Fatalf("mcp get exit=%d stderr=%s", code, errOut.String())
+	}
+	for _, want := range []string{`"transport": "http"`, `"Authorization": "Bearer test"`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("mcp get missing %s:\n%s", want, out.String())
+		}
+	}
+	if code := run("mcp", "get", "dashcmd"); code != ExitOK {
+		t.Fatalf("mcp get dashcmd exit=%d stderr=%s", code, errOut.String())
+	}
+	for _, want := range []string{`"-m"`, `"--flag"`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("dash-prefixed arg missing %s:\n%s", want, out.String())
+		}
+	}
+}
+
 func TestDoctorEmitsCheckLines(t *testing.T) {
 	code, out := runMain(t, "doctor")
 	if code != ExitOK {
@@ -287,7 +327,7 @@ func TestTier4CLIFixes(t *testing.T) {
 	}
 
 	// 4. parseRunFlags wires allowed/disallowed tools, add-dir, resume, fork.
-	flags, rc := parseRunFlags([]string{
+	flags, rc := parseRunFlagsWithDiscard([]string{
 		"--allowed-tools", "read,glob",
 		"--disallowed-tools", "bash",
 		"--add-dir", "/extra",
@@ -727,6 +767,10 @@ func TestRSICLIProposeApplyLoopRollback(t *testing.T) {
 	if code != ExitOK || !strings.Contains(loopOut2, `"no_actionable_sim"`) {
 		t.Fatalf("expected second loop pass to report no_actionable_sim (%d): %s", code, loopOut2)
 	}
+}
+
+func parseRunFlagsWithDiscard(args []string) (*RunFlags, int) {
+	return parseRunFlags(args, io.Discard, io.Discard)
 }
 
 func TestCLITelemetryLifecycleStatsAndCloudflareFlush(t *testing.T) {

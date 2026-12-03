@@ -161,11 +161,14 @@ type BashConfig struct {
 // MCPServerConfig is one MCP server entry. Recognized fields are typed;
 // anything else lands in Extra and survives file round-trips.
 type MCPServerConfig struct {
-	Command string            `json:"command,omitempty"`
-	Args    []string          `json:"args,omitempty"`
-	URL     string            `json:"url,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-	Extra   map[string]any    `json:"-"`
+	Command   string            `json:"command,omitempty"`
+	Args      []string          `json:"args,omitempty"`
+	URL       string            `json:"url,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Transport string            `json:"transport,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Disabled  bool              `json:"disabled,omitempty"`
+	Extra     map[string]any    `json:"-"`
 }
 
 // MarshalJSON encodes typed fields alongside any extra properties.
@@ -186,16 +189,28 @@ func (m MCPServerConfig) MarshalJSON() ([]byte, error) {
 	if len(m.Env) > 0 {
 		out["env"] = m.Env
 	}
+	if m.Transport != "" {
+		out["transport"] = m.Transport
+	}
+	if len(m.Headers) > 0 {
+		out["headers"] = m.Headers
+	}
+	if m.Disabled {
+		out["disabled"] = true
+	}
 	return json.Marshal(out)
 }
 
 // UnmarshalJSON decodes recognized fields and preserves remaining keys in Extra.
 func (m *MCPServerConfig) UnmarshalJSON(data []byte) error {
 	type alias struct {
-		Command string            `json:"command,omitempty"`
-		Args    []string          `json:"args,omitempty"`
-		URL     string            `json:"url,omitempty"`
-		Env     map[string]string `json:"env,omitempty"`
+		Command   string            `json:"command,omitempty"`
+		Args      []string          `json:"args,omitempty"`
+		URL       string            `json:"url,omitempty"`
+		Env       map[string]string `json:"env,omitempty"`
+		Transport string            `json:"transport,omitempty"`
+		Headers   map[string]string `json:"headers,omitempty"`
+		Disabled  bool              `json:"disabled,omitempty"`
 	}
 	var a alias
 	if err := json.Unmarshal(data, &a); err != nil {
@@ -209,10 +224,16 @@ func (m *MCPServerConfig) UnmarshalJSON(data []byte) error {
 	m.Args = a.Args
 	m.URL = a.URL
 	m.Env = a.Env
+	m.Transport = a.Transport
+	m.Headers = a.Headers
+	m.Disabled = a.Disabled
 	delete(raw, "command")
 	delete(raw, "args")
 	delete(raw, "url")
 	delete(raw, "env")
+	delete(raw, "transport")
+	delete(raw, "headers")
+	delete(raw, "disabled")
 	if len(raw) > 0 {
 		m.Extra = raw
 	} else {

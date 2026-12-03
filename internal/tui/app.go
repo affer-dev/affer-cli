@@ -292,25 +292,30 @@ func NewApp(opts Options) (*App, error) {
 
 	app.Harness = harness.LoadForProject(root)
 	aopts := agent.Options{
-		Model:             app.modelRef,
-		TitleModel:        titleModel,
-		MaxTokens:         cfg.AgentTuning("main").MaxTokens,
-		ReasoningEffort:   cfg.AgentTuning("main").ReasoningEffort,
-		HarnessLoader:     app.loadHarness,
-		ProjectDir:        root,
-		Store:             st,
-		Bus:               app.bus,
-		Perm:              app.permEngine,
-		Registry:          registry,
-		ResolveProvider:   app.resolveProv,
-		Hooks:             parseConfigHooks(cfg.Hooks),
-		MemoryLoader:      app.memoryLoader(),
-		SubtreeLoader:     afercontext.LoadSubtree,
-		CompactSummarizer: app.makeSummarizer(summarizerModel),
-		AutoCompact:       cfg.AutoCompact,
-		Ask:               app.askFn(),
-		AskPermission:     app.askPermissionFn(),
-		Diagnostics:       diagFn,
+		Model:                app.modelRef,
+		TitleModel:           titleModel,
+		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
+		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
+		HarnessLoader:        app.loadHarness,
+		ProjectDir:           root,
+		ShellPath:            cfg.Shell.Path,
+		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
+		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
+		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
+		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+		Store:                st,
+		Bus:                  app.bus,
+		Perm:                 app.permEngine,
+		Registry:             registry,
+		ResolveProvider:      app.resolveProv,
+		Hooks:                parseConfigHooks(cfg.Hooks),
+		MemoryLoader:         app.memoryLoader(),
+		SubtreeLoader:        afercontext.LoadSubtree,
+		CompactSummarizer:    app.makeSummarizer(summarizerModel),
+		AutoCompact:          cfg.AutoCompact,
+		Ask:                  app.askFn(),
+		AskPermission:        app.askPermissionFn(),
+		Diagnostics:          diagFn,
 		OnBeforeFileWrite: func(sessionID, p string) {
 			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
 		},
@@ -376,15 +381,22 @@ func connectTUIMCP(cfg *config.Config, registry *tools.Registry) *mcp.Client {
 		if sc == nil {
 			continue
 		}
-		mc := mcp.ServerConfig{Name: name}
-		if sc.Command != "" {
-			mc.Transport = "stdio"
-			mc.Command = sc.Command
-			mc.Args = sc.Args
-			mc.Env = sc.Env
-		} else {
-			mc.Transport = "http"
-			mc.URL = sc.URL
+		mc := mcp.ServerConfig{
+			Name:      name,
+			Transport: sc.Transport,
+			Command:   sc.Command,
+			Args:      sc.Args,
+			Env:       sc.Env,
+			URL:       sc.URL,
+			Headers:   sc.Headers,
+			Disabled:  sc.Disabled,
+		}
+		if mc.Transport == "" {
+			if sc.Command != "" {
+				mc.Transport = "stdio"
+			} else if sc.URL != "" {
+				mc.Transport = "http"
+			}
 		}
 		cfgs = append(cfgs, mc)
 	}
@@ -756,23 +768,28 @@ func (a *App) taskFnWithContext(registry *tools.Registry) func(context.Context, 
 			model = a.modelRef
 		}
 		child := agent.New(agent.Options{
-			Model:               model,
-			System:              def.System,
-			SystemAppend:        harness.DefaultTaskPrompt,
-			HarnessLoader:       a.loadHarness,
-			ProjectDir:          a.Root,
-			Store:               a.Store,
-			Perm:                a.permEngine,
-			Registry:            registry,
-			ResolveProvider:     a.resolveProv,
-			MaxRounds:           def.MaxRounds,
-			MaxTokens:           a.Cfg.AgentTuning(agentName).MaxTokens,
-			ReasoningEffort:     a.Cfg.AgentTuning(agentName).ReasoningEffort,
-			IsSubagent:          true,
-			SessionAllowedTools: def.Tools,
-			Telemetry:           a.telemetry,
-			SessionKind:         "subagent",
-			Ephemeral:           a.ephemeral,
+			Model:                model,
+			System:               def.System,
+			SystemAppend:         harness.DefaultTaskPrompt,
+			HarnessLoader:        a.loadHarness,
+			ProjectDir:           a.Root,
+			ShellPath:            a.Cfg.Shell.Path,
+			ShellArgs:            append([]string(nil), a.Cfg.Shell.Args...),
+			BannedCommands:       append([]string(nil), a.Cfg.Bash.Banned...),
+			BashDefaultTimeoutMs: a.Cfg.Bash.DefaultTimeoutMs,
+			BashMaxTimeoutMs:     a.Cfg.Bash.MaxTimeoutMs,
+			Store:                a.Store,
+			Perm:                 a.permEngine,
+			Registry:             registry,
+			ResolveProvider:      a.resolveProv,
+			MaxRounds:            def.MaxRounds,
+			MaxTokens:            a.Cfg.AgentTuning(agentName).MaxTokens,
+			ReasoningEffort:      a.Cfg.AgentTuning(agentName).ReasoningEffort,
+			IsSubagent:           true,
+			SessionAllowedTools:  def.Tools,
+			Telemetry:            a.telemetry,
+			SessionKind:          "subagent",
+			Ephemeral:            a.ephemeral,
 			OnBeforeFileWrite: func(sessionID, p string) {
 				_, _ = checkpoint.SnapshotBefore(a.Store, sessionID, "", p)
 			},
@@ -1940,10 +1957,36 @@ func (a *App) expandCustomCommand(ctx context.Context, cmd commands.Command, arg
 	})
 }
 
+func (a *App) trackEphemeralAttachment(path string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.ephemeral || a.sessionID == "" {
+		return
+	}
+	if a.clipboardEphemeral == nil {
+		a.clipboardEphemeral = make(map[string][]string)
+	}
+	a.clipboardEphemeral[a.sessionID] = append(a.clipboardEphemeral[a.sessionID], path)
+}
+
 func (a *App) resolveAttachments(prompt string) ([]schema.AttachmentData, error) {
 	var canRead func(string) bool
 	if a.permEngine != nil {
 		canRead = a.permEngine.ReadPathAllowed
 	}
-	return tools.ResolveAttachments(a.Root, prompt, nil, canRead)
+	allowOutside := func(path string) bool {
+		if a.permEngine != nil && a.permEngine.PathWithinWorkspace(path) {
+			return true
+		}
+		// Clipboard images are explicit user-selected attachments created by
+		// affer itself in the private data directory.
+		attachmentsDir := filepath.Join(a.dataDir, "attachments")
+		rel, err := filepath.Rel(paths.CanonicalPath(attachmentsDir), paths.CanonicalPath(path))
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	blobDir := ""
+	if a.dataDir != "" {
+		blobDir = filepath.Join(a.dataDir, "attachments")
+	}
+	return tools.ResolveAttachmentsWithOptions(a.Root, prompt, nil, tools.ResolveAttachmentOptions{CanRead: canRead, AllowOutside: allowOutside, BlobDir: blobDir, TrackBlob: a.trackEphemeralAttachment, Ephemeral: a.ephemeral})
 }

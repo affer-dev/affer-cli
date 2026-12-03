@@ -366,3 +366,25 @@ func TestPostBodySizeLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestPinAndForkRejectMalformedJSON(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSession(&schema.Session{ID: "mine", ProjectDir: "/proj", TimeCreated: nowMs(), TimeUpdated: nowMs()}); err != nil {
+		t.Fatal(err)
+	}
+	s, tok := newTestServer(t, &fakeAgent{}, st, "/proj")
+	for _, path := range []string{"/sessions/mine/pin", "/sessions/mine/fork"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"pinned":`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_json") {
+			t.Errorf("POST %s malformed JSON = %d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+}

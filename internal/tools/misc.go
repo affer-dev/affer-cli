@@ -117,9 +117,7 @@ func normalizeDiagPath(ctx *Context, p string) string {
 	if p == "" {
 		return ""
 	}
-	if strings.HasPrefix(p, "./") {
-		p = p[2:]
-	}
+	p = strings.TrimPrefix(p, "./")
 	return absPath(ctx, p)
 }
 

@@ -11,7 +11,7 @@ import (
 
 // cmdRun implements `affer run`: one-shot or piped-stdin agent run.
 func (c *CLI) cmdRun(args []string) int {
-	flags, code := parseRunFlags(args)
+	flags, code := parseRunFlags(args, c.out(), c.err())
 	if code >= 0 {
 		return code
 	}

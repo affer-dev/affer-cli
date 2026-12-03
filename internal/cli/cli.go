@@ -91,6 +91,7 @@ func New(io IO, args []string) *CLI {
 var usageText = fmt.Sprintf(`affer %s — coding agent CLI`, Version) + `
 
 Usage: affer <command> [flags]
+       affer run [flags] [prompt]
 
 Commands:
   tui              interactive terminal UI (bare "affer" also starts it)
@@ -270,18 +271,8 @@ func (c *CLI) Run() int {
 		fmt.Fprintf(c.out(), "affer %s\n", Version)
 		code = ExitOK
 	default:
-		if strings.ContainsAny(strings.Join(positional, " "), " \t\n") {
-			if isTTY(stdinOrNil()) {
-				cmd = "tui"
-				code = c.cmdTUI(positional)
-			} else {
-				cmd = "run"
-				code = c.cmdRun(positional)
-			}
-		} else {
-			fmt.Fprintf(c.err(), "affer: unknown command %q\n\n%s", cmd, usageText)
-			code = ExitUsage
-		}
+		fmt.Fprintf(c.err(), "affer: unknown command %q\n\n%s", cmd, usageText)
+		code = ExitUsage
 	}
 	c.finishCommandTelemetry(cmd, code, cmdStart, headless, skipTelRecord)
 	return code
@@ -335,12 +326,6 @@ func (c *CLI) printSubcommandHelp(cmd string) {
 	default:
 		fmt.Fprint(c.out(), usageText)
 	}
-}
-
-// noColor reports whether color output is suppressed.
-func noColor() bool {
-	_, ok := os.LookupEnv("NO_COLOR")
-	return ok
 }
 
 // sortedKeys returns map keys sorted ascending.

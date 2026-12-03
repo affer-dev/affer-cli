@@ -211,7 +211,7 @@ func renderCodeFence(out *[]string, lang string, codeLines []string, t Theme, wi
 		*out = append(*out, "  "+hdrText)
 	} else {
 		if lang != "" {
-			*out = append(*out, "  "+t.Dim.Render("╭─ ")+t.Code.Copy().UnsetBackground().Bold(true).Render(lang))
+			*out = append(*out, "  "+t.Dim.Render("╭─ ")+t.Code.UnsetBackground().Bold(true).Render(lang))
 		} else {
 			*out = append(*out, "  "+t.Dim.Render("╭─ code"))
 		}
@@ -385,9 +385,7 @@ func splitTableCells(trimmed string) ([]string, bool) {
 		return nil, false
 	}
 	s := trimmed
-	if strings.HasPrefix(s, "|") {
-		s = s[1:]
-	}
+	s = strings.TrimPrefix(s, "|")
 	if hasUnescapedTrailingPipe(s) {
 		s = s[:len(s)-1]
 	}
@@ -894,14 +892,6 @@ func isWordBoundaryAfter(s string, idx int) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
-func stripInlineMarkersOnly(s string) string {
-	var b strings.Builder
-	for _, sp := range parseInlineSpans(s) {
-		b.WriteString(sp.text)
-	}
-	return b.String()
-}
-
 // wrapSpansLines wraps styled inline spans into width-bounded display lines without
 // splitting ANSI sequences or dropping styles across wrapped lines.
 func wrapSpansLines(spans []inlineSpan, firstW, contW int) [][]inlineSpan {
@@ -1037,11 +1027,11 @@ func renderSpanLineWithBase(spans []inlineSpan, base lipgloss.Style, t Theme) st
 		case spanItalic:
 			b.WriteString(t.Italic.Render(sp.text))
 		case spanBoldItalic:
-			b.WriteString(t.Bold.Copy().Italic(true).Render(sp.text))
+			b.WriteString(t.Bold.Italic(true).Render(sp.text))
 		case spanCode:
 			b.WriteString(t.Code.Render(sp.text))
 		case spanBoldCode:
-			b.WriteString(t.Code.Copy().Bold(true).Render(sp.text))
+			b.WriteString(t.Code.Bold(true).Render(sp.text))
 		case spanLink:
 			b.WriteString(t.Link.Render(sp.text))
 		case spanDim:

@@ -84,14 +84,14 @@ func TestRenderBannerDomainStripWidthCapAndResponsive(t *testing.T) {
 	wide := RenderBanner(BannerInfo{
 		AppName: "affer",
 		Version: "0.0.3",
-		User:    `AKHILESH\arkyyf`,
+		User:    `EXAMPLE\devuser`,
 		Model:   "openrouter/baidu/very-long-organization/model-name-that-exceeds-column-width",
-		Cwd:     `C:\Users\arkyyf`,
+		Cwd:     `C:\Users\devuser`,
 	}, th, 160)
-	if !strings.Contains(wide, "Welcome back, arkyyf!") {
+	if !strings.Contains(wide, "Welcome back, devuser!") {
 		t.Fatalf("expected stripped username in banner, got:\n%s", wide)
 	}
-	if strings.Contains(wide, `AKHILESH\`) {
+	if strings.Contains(wide, `EXAMPLE\`) {
 		t.Fatalf("expected domain prefix stripped from banner, got:\n%s", wide)
 	}
 	wideLines := strings.Split(wide, "\n")

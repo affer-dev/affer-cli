@@ -9,9 +9,6 @@ import (
 	"os"
 )
 
-// Run serves MCP over stdin/stdout until EOF.
-func main() {}
-
 // Serve runs the echo/fail fixture on the given streams.
 func Serve(in io.Reader, out io.Writer) error {
 	sc := bufio.NewScanner(in)

@@ -80,12 +80,6 @@ func (r *ringBuf) readFrom(off int) (string, int) {
 	return string(r.data[off-r.baseOff:]), end
 }
 
-func (r *ringBuf) size() int {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	return r.baseOff + len(r.data)
-}
-
 // captureBuffer collects a foreground command's combined output, keeping the
 // first bashCaptureHead bytes and the last bashCaptureTail bytes.
 type captureBuffer struct {
@@ -132,14 +126,6 @@ func newShellTable() *ShellTable { return &ShellTable{shells: map[string]*ShellE
 
 // NewShellTable returns an initialized ShellTable for callers sharing shells across calls.
 func NewShellTable() *ShellTable { return newShellTable() }
-
-func (t *ShellTable) get(id string) (*ShellEntry, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	s, ok := t.shells[id]
-	return s, ok
-}
-
 func (t *ShellTable) pruneExpiredLocked(excludeID string) {
 	now := time.Now()
 	for id, e := range t.shells {
@@ -179,12 +165,13 @@ func registerBash(r *Registry) {
 		if reason := CheckBannedCommand(command, ctx.Banned); reason != "" {
 			return Result{IsErr: true, Output: "banned command: " + reason}
 		}
-		timeout := bashDefaultTimeout
+		defaultTimeout, maxTimeout := shellTimeouts(ctx)
+		timeout := defaultTimeout
 		if v, ok := argInt(args, "timeout", "timeout_ms"); ok && v > 0 {
 			timeout = time.Duration(v) * time.Millisecond
 		}
-		if timeout > bashMaxTimeout {
-			timeout = bashMaxTimeout
+		if timeout > maxTimeout {
+			timeout = maxTimeout
 		}
 
 		if argBool(args, "run_in_background") {
@@ -199,6 +186,30 @@ func shellFor(ctx *Context) string {
 		return ctx.ShellPath
 	}
 	return findBash()
+}
+
+func shellCommand(ctx *Context, command string) *exec.Cmd {
+	args := []string{"-c", command}
+	if ctx != nil && len(ctx.ShellArgs) > 0 {
+		args = append(append([]string(nil), ctx.ShellArgs...), args...)
+	}
+	return exec.Command(shellFor(ctx), args...)
+}
+
+func shellTimeouts(ctx *Context) (time.Duration, time.Duration) {
+	def, maxOut := bashDefaultTimeout, bashMaxTimeout
+	if ctx != nil {
+		if ctx.BashDefaultTimeoutMs > 0 {
+			def = time.Duration(ctx.BashDefaultTimeoutMs) * time.Millisecond
+		}
+		if ctx.BashMaxTimeoutMs > 0 {
+			maxOut = time.Duration(ctx.BashMaxTimeoutMs) * time.Millisecond
+		}
+	}
+	if maxOut < def {
+		maxOut = def
+	}
+	return def, maxOut
 }
 
 func wrapCommandWithCwd(command, cwdFile string) string {
@@ -218,7 +229,7 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 		}
 	}
 
-	cmd := exec.Command(shellFor(ctx), "-c", execCmd)
+	cmd := shellCommand(ctx, execCmd)
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	var out captureBuffer
@@ -285,7 +296,7 @@ func runBackground(ctx *Context, command string) Result {
 	ctx.Shells.pruneExpiredLocked("")
 	ctx.Shells.seq++
 	id := fmt.Sprintf("shell_%d", ctx.Shells.seq)
-	cmd := exec.Command(shellFor(ctx), "-c", command)
+	cmd := shellCommand(ctx, command)
 	cmd.Dir = ctx.currentDir()
 	cmd.SysProcAttr = procAttrGroup()
 	entry := &ShellEntry{ID: id, cmd: cmd, buf: &ringBuf{}, running: true, StartedAt: time.Now()}
@@ -391,8 +402,6 @@ func stripFDRedup(s string) string {
 	return fdDupRe.ReplaceAllString(s, " ")
 }
 
-var wrapperUnwrapRe = regexp.MustCompile(`(?:^|[\s;&|("'` + "`" + `])(?:/[\w./-]+/)?(?:sudo|env|xargs|timeout|nice|nohup|command|exec|eval|bash|sh|zsh|cmd|powershell|pwsh)(?:["'` + "`" + `])?(\s+(?:-\S+|\d+[smhd]?|\w+=\S*)\s*)*`)
-
 // CheckBannedCommand scans a command (including wrappers, subshells and
 // Windows .exe paths) for banned binaries. Returns the offending binary or "".
 // This is a guardrail against accidental use of network/OS tools, not a
@@ -410,33 +419,6 @@ func CheckBannedCommand(command string, banned []string) string {
 		}
 	}
 	return ""
-}
-
-func wordBoundaryContains(s, word string) bool {
-	start := 0
-	for {
-		idx := strings.Index(s[start:], word)
-		if idx < 0 {
-			return false
-		}
-		idx += start
-		// require the match to be a full token
-		okBefore := idx == 0 || isBoundary(rune(s[idx-1]))
-		after := idx + len(word)
-		okAfter := after >= len(s) || isBoundary(rune(s[after]))
-		if okBefore && okAfter {
-			return true
-		}
-		start = idx + 1
-	}
-}
-
-func isBoundary(r rune) bool {
-	switch r {
-	case ' ', '	', '\n', '\r', '&', ';', '|', '(', ')', '<', '>', '`', '$', '"', '\'', '=', ',', '/', '\\':
-		return true
-	}
-	return false
 }
 
 // HasBashInjection reports shell metacharacter injection risk: command

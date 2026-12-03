@@ -24,6 +24,7 @@
   ],
   "scripts": {
     "build:npm": "node scripts/build-npm.mjs",
+    "prepack": "node scripts/build-npm.mjs",
     "prepublishOnly": "node scripts/build-npm.mjs"
   },
   "keywords": [

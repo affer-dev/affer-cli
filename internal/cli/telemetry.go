@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,8 +95,8 @@ func (c *CLI) cmdTelemetry(args []string) (int, bool) {
 			if !ok {
 				return 0, false
 			}
-			var n int
-			if _, err := fmt.Sscanf(v, "%d", &n); err != nil || n <= 0 {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
 				fmt.Fprintf(c.err(), "affer telemetry: invalid %s %q\n", flag, v)
 				return 0, false
 			}

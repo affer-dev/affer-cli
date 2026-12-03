@@ -2,12 +2,13 @@ package tools
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"github.com/affer-dev/affer/internal/schema"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/affer-dev/affer/internal/paths"
 )
@@ -81,7 +82,7 @@ func registerRead(r *Registry) {
 		if info.IsDir() {
 			return Result{IsErr: true, Output: p + " is a directory (use ls)"}
 		}
-		data, err := os.ReadFile(p)
+		data, err := readFileBounded(p, maxToolFileBytes)
 		if err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
@@ -227,6 +228,72 @@ func staleReadError(c *Context, path string) string {
 	return ""
 }
 
+const maxToolFileBytes = 64 * 1024 * 1024
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file is %d bytes, exceeding the %d-byte safety limit; use shell commands to inspect a bounded portion", info.Size(), maxBytes)
+	}
+	return os.ReadFile(path)
+}
+
+// writeFileAtomic replaces regular files through a same-directory temporary
+// file so interruption cannot leave a truncated destination. Symlinks are
+// still written directly because replacing the link itself would change the
+// user's intended target semantics.
+func createWriteTemp(dir string, mode os.FileMode) (*os.File, string, error) {
+	var random [8]byte
+	for attempt := 0; attempt < 100; attempt++ {
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, "", err
+		}
+		name := filepath.Join(dir, ".affer-write-"+hex.EncodeToString(random[:]))
+		file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if os.IsExist(err) {
+			continue
+		}
+		return file, name, err
+	}
+	return nil, "", fmt.Errorf("cannot create unique temporary file in %s", dir)
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	existed := false
+	if info, err := os.Lstat(path); err == nil {
+		existed = true
+		if info.Mode()&os.ModeSymlink != 0 {
+			return os.WriteFile(path, data, mode)
+		}
+		if info.Mode().Perm() != 0 {
+			mode = info.Mode().Perm()
+		}
+	}
+	dir := filepath.Dir(path)
+	tmp, tmpName, err := createWriteTemp(dir, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmpName)
+	if existed {
+		if err := tmp.Chmod(mode); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
 func registerWrite(r *Registry) {
 	r.add(Def{
 		Name: "write",
@@ -264,7 +331,7 @@ func registerWrite(r *Registry) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
-		if err := os.WriteFile(p, encoded, 0o644); err != nil {
+		if err := writeFileAtomic(p, encoded, 0o644); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		if info, err := os.Stat(p); err == nil {
@@ -276,17 +343,6 @@ func registerWrite(r *Registry) {
 		return Result{Output: fmt.Sprintf("wrote %d bytes to %s", len(encoded), p)}
 	})
 }
-
-// detectCRLF reports whether the file content uses CRLF endings.
-func detectCRLF(content string) bool {
-	return strings.Contains(content, "\r\n")
-}
-
-// normalizeCRLF converts LF line endings in s to CRLF.
-func normalizeCRLF(s string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n")
-}
-
 func registerEdit(r *Registry) {
 	r.add(Def{
 		Name: "edit",
@@ -368,7 +424,7 @@ func registerEdit(r *Registry) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
-		if err := os.WriteFile(p, encoded, 0o644); err != nil {
+		if err := writeFileAtomic(p, encoded, 0o644); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		if info, err := os.Stat(p); err == nil {
@@ -381,11 +437,3 @@ func registerEdit(r *Registry) {
 		return Result{Output: "edited " + p + "\n" + diff}
 	})
 }
-
-func truncDiff(d string) string {
-	lines := strings.Split(d, "\n")
-	return strings.Join(lines[:diffCtxLines], "\n") + fmt.Sprintf("\n[... diff truncated, %d more lines]", len(lines)-diffCtxLines)
-}
-
-// touchedClock is a monotonic helper for tests.
-var touchedClock = time.Now

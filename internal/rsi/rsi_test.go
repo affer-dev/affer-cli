@@ -191,7 +191,7 @@ func TestHarvestStoreClusteringIdempotencyAndStatusLifecycle(t *testing.T) {
 	if _, err := st.CreateSession(&schema.Session{
 		ID: "sess-c", ProjectDir: proj1, Model: "gemini/gemini-3.8-flash",
 		HarnessVersion: "hrn_deadbeef0001",
-		TimeCreated: 3000, TimeUpdated: 3000,
+		TimeCreated:    3000, TimeUpdated: 3000,
 	}); err != nil {
 		t.Fatal(err)
 	}

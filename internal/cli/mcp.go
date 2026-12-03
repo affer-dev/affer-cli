@@ -15,13 +15,14 @@ import (
 	"github.com/affer-dev/affer/internal/config"
 	"github.com/affer-dev/affer/internal/mcp"
 	"github.com/affer-dev/affer/internal/paths"
+	"github.com/affer-dev/affer/internal/procenv"
 	"github.com/affer-dev/affer/internal/schema"
 )
 
 // cmdMCP implements `affer mcp` (list/add/remove/serve-proxy).
 func (c *CLI) cmdMCP(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(c.err(), "usage: affer mcp <list|add|remove|serve-proxy> [flags]")
+		fmt.Fprintln(c.err(), "usage: affer mcp <list|add|remove|get|serve-proxy> [flags]")
 		return ExitUsage
 	}
 	sub, rest := args[0], args[1:]
@@ -32,6 +33,8 @@ func (c *CLI) cmdMCP(args []string) int {
 		return c.mcpAdd(rest)
 	case "remove":
 		return c.mcpRemove(rest)
+	case "get":
+		return c.mcpGet(rest)
 	case "serve-proxy":
 		return c.mcpServeProxy(rest)
 	default:
@@ -46,14 +49,19 @@ func toMCPServerConfig(name string, sc *config.MCPServerConfig) mcp.ServerConfig
 	if sc == nil {
 		return out
 	}
-	if sc.Command != "" {
-		out.Transport = "stdio"
-		out.Command = sc.Command
-		out.Args = sc.Args
-		out.Env = sc.Env
-	} else if sc.URL != "" {
-		out.Transport = "http"
-		out.URL = sc.URL
+	out.Transport = sc.Transport
+	out.Command = sc.Command
+	out.Args = sc.Args
+	out.Env = sc.Env
+	out.URL = sc.URL
+	out.Headers = sc.Headers
+	out.Disabled = sc.Disabled
+	if out.Transport == "" {
+		if sc.Command != "" {
+			out.Transport = "stdio"
+		} else if sc.URL != "" {
+			out.Transport = "http"
+		}
 	}
 	return out
 }
@@ -71,6 +79,10 @@ func (c *CLI) mcpList(args []string) int {
 	for _, name := range sortedKeys(cfg.MCPServers) {
 		mc := toMCPServerConfig(name, cfg.MCPServers[name])
 		if mc.Transport == "" {
+			continue
+		}
+		if mc.Disabled {
+			fmt.Fprintf(c.out(), "%s  %s  disabled\n", name, mc.Transport)
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -93,6 +105,8 @@ func (c *CLI) mcpAdd(args []string) int {
 	transport := ""
 	url := ""
 	env := map[string]string{}
+	headers := map[string]string{}
+	commandStarted := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -122,24 +136,37 @@ func (c *CLI) mcpAdd(args []string) int {
 				return ExitUsage
 			}
 			env[k] = v
+		case a == "--header":
+			if i+1 >= len(args) {
+				fmt.Fprintln(c.err(), "affer mcp add: --header requires KEY=val")
+				return ExitUsage
+			}
+			i++
+			k, v, ok := strings.Cut(args[i], "=")
+			if !ok {
+				fmt.Fprintf(c.err(), "affer mcp add: invalid --header %q (want KEY=val)\n", args[i])
+				return ExitUsage
+			}
+			headers[k] = v
 		case a == "--":
 			i++
 			positional = append(positional, args[i:]...)
 			i = len(args)
 		default:
-			if strings.HasPrefix(a, "-") && len(a) > 1 {
-				fmt.Fprintf(c.err(), "affer mcp add: unknown flag %q\n", a)
+			if strings.HasPrefix(a, "-") && len(a) > 1 && !commandStarted {
+				fmt.Fprintf(c.err(), "affer mcp add: unknown flag %q (use -- before command flags)\n", a)
 				return ExitUsage
 			}
 			if name == "" {
 				name = a
 			} else {
+				commandStarted = true
 				positional = append(positional, a)
 			}
 		}
 	}
 	if name == "" || (len(positional) == 0 && url == "") {
-		fmt.Fprintln(c.err(), "usage: affer mcp add <name> [--transport stdio|http] [--url URL] [--env KEY=val] -- <command> [args...]")
+		fmt.Fprintln(c.err(), "usage: affer mcp add <name> [--transport stdio|http|sse] [--url URL] [--env KEY=val] [--header KEY=val] [--] <command> [args...]")
 		return ExitUsage
 	}
 
@@ -148,7 +175,14 @@ func (c *CLI) mcpAdd(args []string) int {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return ExitError
 	}
+	if transport != "" && transport != "stdio" && transport != "http" && transport != "sse" {
+		fmt.Fprintf(c.err(), "affer mcp add: invalid --transport %q (want stdio|http|sse)\n", transport)
+		return ExitUsage
+	}
 	entry := map[string]any{}
+	if transport != "" {
+		entry["transport"] = transport
+	}
 	if url != "" || transport == "http" || transport == "sse" {
 		entry["url"] = url
 	} else {
@@ -160,6 +194,9 @@ func (c *CLI) mcpAdd(args []string) int {
 	if len(env) > 0 {
 		entry["env"] = mapToAnyMap(env)
 	}
+	if len(headers) > 0 {
+		entry["headers"] = mapToAnyMap(headers)
+	}
 	if cfg.MCPServers != nil && cfg.MCPServers[name] != nil {
 		fmt.Fprintf(c.err(), "affer mcp add: server %q already exists (remove it first)\n", name)
 		return ExitError
@@ -169,6 +206,30 @@ func (c *CLI) mcpAdd(args []string) int {
 		return ExitError
 	}
 	fmt.Fprintf(c.out(), "added MCP server %q\n", name)
+	return ExitOK
+}
+
+func (c *CLI) mcpGet(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprintln(c.err(), "usage: affer mcp get <name>")
+		return ExitUsage
+	}
+	cfg, err := c.loadConfig()
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	sc := cfg.MCPServers[args[0]]
+	if sc == nil {
+		fmt.Fprintf(c.err(), "affer mcp get: no such server %q\n", args[0])
+		return ExitError
+	}
+	data, err := json.MarshalIndent(sc, "", "  ")
+	if err != nil {
+		fmt.Fprintf(c.err(), "affer: %v\n", err)
+		return ExitError
+	}
+	fmt.Fprintln(c.out(), string(data))
 	return ExitOK
 }
 
@@ -267,7 +328,7 @@ func fileModePreserve(path string) os.FileMode {
 	if fi, err := os.Stat(path); err == nil {
 		return fi.Mode().Perm()
 	}
-	return 0o644
+	return 0o600
 }
 
 // offsetAtLineCol converts 1-based line/col to a byte offset.
@@ -365,8 +426,6 @@ func valueEnd(src string, n *schema.Node) (int, bool) {
 	}
 }
 
-func _bool(i int, src string, start int) (int, bool) { return i, true }
-
 // mcpConfigPath picks the file mutated by mcp add/remove: the extra
 // --config layer when given, else the global affer.json.
 func (c *CLI) mcpConfigPath() string {
@@ -386,9 +445,18 @@ func (c *CLI) writeMCPEntry(name string, entry map[string]any) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		doc := map[string]any{"mcpServers": map[string]any{name: entry}}
 		data, _ := json.MarshalIndent(doc, "", "  ")
-		return os.WriteFile(path, append(data, '\n'), 0o644)
+		return os.WriteFile(path, append(data, '\n'), 0o600)
 	}
-	return config.SetInFile(path, "mcpServers."+name, entry)
+	if err := config.SetInFile(path, "mcpServers."+name, entry); err != nil {
+		return err
+	}
+	if _, hasEnv := entry["env"]; hasEnv {
+		_ = os.Chmod(path, 0o600)
+	}
+	if _, hasHeaders := entry["headers"]; hasHeaders {
+		_ = os.Chmod(path, 0o600)
+	}
+	return nil
 }
 
 // mcpServeProxy bridges the local stdio JSON-RPC stream to a configured
@@ -405,15 +473,16 @@ func (c *CLI) mcpServeProxy(args []string) int {
 		return ExitError
 	}
 	sc := cfg.MCPServers[args[0]]
+	if sc != nil && sc.Disabled {
+		fmt.Fprintf(c.err(), "affer mcp serve-proxy: %q is disabled\n", args[0])
+		return ExitError
+	}
 	if sc == nil || sc.Command == "" {
 		fmt.Fprintf(c.err(), "affer mcp serve-proxy: %q is not a configured stdio server\n", args[0])
 		return ExitError
 	}
 	cmd := exec.Command(sc.Command, sc.Args...)
-	cmd.Env = os.Environ()
-	for k, v := range sc.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
+	cmd.Env = procenv.Merge(os.Environ(), sc.Env)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	stderr := io.Discard

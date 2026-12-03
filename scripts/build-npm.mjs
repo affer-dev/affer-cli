@@ -9,6 +9,7 @@ const outRoot = path.join(rootDir, "dist");
 
 const targets = [
   { platform: "win32", arch: "x64", goos: "windows", goarch: "amd64", bin: "affer.exe" },
+  { platform: "win32", arch: "arm64", goos: "windows", goarch: "arm64", bin: "affer.exe" },
   { platform: "linux", arch: "x64", goos: "linux", goarch: "amd64", bin: "affer" },
   { platform: "linux", arch: "arm64", goos: "linux", goarch: "arm64", bin: "affer" },
   { platform: "darwin", arch: "x64", goos: "darwin", goarch: "amd64", bin: "affer" },

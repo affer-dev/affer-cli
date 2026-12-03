@@ -23,7 +23,7 @@ func Save(path string, cfg *Config) error {
 		return err
 	}
 	data = append(data, '\n')
-	return atomicWrite(path, data, 0o644)
+	return atomicWrite(path, data, 0o600)
 }
 
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
@@ -80,7 +80,7 @@ func WriteKey(path, dotPath string, value any) error {
 		if err != nil {
 			return err
 		}
-		return atomicWrite(path, append(data, '\n'), 0o644)
+		return atomicWrite(path, append(data, '\n'), 0o600)
 	} else if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func fileModeOf(path string) os.FileMode {
 	if info, err := os.Stat(path); err == nil && info.Mode().Perm() != 0 {
 		return info.Mode().Perm()
 	}
-	return 0o644
+	return 0o600
 }
 
 func srcHasBOM(data []byte) bool {

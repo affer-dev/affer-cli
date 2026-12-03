@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
@@ -29,8 +30,8 @@ func (c *CLI) cmdServe(args []string) int {
 				return ExitUsage
 			}
 			i++
-			n := 0
-			if _, err := fmt.Sscanf(args[i], "%d", &n); err != nil || n <= 0 || n > 65535 {
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n <= 0 || n > 65535 {
 				fmt.Fprintf(c.err(), "affer serve: invalid --port %q\n", args[i])
 				return ExitUsage
 			}
@@ -89,24 +90,29 @@ func (c *CLI) cmdServe(args []string) int {
 		})
 	}
 	ag := agent.New(agent.Options{
-		Model:             model,
-		TitleModel:        cfg.Agents["title"].Model.String(),
-		SystemAppend:      "You are running in HTTP server mode.",
-		MaxTokens:         cfg.AgentTuning("main").MaxTokens,
-		ReasoningEffort:   cfg.AgentTuning("main").ReasoningEffort,
-		HarnessLoader:     func() *harness.Spec { return harness.LoadForProject(root) },
-		ProjectDir:        root,
-		Store:             st,
-		Bus:               bus,
-		Hooks:             parseHooksFromConfig(cfg.Hooks),
-		Perm:              perm,
-		Registry:          registry,
-		AutoCompact:       cfg.AutoCompact,
-		ResolveProvider:   resolver,
-		MemoryLoader:      memLoader,
-		SubtreeLoader:     afercontext.LoadSubtree,
-		CompactSummarizer: makeAgentSummarizer(summarizerModel, resolver),
-		Diagnostics:       lspDiagnosticsFn(lspMgr),
+		Model:                model,
+		TitleModel:           cfg.Agents["title"].Model.String(),
+		SystemAppend:         "You are running in HTTP server mode.",
+		MaxTokens:            cfg.AgentTuning("main").MaxTokens,
+		ReasoningEffort:      cfg.AgentTuning("main").ReasoningEffort,
+		HarnessLoader:        func() *harness.Spec { return harness.LoadForProject(root) },
+		ProjectDir:           root,
+		ShellPath:            cfg.Shell.Path,
+		ShellArgs:            append([]string(nil), cfg.Shell.Args...),
+		BannedCommands:       append([]string(nil), cfg.Bash.Banned...),
+		BashDefaultTimeoutMs: cfg.Bash.DefaultTimeoutMs,
+		BashMaxTimeoutMs:     cfg.Bash.MaxTimeoutMs,
+		Store:                st,
+		Bus:                  bus,
+		Hooks:                parseHooksFromConfig(cfg.Hooks),
+		Perm:                 perm,
+		Registry:             registry,
+		AutoCompact:          cfg.AutoCompact,
+		ResolveProvider:      resolver,
+		MemoryLoader:         memLoader,
+		SubtreeLoader:        afercontext.LoadSubtree,
+		CompactSummarizer:    makeAgentSummarizer(summarizerModel, resolver),
+		Diagnostics:          lspDiagnosticsFn(lspMgr),
 		OnBeforeFileWrite: func(sessionID, p string) {
 			_, _ = checkpoint.SnapshotBefore(st, sessionID, "", p)
 		},

@@ -87,7 +87,7 @@ func ParsePatchText(text string) ([]PatchOp, error) {
 			cur = &ops[len(ops)-1]
 		case strings.HasPrefix(ln, "*** Move to: "):
 			if cur == nil {
-				return nil, fmt.Errorf("Move to without a preceding file header")
+				return nil, fmt.Errorf("move-to without a preceding file header")
 			}
 			cur.MoveTo = strings.TrimSpace(strings.TrimPrefix(ln, "*** Move to: "))
 		case ln == "*** End of File":
@@ -164,7 +164,28 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		moveSrc string
 	}
 	var plan []pending
-	origs := map[string]string{} // path → original content (CRLF preserved)
+	origs := map[string]string{}    // path → original decoded content (CRLF preserved)
+	rawOrigs := map[string]string{} // path → exact original bytes for rollback
+	type originalMeta struct {
+		mode       os.FileMode
+		linkTarget string
+		isLink     bool
+	}
+	metas := map[string]originalMeta{}
+	captureMeta := func(path string) {
+		if _, ok := metas[path]; ok {
+			return
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return
+		}
+		meta := originalMeta{mode: info.Mode().Perm(), isLink: info.Mode()&os.ModeSymlink != 0}
+		if meta.isLink {
+			meta.linkTarget, _ = os.Readlink(path)
+		}
+		metas[path] = meta
+	}
 	seenPaths := map[string]bool{}
 	for _, path := range PatchPaths(ops) {
 		key := paths.CanonicalPath(absPath(ctx, path))
@@ -182,7 +203,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		switch op.Kind {
 		case "add":
 			if _, err := os.Stat(abs); err == nil {
-				return "", fmt.Errorf("Add File: %s already exists", op.Path)
+				return "", fmt.Errorf("add file: %s already exists", op.Path)
 			}
 			content := op.Content
 			if len(op.Chunks) > 0 {
@@ -197,34 +218,49 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				plan[len(plan)-1].content += "\n"
 			}
 		case "delete":
+			if msg := staleReadError(ctx, abs); msg != "" {
+				return "", fmt.Errorf("delete file: %s: %s", op.Path, msg)
+			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
-				return "", fmt.Errorf("Delete File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("delete file: %s: %w", op.Path, err)
 			}
 			origs[abs] = string(data)
+			rawOrigs[abs] = string(data)
+			captureMeta(abs)
 			plan = append(plan, pending{path: abs, delete: true})
 		case "move":
+			if msg := staleReadError(ctx, abs); msg != "" {
+				return "", fmt.Errorf("move: %s: %s", op.Path, msg)
+			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
-				return "", fmt.Errorf("Move: %s: %w", op.Path, err)
+				return "", fmt.Errorf("move: %s: %w", op.Path, err)
 			}
 			origs[abs] = string(data)
+			rawOrigs[abs] = string(data)
+			captureMeta(abs)
 			dst := absPath(ctx, op.MoveTo)
 			if err := ctx.CheckWorkspace(dst); err != nil {
 				return "", err
 			}
 			if _, err := os.Stat(dst); err == nil {
-				return "", fmt.Errorf("Move to destination %s already exists", op.MoveTo)
+				return "", fmt.Errorf("move-to destination %s already exists", op.MoveTo)
 			}
 			plan = append(plan, pending{path: dst, content: string(data), write: true, moveSrc: abs})
 		case "update":
+			if msg := staleReadError(ctx, abs); msg != "" {
+				return "", fmt.Errorf("update file: %s: %s", op.Path, msg)
+			}
 			data, err := os.ReadFile(abs)
 			if err != nil {
-				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
+			rawOrigs[abs] = string(data)
+			captureMeta(abs)
 			orig, format, err := decodeFileText(data, ctx.fileEncoding(abs))
 			if err != nil {
-				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
 			origs[abs] = orig
 			// `*** Move to:` may follow an Update header
@@ -235,7 +271,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 					return "", err
 				}
 				if _, err := os.Stat(dst); err == nil {
-					return "", fmt.Errorf("Move to destination %s already exists", op.MoveTo)
+					return "", fmt.Errorf("move-to destination %s already exists", op.MoveTo)
 				}
 				moveSrc = abs
 			}
@@ -295,7 +331,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			encoded, err := format.encode(updated)
 			if err != nil {
-				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
+				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
 			if moveSrc != "" {
 				plan = append(plan, pending{path: absPath(ctx, op.MoveTo), content: string(encoded), write: true, moveSrc: abs})
@@ -305,14 +341,62 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		}
 	}
 
-	// Phase 2: commit (write destinations before deleting move sources).
+	// Phase 2: commit (write destinations before deleting move sources). If a
+	// filesystem operation fails midway, roll back every operation already
+	// committed in this patch so a multi-file patch is not left half-applied.
 	var summary strings.Builder
+	var committed []pending
+	restoreOriginal := func(path string) {
+		raw, ok := rawOrigs[path]
+		if !ok {
+			return
+		}
+		meta := metas[path]
+		if meta.isLink && meta.linkTarget != "" {
+			// If the symlink still exists, the patch wrote through it and its target
+			// must be restored before recreating the link entry. Delete/move
+			// operations remove the link without touching the target, so this write
+			// is conditional on the link still being present.
+			if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+				_ = writeFileAtomic(path, []byte(raw), 0o644)
+			}
+			_ = os.Remove(path)
+			if err := os.Symlink(meta.linkTarget, path); err == nil {
+				return
+			}
+		}
+		mode := meta.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		_ = writeFileAtomic(path, []byte(raw), mode)
+	}
+	rollback := func() {
+		for i := len(committed) - 1; i >= 0; i-- {
+			p := committed[i]
+			if p.write {
+				if _, ok := rawOrigs[p.path]; ok {
+					restoreOriginal(p.path)
+				} else {
+					_ = os.Remove(p.path)
+				}
+			}
+			if p.delete {
+				restoreOriginal(p.path)
+			}
+			if p.moveSrc != "" {
+				restoreOriginal(p.moveSrc)
+			}
+		}
+	}
 	for _, p := range plan {
 		if p.delete {
 			ctx.snapshotBefore(p.path)
 			if err := os.Remove(p.path); err != nil {
+				rollback()
 				return "", err
 			}
+			committed = append(committed, p)
 			summary.WriteString("deleted " + p.path + "\n")
 			continue
 		}
@@ -322,9 +406,11 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				ctx.snapshotBefore(p.moveSrc)
 			}
 			if err := os.MkdirAll(filepath.Dir(p.path), 0o755); err != nil {
+				rollback()
 				return "", err
 			}
-			if err := os.WriteFile(p.path, []byte(p.content), 0o644); err != nil {
+			if err := writeFileAtomic(p.path, []byte(p.content), 0o644); err != nil {
+				rollback()
 				return "", err
 			}
 			if info, err := os.Stat(p.path); err == nil {
@@ -332,12 +418,14 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			if p.moveSrc != "" {
 				if err := os.Remove(p.moveSrc); err != nil {
+					rollback()
 					return "", fmt.Errorf("move source remove %s: %w", p.moveSrc, err)
 				}
 				summary.WriteString("moved " + p.moveSrc + " → " + p.path + "\n")
 			} else {
 				summary.WriteString("updated " + p.path + "\n")
 			}
+			committed = append(committed, p)
 			if ctx.OnFileWrite != nil {
 				ctx.OnFileWrite(ctx.SessionID, p.path)
 			}
