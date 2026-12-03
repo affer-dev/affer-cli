@@ -20,8 +20,19 @@ func Filtered(base []string) []string {
 // Merge returns a filtered base environment overridden by explicit values.
 func Merge(base []string, explicit map[string]string) []string {
 	out := Filtered(base)
+	pos := make(map[string]int, len(out))
+	for i, kv := range out {
+		name, _, _ := strings.Cut(kv, "=")
+		pos[name] = i
+	}
 	for k, v := range explicit {
-		out = append(out, k+"="+v)
+		kv := k + "=" + v
+		if i, ok := pos[k]; ok {
+			out[i] = kv
+		} else {
+			pos[k] = len(out)
+			out = append(out, kv)
+		}
 	}
 	return out
 }

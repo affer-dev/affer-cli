@@ -21,7 +21,7 @@ func TestFilteredRemovesCredentialShapedVariables(t *testing.T) {
 }
 
 func TestMergeAllowsExplicitConfiguredSecrets(t *testing.T) {
-	got := Merge([]string{"OPENAI_API_KEY=inherited", "PATH=/bin"}, map[string]string{"OPENAI_API_KEY": "explicit"})
+	got := Merge([]string{"OPENAI_API_KEY=inherited", "PATH=/bin", "REGION=base"}, map[string]string{"OPENAI_API_KEY": "explicit", "REGION": "override"})
 	seen := map[string]string{}
 	for _, kv := range got {
 		for i := 0; i < len(kv); i++ {
@@ -31,7 +31,7 @@ func TestMergeAllowsExplicitConfiguredSecrets(t *testing.T) {
 			}
 		}
 	}
-	if seen["OPENAI_API_KEY"] != "explicit" || seen["PATH"] != "/bin" {
+	if seen["OPENAI_API_KEY"] != "explicit" || seen["PATH"] != "/bin" || seen["REGION"] != "override" {
 		t.Fatalf("merge mismatch: %#v", seen)
 	}
 }
