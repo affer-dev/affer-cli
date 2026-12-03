@@ -166,6 +166,26 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	var plan []pending
 	origs := map[string]string{}    // path → original decoded content (CRLF preserved)
 	rawOrigs := map[string]string{} // path → exact original bytes for rollback
+	type originalMeta struct {
+		mode       os.FileMode
+		linkTarget string
+		isLink     bool
+	}
+	metas := map[string]originalMeta{}
+	captureMeta := func(path string) {
+		if _, ok := metas[path]; ok {
+			return
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return
+		}
+		meta := originalMeta{mode: info.Mode().Perm(), isLink: info.Mode()&os.ModeSymlink != 0}
+		if meta.isLink {
+			meta.linkTarget, _ = os.Readlink(path)
+		}
+		metas[path] = meta
+	}
 	seenPaths := map[string]bool{}
 	for _, path := range PatchPaths(ops) {
 		key := paths.CanonicalPath(absPath(ctx, path))
@@ -207,6 +227,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			origs[abs] = string(data)
 			rawOrigs[abs] = string(data)
+			captureMeta(abs)
 			plan = append(plan, pending{path: abs, delete: true})
 		case "move":
 			if msg := staleReadError(ctx, abs); msg != "" {
@@ -218,6 +239,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			origs[abs] = string(data)
 			rawOrigs[abs] = string(data)
+			captureMeta(abs)
 			dst := absPath(ctx, op.MoveTo)
 			if err := ctx.CheckWorkspace(dst); err != nil {
 				return "", err
@@ -235,6 +257,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
 			}
 			rawOrigs[abs] = string(data)
+			captureMeta(abs)
 			orig, format, err := decodeFileText(data, ctx.fileEncoding(abs))
 			if err != nil {
 				return "", fmt.Errorf("update file: %s: %w", op.Path, err)
@@ -323,25 +346,39 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 	// committed in this patch so a multi-file patch is not left half-applied.
 	var summary strings.Builder
 	var committed []pending
+	restoreOriginal := func(path string) {
+		raw, ok := rawOrigs[path]
+		if !ok {
+			return
+		}
+		meta := metas[path]
+		if meta.isLink && meta.linkTarget != "" {
+			_ = os.Remove(path)
+			if err := os.Symlink(meta.linkTarget, path); err == nil {
+				return
+			}
+		}
+		mode := meta.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		_ = writeFileAtomic(path, []byte(raw), mode)
+	}
 	rollback := func() {
 		for i := len(committed) - 1; i >= 0; i-- {
 			p := committed[i]
 			if p.write {
-				if raw, ok := rawOrigs[p.path]; ok {
-					_ = writeFileAtomic(p.path, []byte(raw), 0o644)
+				if _, ok := rawOrigs[p.path]; ok {
+					restoreOriginal(p.path)
 				} else {
 					_ = os.Remove(p.path)
 				}
 			}
 			if p.delete {
-				if raw, ok := rawOrigs[p.path]; ok {
-					_ = writeFileAtomic(p.path, []byte(raw), 0o644)
-				}
+				restoreOriginal(p.path)
 			}
 			if p.moveSrc != "" {
-				if raw, ok := rawOrigs[p.moveSrc]; ok {
-					_ = writeFileAtomic(p.moveSrc, []byte(raw), 0o644)
-				}
+				restoreOriginal(p.moveSrc)
 			}
 		}
 	}

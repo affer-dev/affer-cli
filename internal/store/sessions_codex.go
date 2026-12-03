@@ -1786,7 +1786,7 @@ func (s *Store) MigrateRollouts(apply bool, sessionIDs []string) (*schema.Migrat
 						mTime := time.UnixMilli(m.TimeCreated).UTC().Format(time.RFC3339Nano)
 						if m.Role == schema.RoleUser || activeTurnID == "" {
 							if activeTurnID != "" {
-								_, _, _ = rollout.AppendRecord(rp, ord, rollout.TypeEventMsg, rollout.EventMsgPayload{
+								ord, _, _ = rollout.AppendRecord(rp, ord, rollout.TypeEventMsg, rollout.EventMsgPayload{
 									TurnID:    activeTurnID,
 									EventType: "turn_completed",
 									Status:    "completed",

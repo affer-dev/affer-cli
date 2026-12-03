@@ -84,6 +84,10 @@ func (c *CLI) cmdDoctor(args []string) int {
 			if mc.Transport == "" {
 				continue
 			}
+			if mc.Disabled {
+				emit("mcp."+name, "PASS", "disabled")
+				continue
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			conn, err := mcp.Connect(ctx, mc)
 			if err != nil {

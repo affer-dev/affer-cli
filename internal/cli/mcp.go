@@ -447,7 +447,16 @@ func (c *CLI) writeMCPEntry(name string, entry map[string]any) error {
 		data, _ := json.MarshalIndent(doc, "", "  ")
 		return os.WriteFile(path, append(data, '\n'), 0o600)
 	}
-	return config.SetInFile(path, "mcpServers."+name, entry)
+	if err := config.SetInFile(path, "mcpServers."+name, entry); err != nil {
+		return err
+	}
+	if _, hasEnv := entry["env"]; hasEnv {
+		_ = os.Chmod(path, 0o600)
+	}
+	if _, hasHeaders := entry["headers"]; hasHeaders {
+		_ = os.Chmod(path, 0o600)
+	}
+	return nil
 }
 
 // mcpServeProxy bridges the local stdio JSON-RPC stream to a configured
@@ -464,6 +473,10 @@ func (c *CLI) mcpServeProxy(args []string) int {
 		return ExitError
 	}
 	sc := cfg.MCPServers[args[0]]
+	if sc != nil && sc.Disabled {
+		fmt.Fprintf(c.err(), "affer mcp serve-proxy: %q is disabled\n", args[0])
+		return ExitError
+	}
 	if sc == nil || sc.Command == "" {
 		fmt.Fprintf(c.err(), "affer mcp serve-proxy: %q is not a configured stdio server\n", args[0])
 		return ExitError

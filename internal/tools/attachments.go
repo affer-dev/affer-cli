@@ -59,6 +59,9 @@ type ResolveAttachmentOptions struct {
 	BlobDir      string
 	// TrackBlob is called when a mutable source image is copied to immutable storage.
 	TrackBlob func(string)
+	// Ephemeral copies use unique session-owned files rather than shared
+	// content-addressed blobs, so cleanup cannot delete durable attachments.
+	Ephemeral bool
 }
 
 // ResolveAttachments reads only explicitly selected files, bounds their size,
@@ -140,7 +143,11 @@ func ResolveAttachmentsWithOptions(root, prompt string, explicit []string, opts 
 			stored := attachmentBlobPath(blobDir, data, attachment.Mime)
 			if filepath.Clean(path) != filepath.Clean(stored) {
 				var err error
-				stored, err = persistAttachmentBlob(data, attachment.Mime, blobDir)
+				if opts.Ephemeral {
+					stored, err = StoreAttachmentCopy(data, attachment.Mime, blobDir)
+				} else {
+					stored, err = persistAttachmentBlob(data, attachment.Mime, blobDir)
+				}
 				if err != nil {
 					return nil, fmt.Errorf("attachment %q: persist immutable copy: %w", raw, err)
 				}
@@ -177,20 +184,60 @@ func StoreAttachmentBlob(data []byte, mime, blobDir string) (string, error) {
 	return persistAttachmentBlob(data, mime, blobDir)
 }
 
-func attachmentBlobPath(blobDir string, data []byte, mime string) string {
-	sum := sha256.Sum256(data)
-	ext := ".bin"
+func attachmentExt(mime string) string {
 	switch mime {
 	case "image/png":
-		ext = ".png"
+		return ".png"
 	case "image/jpeg":
-		ext = ".jpg"
+		return ".jpg"
 	case "image/gif":
-		ext = ".gif"
+		return ".gif"
 	case "image/webp":
-		ext = ".webp"
+		return ".webp"
+	default:
+		return ".bin"
 	}
-	return filepath.Join(blobDir, fmt.Sprintf("%x%s", sum[:], ext))
+}
+
+func attachmentBlobPath(blobDir string, data []byte, mime string) string {
+	sum := sha256.Sum256(data)
+	return filepath.Join(blobDir, fmt.Sprintf("%x%s", sum[:], attachmentExt(mime)))
+}
+
+// StoreAttachmentCopy writes image bytes to a unique private file. Ephemeral
+// sessions own these copies individually, unlike shared content-addressed blobs.
+func StoreAttachmentCopy(data []byte, mime, blobDir string) (string, error) {
+	dir := blobDir
+	if dir == "" {
+		dir = filepath.Join(paths.DataDir(), "attachments")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(dir, "ephemeral-*"+attachmentExt(mime))
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+	defer func() {
+		if path != "" {
+			_ = os.Remove(path)
+		}
+	}()
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return "", err
+	}
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return "", err
+	}
+	if err := file.Close(); err != nil {
+		return "", err
+	}
+	out := path
+	path = ""
+	return out, nil
 }
 
 func persistAttachmentBlob(data []byte, mime, blobDir string) (string, error) {

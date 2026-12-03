@@ -352,7 +352,8 @@ func TestPatchCommitFailureRollsBackEarlierWrite(t *testing.T) {
 	readonlyDir := filepath.Join(dir, "readonly")
 	second := filepath.Join(readonlyDir, "second.txt")
 	_ = os.Mkdir(readonlyDir, 0o755)
-	_ = os.WriteFile(first, []byte("one\n"), 0o644)
+	_ = os.WriteFile(first, []byte("one\n"), 0o755)
+	_ = os.Chmod(first, 0o755)
 	_ = os.WriteFile(second, []byte("two\n"), 0o644)
 	markFileRead(t, ctx, first)
 	markFileRead(t, ctx, second)
@@ -367,5 +368,8 @@ func TestPatchCommitFailureRollsBackEarlierWrite(t *testing.T) {
 	data, _ := os.ReadFile(first)
 	if string(data) != "one\n" {
 		t.Fatalf("failed patch was not rolled back: %q", data)
+	}
+	if info, statErr := os.Stat(first); statErr != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("rollback lost executable mode: info=%v err=%v", info, statErr)
 	}
 }

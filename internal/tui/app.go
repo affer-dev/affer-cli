@@ -381,15 +381,22 @@ func connectTUIMCP(cfg *config.Config, registry *tools.Registry) *mcp.Client {
 		if sc == nil {
 			continue
 		}
-		mc := mcp.ServerConfig{Name: name}
-		if sc.Command != "" {
-			mc.Transport = "stdio"
-			mc.Command = sc.Command
-			mc.Args = sc.Args
-			mc.Env = sc.Env
-		} else {
-			mc.Transport = "http"
-			mc.URL = sc.URL
+		mc := mcp.ServerConfig{
+			Name:      name,
+			Transport: sc.Transport,
+			Command:   sc.Command,
+			Args:      sc.Args,
+			Env:       sc.Env,
+			URL:       sc.URL,
+			Headers:   sc.Headers,
+			Disabled:  sc.Disabled,
+		}
+		if mc.Transport == "" {
+			if sc.Command != "" {
+				mc.Transport = "stdio"
+			} else if sc.URL != "" {
+				mc.Transport = "http"
+			}
 		}
 		cfgs = append(cfgs, mc)
 	}
@@ -1981,5 +1988,5 @@ func (a *App) resolveAttachments(prompt string) ([]schema.AttachmentData, error)
 	if a.dataDir != "" {
 		blobDir = filepath.Join(a.dataDir, "attachments")
 	}
-	return tools.ResolveAttachmentsWithOptions(a.Root, prompt, nil, tools.ResolveAttachmentOptions{CanRead: canRead, AllowOutside: allowOutside, BlobDir: blobDir, TrackBlob: a.trackEphemeralAttachment})
+	return tools.ResolveAttachmentsWithOptions(a.Root, prompt, nil, tools.ResolveAttachmentOptions{CanRead: canRead, AllowOutside: allowOutside, BlobDir: blobDir, TrackBlob: a.trackEphemeralAttachment, Ephemeral: a.ephemeral})
 }

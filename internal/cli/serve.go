@@ -30,8 +30,8 @@ func (c *CLI) cmdServe(args []string) int {
 				return ExitUsage
 			}
 			i++
-			var n int
-			if n, err := strconv.Atoi(args[i]); err != nil || n <= 0 || n > 65535 {
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n <= 0 || n > 65535 {
 				fmt.Fprintf(c.err(), "affer serve: invalid --port %q\n", args[i])
 				return ExitUsage
 			}

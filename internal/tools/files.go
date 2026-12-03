@@ -2,6 +2,8 @@ package tools
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"github.com/affer-dev/affer/internal/schema"
 	"os"
@@ -243,8 +245,26 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 // file so interruption cannot leave a truncated destination. Symlinks are
 // still written directly because replacing the link itself would change the
 // user's intended target semantics.
+func createWriteTemp(dir string, mode os.FileMode) (*os.File, string, error) {
+	var random [8]byte
+	for attempt := 0; attempt < 100; attempt++ {
+		if _, err := rand.Read(random[:]); err != nil {
+			return nil, "", err
+		}
+		name := filepath.Join(dir, ".affer-write-"+hex.EncodeToString(random[:]))
+		file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+		if os.IsExist(err) {
+			continue
+		}
+		return file, name, err
+	}
+	return nil, "", fmt.Errorf("cannot create unique temporary file in %s", dir)
+}
+
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	existed := false
 	if info, err := os.Lstat(path); err == nil {
+		existed = true
 		if info.Mode()&os.ModeSymlink != 0 {
 			return os.WriteFile(path, data, mode)
 		}
@@ -253,15 +273,16 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		}
 	}
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".affer-write-*")
+	tmp, tmpName, err := createWriteTemp(dir, mode)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
+	if existed {
+		if err := tmp.Chmod(mode); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()

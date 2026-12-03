@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -18,6 +19,22 @@ func (c *Conn) startHTTP() error {
 		return fmt.Errorf("http transport needs url")
 	}
 	return nil
+}
+
+func sameMCPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil || !strings.EqualFold(a.Scheme, b.Scheme) || !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return port(a) == port(b)
 }
 
 // httpWrite POSTs a JSON-RPC message and parses either a JSON response or
@@ -43,7 +60,21 @@ func (c *Conn) httpWrite(parent context.Context, reqID int64, body []byte, expec
 	if sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
-	client := &http.Client{Timeout: callTimeout + 30*time.Second}
+	client := &http.Client{
+		Timeout: callTimeout + 30*time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if len(via) > 0 && !sameMCPOrigin(req.URL, via[0].URL) {
+				for key := range c.cfg.Headers {
+					req.Header.Del(key)
+				}
+				req.Header.Del("Mcp-Session-Id")
+			}
+			return nil
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

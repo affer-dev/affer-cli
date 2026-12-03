@@ -48,7 +48,7 @@ jobs:
       - name: Smoke test linux binary
         run: ./dist/linux-x64/affer --version
       - name: Package npm tarball
-        run: npm pack
+        run: npm pack --ignore-scripts
       - name: Add tarball checksum
         run: sha256sum affer-dev-cli-*.tgz >> release-artifacts/SHA256SUMS.txt
       - name: Upload release assets
