@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -101,7 +102,9 @@ func parseContent(text, source string) *Definition {
 	}
 	if v, ok := meta["maxRounds"]; ok {
 		var n int
-		fmt.Sscanf(v, "%d", &n)
+		if parsed, err := strconv.Atoi(v); err == nil {
+			n = parsed
+		}
 		if n > 0 {
 			d.MaxRounds = n
 		}

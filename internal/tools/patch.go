@@ -164,7 +164,8 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		moveSrc string
 	}
 	var plan []pending
-	origs := map[string]string{} // path → original content (CRLF preserved)
+	origs := map[string]string{}    // path → original decoded content (CRLF preserved)
+	rawOrigs := map[string]string{} // path → exact original bytes for rollback
 	seenPaths := map[string]bool{}
 	for _, path := range PatchPaths(ops) {
 		key := paths.CanonicalPath(absPath(ctx, path))
@@ -205,6 +206,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				return "", fmt.Errorf("Delete File: %s: %w", op.Path, err)
 			}
 			origs[abs] = string(data)
+			rawOrigs[abs] = string(data)
 			plan = append(plan, pending{path: abs, delete: true})
 		case "move":
 			if msg := staleReadError(ctx, abs); msg != "" {
@@ -215,6 +217,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				return "", fmt.Errorf("Move: %s: %w", op.Path, err)
 			}
 			origs[abs] = string(data)
+			rawOrigs[abs] = string(data)
 			dst := absPath(ctx, op.MoveTo)
 			if err := ctx.CheckWorkspace(dst); err != nil {
 				return "", err
@@ -231,6 +234,7 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
 			}
+			rawOrigs[abs] = string(data)
 			orig, format, err := decodeFileText(data, ctx.fileEncoding(abs))
 			if err != nil {
 				return "", fmt.Errorf("Update File: %s: %w", op.Path, err)
@@ -314,14 +318,41 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 		}
 	}
 
-	// Phase 2: commit (write destinations before deleting move sources).
+	// Phase 2: commit (write destinations before deleting move sources). If a
+	// filesystem operation fails midway, roll back every operation already
+	// committed in this patch so a multi-file patch is not left half-applied.
 	var summary strings.Builder
+	var committed []pending
+	rollback := func() {
+		for i := len(committed) - 1; i >= 0; i-- {
+			p := committed[i]
+			if p.write {
+				if raw, ok := rawOrigs[p.path]; ok {
+					_ = writeFileAtomic(p.path, []byte(raw), 0o644)
+				} else {
+					_ = os.Remove(p.path)
+				}
+			}
+			if p.delete {
+				if raw, ok := rawOrigs[p.path]; ok {
+					_ = writeFileAtomic(p.path, []byte(raw), 0o644)
+				}
+			}
+			if p.moveSrc != "" {
+				if raw, ok := rawOrigs[p.moveSrc]; ok {
+					_ = writeFileAtomic(p.moveSrc, []byte(raw), 0o644)
+				}
+			}
+		}
+	}
 	for _, p := range plan {
 		if p.delete {
 			ctx.snapshotBefore(p.path)
 			if err := os.Remove(p.path); err != nil {
+				rollback()
 				return "", err
 			}
+			committed = append(committed, p)
 			summary.WriteString("deleted " + p.path + "\n")
 			continue
 		}
@@ -331,9 +362,11 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 				ctx.snapshotBefore(p.moveSrc)
 			}
 			if err := os.MkdirAll(filepath.Dir(p.path), 0o755); err != nil {
+				rollback()
 				return "", err
 			}
-			if err := os.WriteFile(p.path, []byte(p.content), 0o644); err != nil {
+			if err := writeFileAtomic(p.path, []byte(p.content), 0o644); err != nil {
+				rollback()
 				return "", err
 			}
 			if info, err := os.Stat(p.path); err == nil {
@@ -341,12 +374,14 @@ func ApplyPatch(ctx *Context, patchText string) (string, error) {
 			}
 			if p.moveSrc != "" {
 				if err := os.Remove(p.moveSrc); err != nil {
+					rollback()
 					return "", fmt.Errorf("move source remove %s: %w", p.moveSrc, err)
 				}
 				summary.WriteString("moved " + p.moveSrc + " → " + p.path + "\n")
 			} else {
 				summary.WriteString("updated " + p.path + "\n")
 			}
+			committed = append(committed, p)
 			if ctx.OnFileWrite != nil {
 				ctx.OnFileWrite(ctx.SessionID, p.path)
 			}

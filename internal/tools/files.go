@@ -81,7 +81,7 @@ func registerRead(r *Registry) {
 		if info.IsDir() {
 			return Result{IsErr: true, Output: p + " is a directory (use ls)"}
 		}
-		data, err := os.ReadFile(p)
+		data, err := readFileBounded(p, maxToolFileBytes)
 		if err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
@@ -227,6 +227,53 @@ func staleReadError(c *Context, path string) string {
 	return ""
 }
 
+const maxToolFileBytes = 64 * 1024 * 1024
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file is %d bytes, exceeding the %d-byte safety limit; use shell commands to inspect a bounded portion", info.Size(), maxBytes)
+	}
+	return os.ReadFile(path)
+}
+
+// writeFileAtomic replaces regular files through a same-directory temporary
+// file so interruption cannot leave a truncated destination. Symlinks are
+// still written directly because replacing the link itself would change the
+// user's intended target semantics.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return os.WriteFile(path, data, mode)
+		}
+		if info.Mode().Perm() != 0 {
+			mode = info.Mode().Perm()
+		}
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".affer-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
 func registerWrite(r *Registry) {
 	r.add(Def{
 		Name: "write",
@@ -264,7 +311,7 @@ func registerWrite(r *Registry) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
-		if err := os.WriteFile(p, encoded, 0o644); err != nil {
+		if err := writeFileAtomic(p, encoded, 0o644); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		if info, err := os.Stat(p); err == nil {
@@ -368,7 +415,7 @@ func registerEdit(r *Registry) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
-		if err := os.WriteFile(p, encoded, 0o644); err != nil {
+		if err := writeFileAtomic(p, encoded, 0o644); err != nil {
 			return Result{IsErr: true, Output: err.Error()}
 		}
 		if info, err := os.Stat(p); err == nil {

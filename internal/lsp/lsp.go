@@ -120,10 +120,8 @@ func StartWithRoot(ctx context.Context, cfg ServerConfig, root string) (*Conn, e
 		closedCh:    make(chan struct{}),
 	}
 	cmd := exec.Command(cfg.Command, cfg.Args...)
-	cmd.Env = procenv.Filtered(os.Environ())
-	for k, v := range cfg.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
+	cmd.Env = procenv.Merge(os.Environ(), cfg.Env)
+	procenv.PrepareTree(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -575,9 +573,9 @@ func (c *Conn) Close() error {
 		case err = <-waitDone:
 		case <-time.After(300 * time.Millisecond):
 			if c.cmd.Process != nil {
-				err = c.cmd.Process.Kill()
+				procenv.KillTree(c.cmd)
 			}
-			<-waitDone
+			err = <-waitDone
 		}
 	}
 	return err

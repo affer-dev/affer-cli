@@ -282,7 +282,7 @@ func matchInclude(include, rel string) bool {
 }
 
 func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder, count, lines *int, headLimit int, display string, files map[string]bool, displayFull *bool, contextLines ...int) error {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, maxToolFileBytes)
 	if err != nil {
 		return err
 	}

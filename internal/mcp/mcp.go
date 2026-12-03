@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -180,9 +181,7 @@ func (c *Client) ConnectAll(ctx context.Context, cfgs []ServerConfig, initBudget
 		initBudget = defaultInitBudget
 	}
 	if env := os.Getenv("AFFER_MCP_INIT_BUDGET"); env != "" {
-		var ms int
-		fmt.Sscanf(env, "%d", &ms)
-		if ms > 0 {
+		if ms, err := strconv.Atoi(env); err == nil && ms > 0 {
 			initBudget = time.Duration(ms) * time.Millisecond
 		}
 	}
@@ -441,6 +440,7 @@ func Connect(ctx context.Context, cfg ServerConfig) (*Conn, error) {
 func (c *Conn) startStdio() error {
 	cmd := exec.Command(c.cfg.Command, c.cfg.Args...)
 	cmd.Env = procenv.Merge(os.Environ(), c.cfg.Env)
+	procenv.PrepareTree(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -767,9 +767,9 @@ func (c *Conn) Close() error {
 		case err = <-waitDone:
 		case <-time.After(150 * time.Millisecond):
 			if c.cmd.Process != nil {
-				err = c.cmd.Process.Kill()
+				procenv.KillTree(c.cmd)
 			}
-			<-waitDone
+			err = <-waitDone
 		}
 	}
 	return err
