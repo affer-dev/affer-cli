@@ -407,14 +407,22 @@ func connectTUIMCP(cfg *config.Config, registry *tools.Registry) *mcp.Client {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	c.ConnectAll(ctx, cfgs, 0)
-	for _, t := range c.Tools() {
+	mcpTools := c.Tools()
+	deferTools := tools.ShouldDeferMCPTools(len(mcpTools))
+	for _, t := range mcpTools {
 		mt := t
-		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(tc *tools.Context, args map[string]any) tools.Result {
+		def := tools.Def{Name: mt.Name, Server: mt.Server, Description: mt.Description, Params: mt.Schema}
+		impl := func(tc *tools.Context, args map[string]any) tools.Result {
 			cctx, cc := context.WithTimeout(tc.GoContext(), 300*time.Second)
 			defer cc()
 			callResult, callErr := c.CallToolResult(cctx, mt.Name, args)
 			return materializeMCPToolResult(callResult, callErr, tc.OutputDir, tc.SupportsImages)
-		})
+		}
+		if deferTools {
+			registry.AddDeferred(def, impl)
+		} else {
+			registry.Add(def, impl)
+		}
 	}
 	return c
 }

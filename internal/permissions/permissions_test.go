@@ -467,3 +467,41 @@ func TestSessionOutsideApprovalDoesNotGrantSiblings(t *testing.T) {
 		t.Fatal("session call approval changed persistent workspace roots")
 	}
 }
+
+func TestToolSearchAllowedInPlanMode(t *testing.T) {
+	if !IsReadOnly("tool_search") {
+		t.Fatal("tool_search must be read-only")
+	}
+	e := engine(Config{Mode: ModePlan})
+	d := e.Evaluate(ToolCall{Tool: "tool_search", Args: map[string]any{"query": "github"}}, "")
+	if d.Tier != TierAllowSession {
+		t.Fatalf("tool_search in plan mode = %v (%s), want TierAllowSession", d.Tier, d.Reason)
+	}
+}
+
+func TestWebSearchAliasAndDomainRules(t *testing.T) {
+	if IsReadOnly("web_search") {
+		t.Fatal("web_search must not be read-only in plan mode")
+	}
+	e := engine(Config{Mode: ModePlan})
+	if d := e.Evaluate(ToolCall{Tool: "web_search", Args: map[string]any{"query": "affer"}}, ""); d.Tier != TierDeny {
+		t.Fatalf("web_search in plan mode = %v, want TierDeny", d.Tier)
+	}
+
+	e2 := engine(Config{Rules: Rules{
+		Deny:  []string{"WebSearch(domain:evil.com)"},
+		Allow: []string{"WebSearch(domain:good.com)"},
+	}})
+	if d := e2.Evaluate(ToolCall{Tool: "web_search", Args: map[string]any{"domains": []any{"https://sub.evil.com/a"}}}, ""); d.Tier != TierDeny {
+		t.Fatalf("web_search denied domain = %v (%s), want TierDeny", d.Tier, d.Reason)
+	}
+	if d := e2.Evaluate(ToolCall{Tool: "web_search", Args: map[string]any{"domains": "go.dev,evil.com"}}, ""); d.Tier != TierDeny {
+		t.Fatalf("web_search comma-separated denied domain = %v (%s), want TierDeny", d.Tier, d.Reason)
+	}
+	if d := e2.Evaluate(ToolCall{Tool: "web_search", Args: map[string]any{"domains": []string{"good.com"}}}, ""); d.Tier != TierAllowOnce {
+		t.Fatalf("web_search allowed domain = %v (%s), want TierAllowOnce", d.Tier, d.Reason)
+	}
+	if d := e2.Evaluate(ToolCall{Tool: "websearch", Args: map[string]any{"domain": "evil.com"}}, ""); d.Tier != TierDeny {
+		t.Fatalf("websearch alias denied domain = %v (%s), want TierDeny", d.Tier, d.Reason)
+	}
+}

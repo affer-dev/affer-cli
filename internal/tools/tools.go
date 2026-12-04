@@ -3,7 +3,9 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -30,8 +32,10 @@ type Result struct {
 // Def is a tool JSON-Schema definition.
 type Def struct {
 	Name        string
+	Server      string
 	Description string
 	Params      map[string]any
+	Deferred    bool
 }
 
 // Context carries per-run state and host callbacks a tool may need.
@@ -101,6 +105,7 @@ type AskAnswer struct {
 
 // Registry holds tool implementations.
 type Registry struct {
+	mu   sync.RWMutex
 	defs map[string]Def
 	impl map[string]func(ctx *Context, args map[string]any) Result
 }
@@ -123,11 +128,28 @@ func NewRegistry() *Registry {
 	registerTask(r)
 	registerDiagnostics(r)
 	registerAsk(r)
+	registerToolSearch(r)
 	return r
 }
 
-// Names returns sorted tool names.
+// Names returns sorted active (non-deferred) tool names.
 func (r *Registry) Names() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.defs))
+	for n, d := range r.defs {
+		if !d.Deferred {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AllNames returns sorted names of all registered tools (both active and deferred).
+func (r *Registry) AllNames() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	out := make([]string, 0, len(r.defs))
 	for n := range r.defs {
 		out = append(out, n)
@@ -138,18 +160,121 @@ func (r *Registry) Names() []string {
 
 // Get returns a tool's definition.
 func (r *Registry) Get(name string) (Def, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	d, ok := r.defs[name]
 	return d, ok
 }
 
-// Defs returns all definitions sorted by name.
+// Defs returns all active (non-deferred) definitions sorted by name.
 func (r *Registry) Defs() []Def {
-	names := r.Names()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.defs))
+	for n, d := range r.defs {
+		if !d.Deferred {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
 	out := make([]Def, 0, len(names))
 	for _, n := range names {
 		out = append(out, r.defs[n])
 	}
 	return out
+}
+
+// DeferredDefs returns all deferred definitions sorted by name.
+func (r *Registry) DeferredDefs() []Def {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	names := make([]string, 0, len(r.defs))
+	for n, d := range r.defs {
+		if d.Deferred {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	out := make([]Def, 0, len(names))
+	for _, n := range names {
+		out = append(out, r.defs[n])
+	}
+	return out
+}
+
+// Activate promotes deferred tools to active so they appear in Defs().
+// Returns the definitions that were newly activated, sorted by name.
+func (r *Registry) Activate(names ...string) []Def {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var activated []Def
+	seen := make(map[string]bool, len(names))
+	for _, n := range names {
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		d, ok := r.defs[n]
+		if !ok || !d.Deferred {
+			continue
+		}
+		d.Deferred = false
+		r.defs[n] = d
+		activated = append(activated, d)
+	}
+	sort.Slice(activated, func(i, j int) bool { return activated[i].Name < activated[j].Name })
+	return activated
+}
+
+// SearchTools searches registered tools by query (case-insensitive token match
+// against name, server, and description), returning matching active and deferred
+// definitions up to limit (default 20 when limit <= 0).
+func (r *Registry) SearchTools(query string, limit int) (active []Def, deferred []Def) {
+	if limit <= 0 {
+		limit = 20
+	}
+	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+	if len(tokens) == 1 && tokens[0] == "*" {
+		tokens = nil
+	}
+
+	r.mu.RLock()
+	all := make([]Def, 0, len(r.defs))
+	for _, d := range r.defs {
+		all = append(all, d)
+	}
+	r.mu.RUnlock()
+
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+
+	for _, d := range all {
+		if !toolMatchesTokens(d, tokens) {
+			continue
+		}
+		if d.Deferred {
+			if len(deferred) < limit {
+				deferred = append(deferred, d)
+			}
+		} else {
+			if len(active) < limit {
+				active = append(active, d)
+			}
+		}
+	}
+	return active, deferred
+}
+
+func toolMatchesTokens(d Def, tokens []string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	hay := strings.ToLower(d.Name + " " + d.Server + " " + d.Description)
+	for _, tok := range tokens {
+		if !strings.Contains(hay, tok) {
+			return false
+		}
+	}
+	return true
 }
 
 // Run executes a tool by name with raw JSON args.
@@ -183,9 +308,15 @@ func (r *Registry) run(ctx *Context, name, rawArgs string) Result {
 	if err := ctx.GoContext().Err(); err != nil {
 		return Result{IsErr: true, Output: "tool canceled: " + err.Error()}
 	}
+	r.mu.RLock()
 	impl, ok := r.impl[name]
+	d, hasDef := r.defs[name]
+	r.mu.RUnlock()
 	if !ok {
 		return Result{IsErr: true, Output: fmt.Sprintf("unknown tool %q", name)}
+	}
+	if hasDef && d.Deferred {
+		r.Activate(name)
 	}
 	args, err := parseArgs(rawArgs)
 	if err != nil {
@@ -214,9 +345,141 @@ func (r *Registry) Add(d Def, impl func(*Context, map[string]any) Result) {
 	r.add(d, impl)
 }
 
+// AddDeferred registers a tool whose full schema is deferred until activated via tool_search.
+func (r *Registry) AddDeferred(d Def, impl func(*Context, map[string]any) Result) {
+	d.Deferred = true
+	r.add(d, impl)
+}
+
 func (r *Registry) add(d Def, impl func(*Context, map[string]any) Result) {
+	r.mu.Lock()
 	r.defs[d.Name] = d
 	r.impl[d.Name] = impl
+	r.mu.Unlock()
+}
+
+// ShouldDeferMCPTools reports whether MCP tool schemas should be registered as
+// deferred (loaded on demand via tool_search) rather than eagerly.
+func ShouldDeferMCPTools(total int) bool {
+	if v := strings.TrimSpace(os.Getenv("AFFER_LAZY_MCP")); v == "1" || strings.EqualFold(v, "true") {
+		return true
+	}
+	return total > 6
+}
+
+func registerToolSearch(r *Registry) {
+	r.add(Def{
+		Name:        "tool_search",
+		Description: "Search and activate deferred tools (such as MCP tools) so their full parameter schemas are available on the next round.",
+		Params: objSchema(map[string]any{
+			"query": strP("Search query matching tool name, server, or description (optional if names is provided)."),
+			"names": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Exact tool names to inspect and activate (optional).",
+			},
+			"activate": map[string]any{
+				"type":        "boolean",
+				"description": "Whether to activate matching deferred tools for calling in subsequent rounds (default true).",
+			},
+		}),
+	}, func(_ *Context, args map[string]any) Result {
+		activate := true
+		if v, ok := args["activate"].(bool); ok {
+			activate = v
+		}
+		var exactNames []string
+		switch raw := args["names"].(type) {
+		case []any:
+			for _, item := range raw {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					exactNames = append(exactNames, strings.TrimSpace(s))
+				}
+			}
+		case []string:
+			for _, s := range raw {
+				if strings.TrimSpace(s) != "" {
+					exactNames = append(exactNames, strings.TrimSpace(s))
+				}
+			}
+		case string:
+			for _, s := range strings.Split(raw, ",") {
+				if t := strings.TrimSpace(s); t != "" {
+					exactNames = append(exactNames, t)
+				}
+			}
+		}
+
+		var matched []Def
+		var toActivate []string
+		if len(exactNames) > 0 {
+			seen := make(map[string]bool, len(exactNames))
+			for _, name := range exactNames {
+				if seen[name] {
+					continue
+				}
+				seen[name] = true
+				if d, ok := r.Get(name); ok {
+					matched = append(matched, d)
+					if d.Deferred {
+						toActivate = append(toActivate, d.Name)
+					}
+				}
+			}
+		} else {
+			query := argStr(args, "query")
+			active, deferred := r.SearchTools(query, 20)
+			for _, d := range deferred {
+				matched = append(matched, d)
+				toActivate = append(toActivate, d.Name)
+			}
+			matched = append(matched, active...)
+		}
+
+		var activatedCount int
+		if activate && len(toActivate) > 0 {
+			activated := r.Activate(toActivate...)
+			activatedCount = len(activated)
+		}
+
+		if len(matched) == 0 {
+			deferred := r.DeferredDefs()
+			if len(deferred) == 0 {
+				return Result{Output: "No matching tools found (no deferred tools are registered)."}
+			}
+			names := make([]string, 0, len(deferred))
+			for _, d := range deferred {
+				names = append(names, d.Name)
+			}
+			return Result{Output: "No matching tools found. Available deferred tools: " + strings.Join(names, ", ")}
+		}
+
+		var b strings.Builder
+		fmt.Fprintf(&b, "Found %d tool(s)", len(matched))
+		if activate {
+			fmt.Fprintf(&b, " (%d newly activated)", activatedCount)
+		}
+		b.WriteString(":\n")
+		for _, d := range matched {
+			fmt.Fprintf(&b, "\n### %s", d.Name)
+			if d.Server != "" {
+				fmt.Fprintf(&b, " (server: %s)", d.Server)
+			}
+			b.WriteByte('\n')
+			if d.Description != "" {
+				b.WriteString(d.Description)
+				b.WriteByte('\n')
+			}
+			if d.Params != nil {
+				if schemaBytes, err := json.MarshalIndent(d.Params, "", "  "); err == nil {
+					b.WriteString("Parameters:\n")
+					b.Write(schemaBytes)
+					b.WriteByte('\n')
+				}
+			}
+		}
+		return Result{Output: strings.TrimSpace(b.String())}
+	})
 }
 
 func strP(desc string) map[string]any {

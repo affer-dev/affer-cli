@@ -22,7 +22,6 @@ import (
 	"github.com/affer-dev/affer/internal/eventbus"
 	"github.com/affer-dev/affer/internal/harness"
 	"github.com/affer-dev/affer/internal/hooks"
-	"github.com/affer-dev/affer/internal/paths"
 	"github.com/affer-dev/affer/internal/permissions"
 	"github.com/affer-dev/affer/internal/schema"
 	storepkg "github.com/affer-dev/affer/internal/store"
@@ -244,6 +243,13 @@ func effectiveHarness(opts Options) *harness.Spec {
 func (a *Agent) emit(ch chan<- schema.AgentEvent, ev schema.AgentEvent) {
 	if ev.SessionID == "" {
 		// filled by caller
+	}
+	// Fast path: the channel is buffered and the consumer keeps up, so the
+	// common case never needs a timer allocation.
+	select {
+	case ch <- ev:
+		return
+	default:
 	}
 	select {
 	case ch <- ev:
@@ -505,7 +511,7 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	tctx := &tools.Context{
 		SupportsImages:    price.SupportsAttachments,
 		ExecutionContext:  ctx,
-		OutputDir:         filepath.Join(paths.DataDir(), "tool-output"),
+		OutputDir:         tools.DefaultOutputDir(),
 		Root:              opts.ProjectDir,
 		SessionID:         sessionID,
 		Cwd:               cwd,
@@ -551,6 +557,26 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 	errToolStreak := 0
 	stopHookActive := false
 
+	// History is loaded once and maintained incrementally: this run is the
+	// only writer of new messages to the session, so each persisted message
+	// is appended locally instead of re-reading and re-decoding the whole
+	// transcript every round. The message count is re-checked each round so
+	// out-of-band writers (compaction is handled explicitly below) still
+	// trigger a reload.
+	histMsgs, err := store.History(sessionID, false)
+	if err != nil {
+		ev(schema.AgentEvent{Type: "error", Message: err.Error()})
+		ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
+		return
+	}
+	histCount, _ := store.MessageCount(sessionID)
+	reloadHistory := func() {
+		if msgs, herr := store.History(sessionID, false); herr == nil {
+			histMsgs = msgs
+		}
+		histCount, _ = store.MessageCount(sessionID)
+	}
+
 	for round := 1; round <= opts.MaxRounds; round++ {
 		if ctx.Err() != nil {
 			turnStatus = "aborted"
@@ -593,13 +619,17 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 		} else {
 			system = harness.DefaultSpec().Compose(composeOpts)
 		}
-		msgs, err := store.History(sessionID, false)
-		if err != nil {
-			ev(schema.AgentEvent{Type: "error", Message: err.Error()})
-			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
-			return
+		if idx := deferredToolIndex(a.opts.Registry.DeferredDefs()); idx != "" {
+			if system != "" {
+				system += "\n\n" + idx
+			} else {
+				system = idx
+			}
 		}
-		msgs = ai.PruneToolHistory(msgs, price.ContextWindow)
+		if c, cerr := store.MessageCount(sessionID); cerr == nil && c != histCount {
+			reloadHistory()
+		}
+		msgs := ai.PruneToolHistory(histMsgs, price.ContextWindow)
 		// The round-budget warning rides on the newest message (request only,
 		// never stored) so the cached system prompt and history prefix stay
 		// byte-identical between rounds.
@@ -728,7 +758,8 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 				ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: cerr.Error()})
 				return
 			}
-			continue // retry the round
+			reloadHistory() // compaction moved the summary boundary and re-appended the kept turn
+			continue        // retry the round
 		}
 		if errMsg != "" {
 			opts.Telemetry.RecordProviderCall(telemetry.ProviderCallInput{
@@ -808,6 +839,8 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
 			return
 		}
+		histMsgs = append(histMsgs, *asstMsg)
+		histCount++
 		if usage != nil {
 			u := *usage
 			u.PricingUnknown = u.PricingUnknown || price.PricingUnknown
@@ -845,7 +878,10 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 					Parts: append([]schema.Part{{ID: newID("part"), Type: schema.PartText, Text: "[Stop Hook Feedback]: " + d.Reason}},
 						a.contextParts(sessionID, nil)...),
 				}
-				store.AppendMessage(fb)
+				if aerr := store.AppendMessage(fb); aerr == nil {
+					histMsgs = append(histMsgs, *fb)
+					histCount++
+				}
 				ev(schema.AgentEvent{Type: "notice", Message: "[Stop Hook Feedback]: " + d.Reason})
 				continue
 			} else if d != nil {
@@ -981,6 +1017,8 @@ func (a *Agent) run(ctx context.Context, ch chan<- schema.AgentEvent, sessionID,
 			ev(schema.AgentEvent{Type: "complete", Reason: schema.CompleteError, Message: err.Error()})
 			return
 		}
+		histMsgs = append(histMsgs, *resMsg)
+		histCount++
 
 		if allInvalid {
 			invalidRounds++
@@ -1064,8 +1102,12 @@ func (a *Agent) isPlanMode() bool {
 
 func (a *Agent) toolDefs() []ai.ToolDef {
 	planMode := a.isPlanMode()
+	hasDeferred := len(a.opts.Registry.DeferredDefs()) > 0
 	var out []ai.ToolDef
 	for _, d := range a.opts.Registry.Defs() {
+		if d.Name == "tool_search" && !hasDeferred {
+			continue
+		}
 		if !a.isToolAllowed(d.Name) {
 			continue
 		}
@@ -1075,6 +1117,32 @@ func (a *Agent) toolDefs() []ai.ToolDef {
 		out = append(out, ai.ToolDef{Name: d.Name, Description: d.Description, Parameters: d.Params})
 	}
 	return out
+}
+
+func deferredToolIndex(deferred []tools.Def) string {
+	if len(deferred) == 0 {
+		return ""
+	}
+	byServer := make(map[string][]string)
+	var servers []string
+	for _, d := range deferred {
+		srv := d.Server
+		if srv == "" {
+			srv = "mcp"
+		}
+		if _, ok := byServer[srv]; !ok {
+			servers = append(servers, srv)
+		}
+		byServer[srv] = append(byServer[srv], d.Name)
+	}
+	sort.Strings(servers)
+	parts := make([]string, 0, len(servers))
+	for _, srv := range servers {
+		names := byServer[srv]
+		sort.Strings(names)
+		parts = append(parts, srv+": "+strings.Join(names, ", "))
+	}
+	return "Deferred tools (call tool_search to load full schemas before use): " + strings.Join(parts, "; ")
 }
 
 // executeCalls runs one round of tool calls, parallelizing read-only
@@ -1383,6 +1451,16 @@ func (a *Agent) resetRoundDenied() {
 
 var thinkTagNames = []string{"think", "thinking", "thought"}
 
+// thinkTagRes are precompiled per tag name. Go RE2 has no backreferences,
+// so each pattern matches one literal tag name for both open and close.
+var thinkTagRes = func() []*regexp.Regexp {
+	res := make([]*regexp.Regexp, len(thinkTagNames))
+	for i, name := range thinkTagNames {
+		res[i] = regexp.MustCompile(`(?s)<` + name + `>(.*?)</` + name + `>`)
+	}
+	return res
+}()
+
 // extractThinking pulls closed <think>/<thinking>/<thought> blocks out
 // of text into reasoning parts, but only outside fenced code blocks.
 // Unclosed tags are left in the text.
@@ -1393,10 +1471,7 @@ func extractThinking(text string) (string, []string) {
 		body       string
 	}
 	var spans []span
-	// Go RE2 has no backreferences; match each tag name literally so the
-	// closing tag always matches the opening one.
-	for _, name := range thinkTagNames {
-		re := regexp.MustCompile(`(?s)<` + name + `>(.*?)</` + name + `>`)
+	for _, re := range thinkTagRes {
 		for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
 			if inAny(fences, m[0]) {
 				continue // inside a code fence: keep verbatim

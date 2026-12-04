@@ -8,6 +8,8 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/affer-dev/affer/internal/paths"
@@ -54,15 +56,15 @@ func (c *Context) lastReadMtime(path string) (int64, bool) {
 func registerRead(r *Registry) {
 	r.add(Def{
 		Name: "read",
-		Description: "Read a text file before editing it. Paths are absolute or project-relative. " +
-			"offset is a 1-based line number; limit defaults to 2000 lines. Pages hold up to 10 KiB plus metadata. " +
-			"When more lines remain, the result reports the next offset; call read again with that offset. " +
-			"Lines longer than 2000 bytes are explicitly marked as truncated. Binary files are refused.",
+		Description: "Read a text file (or supported image) before editing or overwriting it. Paths are absolute or project-relative. " +
+			"offset is a 1-based line number (default 1); limit is the max lines to return, 1..2000 (default 2000). " +
+			"Pages hold up to 10 KiB plus metadata; truncated reads report [showing lines A-B of N; use offset=... limit=...] with the next offset. " +
+			"Lines longer than 2000 bytes are marked as truncated. Directories return an entry preview and suggest ls; binary files are refused.",
 		Params: objSchema(map[string]any{
-			"encoding": strP("auto (default), utf-8, utf-16le, utf-16be, windows-1252, or gbk"),
-			"path":     strP("File path (absolute or project-relative)"),
-			"offset":   map[string]any{"type": "integer", "description": "1-based start line"},
-			"limit":    map[string]any{"type": "integer", "description": "number of lines (1..2000)"},
+			"encoding": strP("Text encoding: \"auto\" (default), \"utf-8\", \"utf-16le\", \"utf-16be\", \"windows-1252\", or \"gbk\""),
+			"path":     strP("File path, absolute or project-relative (e.g. \"internal/tools/files.go\")"),
+			"offset":   map[string]any{"type": "integer", "description": "1-based start line (default 1, e.g. 120)"},
+			"limit":    map[string]any{"type": "integer", "description": "Maximum number of lines to return, 1..2000 (default 2000, e.g. 200)"},
 		}, "path"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
@@ -80,7 +82,7 @@ func registerRead(r *Registry) {
 			return Result{IsErr: true, Output: err.Error() + similarFiles(p)}
 		}
 		if info.IsDir() {
-			return Result{IsErr: true, Output: p + " is a directory (use ls)"}
+			return Result{IsErr: true, Output: dirReadError(p)}
 		}
 		data, err := readFileBounded(p, maxToolFileBytes)
 		if err != nil {
@@ -134,8 +136,10 @@ func registerRead(r *Registry) {
 			next = i + 1
 		}
 		if next < len(lines) {
-			fmt.Fprintf(&b, "[Showing lines %d-%d of %d; more content remains. Continue with read offset=%d.]\n",
-				offset, next, len(lines), next+1)
+			fmt.Fprintf(&b, "[showing lines %d-%d of %d; use offset=%d limit=%d; Continue with read offset=%d]\n",
+				offset, next, len(lines), next+1, limit, next+1)
+		} else if offset > 1 {
+			fmt.Fprintf(&b, "[showing lines %d-%d of %d; end of file]\n", offset, next, len(lines))
 		}
 		if format.name != "utf-8" && format.name != "utf8" {
 			fmt.Fprintf(&b, "[Decoded as %s; edits preserve this encoding.]\n", format.name)
@@ -297,12 +301,13 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 func registerWrite(r *Registry) {
 	r.add(Def{
 		Name: "write",
-		Description: "Create a new file with its complete content, creating parent directories as needed. " +
-			"For a small change to an existing file, prefer edit or patch. Overwriting an existing file requires a prior read " +
-			"in this session and fails if it changed on disk; re-read before retrying a stale-read error.",
+		Description: "Create a new file or completely replace an existing file, creating parent directories as needed. " +
+			"For targeted changes to an existing file, prefer edit or patch. Overwriting an existing file requires a prior read " +
+			"in this session and fails if the file changed on disk (stale read) or if the content is identical. " +
+			"Preserves existing file permissions and detected text encoding.",
 		Params: objSchema(map[string]any{
-			"path":    strP("File path"),
-			"content": strP("Full file content"),
+			"path":    strP("File path, absolute or project-relative (e.g. \"internal/tools/new_file.go\")"),
+			"content": strP("Complete file content to write"),
 		}, "path", "content"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
@@ -347,15 +352,16 @@ func registerEdit(r *Registry) {
 	r.add(Def{
 		Name: "edit",
 		Description: "Replace an exact text span in a file that was read in this session. " +
-			"Copy oldText without read's line-number prefixes; include enough context for one unique match. " +
-			"LF and CRLF match equivalently while surrounding line endings are preserved. " +
-			"replaceAll intentionally replaces every occurrence. If matching fails or the file changed, re-read and correct oldText. " +
+			"Copy oldText without read's line-number prefixes and include enough surrounding lines for one unique match. " +
+			"LF and CRLF match equivalently while each match's surrounding line endings are preserved. " +
+			"replaceAll defaults to false; when multiple matches exist without replaceAll, the error lists their 1-based line numbers. " +
+			"If matching fails, diagnostics report the closest line and any CRLF/indentation drift; re-read before retrying. " +
 			"Empty oldText creates a new file and never overwrites an existing file.",
 		Params: objSchema(map[string]any{
-			"path":       strP("File path"),
-			"oldText":    strP("Text to replace (aliases: old_string). Empty creates a new file."),
+			"path":       strP("File path, absolute or project-relative (e.g. \"internal/tools/files.go\")"),
+			"oldText":    strP("Exact text to replace (aliases: old_string). Empty string creates a new file."),
 			"newText":    strP("Replacement text (aliases: new_string)"),
-			"replaceAll": map[string]any{"type": "boolean", "description": "replace every occurrence (alias: replace_all)"},
+			"replaceAll": map[string]any{"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false; alias: replace_all)"},
 		}, "path"),
 	}, func(ctx *Context, args map[string]any) Result {
 		p := absPath(ctx, argStr(args, "path"))
@@ -396,11 +402,10 @@ func registerEdit(r *Registry) {
 			matches := textMatches(orig, oldText)
 			count := len(matches)
 			if count == 0 {
-				return Result{IsErr: true, Output: "oldText not found in " + p +
-					"; re-read the target lines and copy the exact text without line-number prefixes (LF/CRLF differences are already tolerated)" + closestContext(orig, oldText)}
+				return Result{IsErr: true, Output: editNotFoundError(p, orig, oldText)}
 			}
 			if count > 1 && !replaceAll {
-				return Result{IsErr: true, Output: fmt.Sprintf("oldText matches %d times; pass replaceAll to replace every occurrence", count)}
+				return Result{IsErr: true, Output: fmt.Sprintf("oldText matches %d times (at lines %s); include more context or pass replaceAll to replace every occurrence", count, formatMatchLines(orig, matches, 8))}
 			}
 			if !replaceAll {
 				matches = matches[:1]
@@ -436,4 +441,98 @@ func registerEdit(r *Registry) {
 		diff := unifiedDiff(orig, updated, p)
 		return Result{Output: "edited " + p + "\n" + diff}
 	})
+}
+
+func dirReadError(p string) string {
+	entries, err := os.ReadDir(p)
+	if err != nil {
+		return p + " is a directory (use ls)"
+	}
+	if len(entries) == 0 {
+		return p + " is an empty directory; use ls to inspect it"
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir() != entries[j].IsDir() {
+			return entries[i].IsDir()
+		}
+		return entries[i].Name() < entries[j].Name()
+	})
+	const maxPreview = 8
+	limit := min(len(entries), maxPreview)
+	preview := make([]string, 0, limit+1)
+	for i := 0; i < limit; i++ {
+		name := entries[i].Name()
+		if entries[i].IsDir() {
+			name += "/"
+		}
+		preview = append(preview, name)
+	}
+	if len(entries) > maxPreview {
+		preview = append(preview, fmt.Sprintf("... (+%d more)", len(entries)-maxPreview))
+	}
+	return fmt.Sprintf("%s is a directory; use ls to inspect it. Top entries: %s", p, strings.Join(preview, ", "))
+}
+
+func formatMatchLines(orig string, matches []textMatch, maxHints int) string {
+	limit := min(len(matches), maxHints)
+	parts := make([]string, 0, limit+1)
+	for i := 0; i < limit; i++ {
+		line := 1 + strings.Count(orig[:matches[i].start], "\n")
+		parts = append(parts, strconv.Itoa(line))
+	}
+	if len(matches) > maxHints {
+		parts = append(parts, "...")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func editNotFoundError(path, orig, oldText string) string {
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "oldText not found in %s; re-read the target lines and copy the exact text without line-number prefixes (LF/CRLF differences are already tolerated)", path)
+
+	origHasCRLF := strings.Contains(orig, "\r\n")
+	oldHasCRLF := strings.Contains(oldText, "\r\n")
+	if origHasCRLF && !oldHasCRLF && strings.Contains(oldText, "\n") {
+		msg.WriteString(" [note: file uses CRLF line endings while oldText uses LF]")
+	} else if !origHasCRLF && oldHasCRLF {
+		msg.WriteString(" [note: file uses LF line endings while oldText uses CRLF]")
+	}
+
+	origLines := strings.Split(strings.ReplaceAll(orig, "\r\n", "\n"), "\n")
+	var firstOld string
+	for _, ln := range strings.Split(strings.ReplaceAll(oldText, "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(ln) != "" {
+			firstOld = ln
+			break
+		}
+	}
+	if firstOld != "" {
+		trimmedOld := strings.TrimSpace(firstOld)
+		collapsedOld := strings.Join(strings.Fields(firstOld), " ")
+		matchIdx := -1
+		driftKind := ""
+		for i, ln := range origLines {
+			if strings.TrimSpace(ln) == trimmedOld {
+				matchIdx = i
+				driftKind = "indentation/whitespace drift"
+				break
+			}
+		}
+		if matchIdx < 0 {
+			for i, ln := range origLines {
+				if strings.Join(strings.Fields(ln), " ") == collapsedOld {
+					matchIdx = i
+					driftKind = "whitespace drift"
+					break
+				}
+			}
+		}
+		if matchIdx >= 0 {
+			snippet := utf8Prefix(strings.TrimSpace(origLines[matchIdx]), 160)
+			fmt.Fprintf(&msg, "\nNear match at line %d (%s): %s", matchIdx+1, driftKind, snippet)
+		}
+	}
+
+	msg.WriteString(closestContext(orig, oldText))
+	return msg.String()
 }

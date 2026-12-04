@@ -204,6 +204,7 @@ func (e *Engine) AddAdditionalDir(absDir string) {
 
 var aliasMap = map[string]string{
 	"webfetch":        "fetch",
+	"websearch":       "web_search",
 	"todowrite":       "todo",
 	"agent":           "task",
 	"askuserquestion": "ask",
@@ -448,12 +449,21 @@ func specMatches(env matchEnv, tool, spec string, call ToolCall) bool {
 		return env.globAny(spec, patchPathsForCall(call))
 	case tool == "fetch":
 		domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(spec, "domain:"), "."))
-		u := argStr(call.Args, "url")
-		if u == "" || domain == "" {
+		return hostMatchesDomain(domain, argStr(call.Args, "url"))
+	case tool == "web_search":
+		domain := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(spec, "domain:"), "."))
+		if domain == "" {
 			return false
 		}
-		host := extractHost(u)
-		return host == domain || strings.HasSuffix(host, "."+domain)
+		if hostMatchesDomain(domain, argStr(call.Args, "url")) || hostMatchesDomain(domain, argStr(call.Args, "domain")) {
+			return true
+		}
+		for _, d := range argStrSlice(call.Args, "domains") {
+			if hostMatchesDomain(domain, d) {
+				return true
+			}
+		}
+		return false
 	case tool == "read":
 		return env.globAny(spec, []string{argStr(call.Args, "path")})
 	default:
@@ -468,6 +478,41 @@ func argStr(args map[string]any, k string) string {
 	}
 	s, _ := args[k].(string)
 	return s
+}
+
+func argStrSlice(args map[string]any, k string) []string {
+	if args == nil {
+		return nil
+	}
+	switch v := args[k].(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	case string:
+		var out []string
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func hostMatchesDomain(domain, rawURL string) bool {
+	if rawURL == "" || domain == "" {
+		return false
+	}
+	host := extractHost(rawURL)
+	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
 func globMatch(pattern, path string) bool {
@@ -834,7 +879,7 @@ func IsReadOnly(tool string) bool {
 
 func readOnly(tool string) bool {
 	switch strings.ToLower(tool) {
-	case "read", "glob", "grep", "ls", "diagnostics", "todo", "ask", "task", "bash_output":
+	case "read", "glob", "grep", "ls", "diagnostics", "todo", "ask", "task", "bash_output", "tool_search":
 		return true
 	}
 	return false

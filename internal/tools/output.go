@@ -269,3 +269,343 @@ func omittedNote(first, last, bytes, totalLines, totalBytes int, path string, wr
 	return fmt.Sprintf("\n[... %s omitted. Full output (%d lines, %d bytes) saved to %s; view the omitted part with read offset=%d limit=%d.%s ...]\n",
 		span, totalLines, totalBytes, path, first, min(2000, last-first+1), wrap)
 }
+
+const (
+	backpressureMaxLines = 20
+	backpressureMaxBytes = 2048
+)
+
+var (
+	noisyCmdRe = regexp.MustCompile(`(?i)(?:^|[;&|\s])(?:go\s+(?:test|build|vet)|(?:py\.)?pytest|python3?\s+-m\s+(?:pytest|unittest)|(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|build))|vitest|jest|mocha|ava|cargo\s+(?:test|build|check|clippy)|(?:mvn|gradle|\./gradlew|dotnet|ctest|bazel)\s+(?:test|build|check)|make\s+(?:test|check))(?:\s|$|[;&|])`)
+	reCompiler = regexp.MustCompile(`(?:\.go:\d+(?::\d+)?:|:\d+:\d+:\s*(?:fatal\s+)?error:|error\[E\d+\]:|error\s+TS\d+:)`)
+	reStack    = regexp.MustCompile(`^(?:\t.*\.go:\d+|\s+at\s+\S+|\s+File\s+".*",\s+line\s+\d+|Traceback \(most recent call last\):)`)
+)
+
+func countOutputLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	trimmed := strings.TrimSuffix(s, "\n")
+	if trimmed == "" {
+		return 1
+	}
+	return strings.Count(trimmed, "\n") + 1
+}
+
+func isNoisyTestOrBuild(command, body string) bool {
+	if noisyCmdRe.MatchString(command) {
+		return true
+	}
+	for _, marker := range []string{
+		"=== RUN ",
+		"--- PASS:",
+		"--- FAIL:",
+		"=== test session starts ===",
+		"Test Suites:",
+		"test result: ok.",
+		"test result: FAILED.",
+	} {
+		if strings.Contains(body, marker) {
+			return true
+		}
+	}
+	return strings.HasPrefix(body, "ok  \t") || strings.Contains(body, "\nok  \t")
+}
+
+// formatShellOutput applies asymmetric backpressure to foreground shell output:
+//   - Short outputs (<= 20 lines and <= 2048 bytes) are passed through unchanged.
+//   - Verbose passing test/build outputs are saved in full and compacted to a
+//     concise summary ending with "\n[exit 0]".
+//   - Failing outputs that exceed ReplaySafeBytes are saved in full and
+//     excerpted with priority given to failure diagnostics.
+func (c *Context) formatShellOutput(command, body string, exitErr bool, status string) string {
+	if !exitErr {
+		isVerbose := len(body) > backpressureMaxBytes || countOutputLines(body) > backpressureMaxLines
+		if isVerbose && isNoisyTestOrBuild(command, body) {
+			return c.compactPassingTestOutput(body)
+		}
+		return c.replaySafeWithSuffix("bash", body, status)
+	}
+	if len(body)+len(status) <= ReplaySafeBytes {
+		return body + status
+	}
+	full, wrapped := spillText(body + status)
+	path, saveErr := c.saveFullOutput("bash", full)
+	totalLines := strings.Count(full, "\n") + 1
+	budget := ReplaySafeBytes - len(status)
+	if budget <= 0 {
+		return utf8Prefix(status, ReplaySafeBytes)
+	}
+	return c.failureExcerpt(body, budget, path, wrapped, saveErr, totalLines, len(full)) + status
+}
+
+func isNoisyPassingLine(trimmed string) bool {
+	switch {
+	case strings.HasPrefix(trimmed, "=== RUN "),
+		strings.HasPrefix(trimmed, "=== PAUSE "),
+		strings.HasPrefix(trimmed, "=== CONT "),
+		strings.HasPrefix(trimmed, "--- PASS:"),
+		strings.HasPrefix(trimmed, "--- SKIP:"),
+		strings.HasPrefix(trimmed, "collecting "),
+		strings.HasPrefix(trimmed, "✓ "),
+		strings.HasPrefix(trimmed, "√ "),
+		strings.HasPrefix(trimmed, "RUNS "):
+		return true
+	case strings.HasPrefix(trimmed, "test ") && strings.HasSuffix(trimmed, " ... ok"):
+		return true
+	case strings.Contains(trimmed, " PASSED") && !strings.Contains(trimmed, "passed in"):
+		return true
+	}
+	return false
+}
+
+func isPreservedPassSummaryLine(trimmed string) bool {
+	if trimmed == "" {
+		return false
+	}
+	switch {
+	case trimmed == "PASS",
+		strings.HasPrefix(trimmed, "ok  \t"),
+		strings.HasPrefix(trimmed, "?   \t"),
+		strings.HasPrefix(trimmed, "PASS "),
+		strings.HasPrefix(trimmed, "Test Suites:"),
+		strings.HasPrefix(trimmed, "Tests:"),
+		strings.HasPrefix(trimmed, "Test Files "),
+		strings.HasPrefix(trimmed, "Snapshots:"),
+		strings.HasPrefix(trimmed, "Time:"),
+		strings.HasPrefix(trimmed, "Duration "),
+		strings.HasPrefix(trimmed, "test result: ok."),
+		strings.HasPrefix(trimmed, "Finished "):
+		return true
+	case strings.HasPrefix(trimmed, "===") && strings.Contains(trimmed, "passed"):
+		return true
+	}
+	return false
+}
+
+func (c *Context) compactPassingTestOutput(body string) string {
+	const exitSuffix = "\n[exit 0]"
+	full, wrapped := spillText(body)
+	path, saveErr := c.saveFullOutput("bash", full)
+
+	lines := strings.Split(strings.TrimSuffix(body, "\n"), "\n")
+	totalLines := len(lines)
+	totalBytes := len(body)
+
+	var passedCount, skippedCount, pkgOKCount int
+	var kept []string
+	inPassingTestLogs := false
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "=== RUN ") || strings.HasPrefix(trimmed, "=== CONT "):
+			inPassingTestLogs = true
+			continue
+		case strings.HasPrefix(trimmed, "--- PASS:"):
+			passedCount++
+			inPassingTestLogs = false
+			continue
+		case strings.HasPrefix(trimmed, "--- SKIP:"):
+			skippedCount++
+			inPassingTestLogs = false
+			continue
+		case strings.HasPrefix(trimmed, "test ") && strings.HasSuffix(trimmed, " ... ok"):
+			passedCount++
+			continue
+		case strings.HasPrefix(trimmed, "✓ ") || strings.HasPrefix(trimmed, "√ "):
+			passedCount++
+			continue
+		case strings.Contains(trimmed, " PASSED") && !strings.Contains(trimmed, "passed in"):
+			passedCount++
+			continue
+		case isNoisyPassingLine(trimmed):
+			continue
+		case isPreservedPassSummaryLine(trimmed):
+			inPassingTestLogs = false
+			if strings.HasPrefix(trimmed, "ok  \t") {
+				pkgOKCount++
+			}
+			kept = append(kept, line)
+			continue
+		}
+		// Drop indented sub-test log lines emitted during passing tests.
+		if inPassingTestLogs && (strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")) {
+			continue
+		}
+		inPassingTestLogs = false
+		if trimmed != "" {
+			kept = append(kept, line)
+		}
+	}
+
+	var counts []string
+	if pkgOKCount > 0 {
+		counts = append(counts, fmt.Sprintf("packages ok: %d", pkgOKCount))
+	}
+	if passedCount > 0 {
+		counts = append(counts, fmt.Sprintf("passed: %d", passedCount))
+	}
+	if skippedCount > 0 {
+		counts = append(counts, fmt.Sprintf("skipped: %d", skippedCount))
+	}
+	countStr := ""
+	if len(counts) > 0 {
+		countStr = " (" + strings.Join(counts, ", ") + ")"
+	}
+
+	var logNote string
+	if saveErr != nil {
+		logNote = fmt.Sprintf("[backpressure] Compacted %d lines (%d bytes)%s. Full output could not be saved (%v).",
+			totalLines, totalBytes, countStr, saveErr)
+	} else {
+		wrap := ""
+		if wrapped {
+			wrap = " (long lines wrapped)"
+		}
+		logNote = fmt.Sprintf("[backpressure] Compacted %d lines (%d bytes)%s. Full output saved to %s%s.",
+			totalLines, totalBytes, countStr, path, wrap)
+	}
+
+	summaryBudget := ReplaySafeBytes - len(exitSuffix) - len(logNote) - 2
+	keptText := strings.Join(kept, "\n")
+	if len(keptText) > summaryBudget && summaryBudget > 0 {
+		keptText = excerpt(keptText, summaryBudget, 0.4, func(first, last, bytes int) string {
+			return fmt.Sprintf("\n[... %d summary lines omitted ...]\n", last-first+1)
+		})
+	} else if summaryBudget <= 0 {
+		keptText = ""
+	}
+
+	var out strings.Builder
+	if keptText != "" {
+		out.WriteString(keptText)
+		out.WriteByte('\n')
+	}
+	out.WriteString(logNote)
+	out.WriteString(exitSuffix)
+	return out.String()
+}
+
+func isFailureDiagnosticLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(trimmed, "--- FAIL:"),
+		trimmed == "FAIL",
+		strings.HasPrefix(trimmed, "FAIL\t"),
+		strings.HasPrefix(trimmed, "FAIL "),
+		strings.HasPrefix(trimmed, "FAILED"),
+		strings.Contains(trimmed, "panic:"),
+		strings.Contains(trimmed, "fatal error:"),
+		strings.HasPrefix(trimmed, "goroutine "),
+		strings.Contains(trimmed, "Error:"),
+		strings.Contains(trimmed, "error:"),
+		strings.Contains(trimmed, "ERROR:"),
+		strings.Contains(trimmed, "ERR!"),
+		strings.Contains(trimmed, "AssertionError"),
+		strings.Contains(trimmed, "TypeError"),
+		strings.Contains(trimmed, "SyntaxError"),
+		strings.Contains(trimmed, "test result: FAILED"),
+		strings.Contains(trimmed, "FAILURES"):
+		return true
+	}
+	return reCompiler.MatchString(line) || reStack.MatchString(line)
+}
+
+type lineWindow struct {
+	start int
+	end   int // inclusive
+}
+
+func (c *Context) failureExcerpt(body string, budget int, path string, wrapped bool, saveErr error, totalLines, totalBytes int) string {
+	var footer string
+	if saveErr != nil {
+		footer = fmt.Sprintf("\n[... Failure diagnostics prioritized. Full output (%d lines, %d bytes) could not be saved (%v). ...]",
+			totalLines, totalBytes, saveErr)
+	} else {
+		wrap := ""
+		if wrapped {
+			wrap = " (long lines wrapped)"
+		}
+		footer = fmt.Sprintf("\n[... Failure diagnostics prioritized. Full output (%d lines, %d bytes) saved to %s%s. ...]",
+			totalLines, totalBytes, path, wrap)
+	}
+
+	lines := strings.Split(body, "\n")
+	var windows []lineWindow
+	for i, line := range lines {
+		if isFailureDiagnosticLine(line) {
+			windows = append(windows, lineWindow{
+				start: max(0, i-2),
+				end:   min(len(lines)-1, i+6),
+			})
+		}
+	}
+
+	if len(windows) == 0 {
+		shownBody, _ := spillText(body)
+		return excerpt(shownBody, budget, 0.6, func(first, last, bytes int) string {
+			return omittedNote(first, last, bytes, totalLines, totalBytes, path, wrapped, saveErr)
+		})
+	}
+
+	// Also retain the tail so final package/runner summaries are visible.
+	tailStart := max(0, len(lines)-15)
+	windows = append(windows, lineWindow{start: tailStart, end: len(lines) - 1})
+
+	sort.Slice(windows, func(i, j int) bool {
+		if windows[i].start != windows[j].start {
+			return windows[i].start < windows[j].start
+		}
+		return windows[i].end < windows[j].end
+	})
+
+	merged := make([]lineWindow, 0, len(windows))
+	for _, w := range windows {
+		if len(merged) == 0 || w.start > merged[len(merged)-1].end+2 {
+			merged = append(merged, w)
+		} else if w.end > merged[len(merged)-1].end {
+			merged[len(merged)-1].end = w.end
+		}
+	}
+
+	contentBudget := budget - len(footer)
+	if contentBudget <= 0 {
+		return utf8Prefix(footer, budget)
+	}
+
+	var b strings.Builder
+	prevEnd := -1
+	for _, w := range merged {
+		var gap string
+		if prevEnd >= 0 && w.start > prevEnd+1 {
+			gap = fmt.Sprintf("\n[... lines %d-%d omitted ...]\n", prevEnd+2, w.start)
+		} else if prevEnd < 0 && w.start > 0 {
+			gap = fmt.Sprintf("[... lines 1-%d omitted ...]\n", w.start)
+		} else if b.Len() > 0 {
+			gap = "\n"
+		}
+		block := strings.Join(lines[w.start:w.end+1], "\n")
+		if b.Len()+len(gap)+len(block) <= contentBudget {
+			b.WriteString(gap)
+			b.WriteString(block)
+			prevEnd = w.end
+			continue
+		}
+		rem := contentBudget - b.Len() - len(gap)
+		if rem > 64 {
+			b.WriteString(gap)
+			b.WriteString(cutHead(block, rem))
+		}
+		break
+	}
+
+	out := b.String() + footer
+	if len(out) > budget {
+		return utf8Prefix(out, budget)
+	}
+	return out
+}

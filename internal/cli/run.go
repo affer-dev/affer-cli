@@ -565,6 +565,9 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 	var res RunResult
 	format := flags.OutputFormat
 	enc := json.NewEncoder(out)
+	// Accumulate streamed text in a builder: res.Text is only read once at
+	// the end, so per-delta string concatenation would be O(n²).
+	var textBuf strings.Builder
 	for ev := range evs {
 		switch ev.Type {
 		case "session":
@@ -573,7 +576,7 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 				_ = enc.Encode(ev)
 			}
 		case "text_delta":
-			res.Text += ev.Text
+			textBuf.WriteString(ev.Text)
 			switch format {
 			case "stream-json":
 				_ = enc.Encode(ev)
@@ -602,6 +605,7 @@ func (c *CLI) consumeEvents(out, errW io.Writer, evs <-chan schema.AgentEvent, f
 			}
 		}
 	}
+	res.Text = textBuf.String()
 	switch format {
 	case "json":
 		outObj := map[string]any{
@@ -732,9 +736,12 @@ func startMCPServers(ctx context.Context, cfg *config.Config, mcpConfig string, 
 	}
 	client := mcp.NewClient()
 	client.ConnectAll(ctx, cfgs, 0)
-	for _, t := range client.Tools() {
+	mcpTools := client.Tools()
+	deferTools := tools.ShouldDeferMCPTools(len(mcpTools))
+	for _, t := range mcpTools {
 		mt := t
-		registry.Add(tools.Def{Name: mt.Name, Description: mt.Description, Params: mt.Schema}, func(tc *tools.Context, args map[string]any) tools.Result {
+		def := tools.Def{Name: mt.Name, Server: mt.Server, Description: mt.Description, Params: mt.Schema}
+		impl := func(tc *tools.Context, args map[string]any) tools.Result {
 			cctx, cancel := context.WithTimeout(tc.GoContext(), 300*time.Second)
 			defer cancel()
 			callResult, callErr := client.CallToolResult(cctx, mt.Name, args)
@@ -755,7 +762,12 @@ func startMCPServers(ctx context.Context, cfg *config.Config, mcpConfig string, 
 				}
 			}
 			return out
-		})
+		}
+		if deferTools {
+			registry.AddDeferred(def, impl)
+		} else {
+			registry.Add(def, impl)
+		}
 	}
 	return client
 }

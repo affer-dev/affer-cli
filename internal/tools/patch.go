@@ -526,15 +526,15 @@ func patchAtEnd(tail string, atEnd []bool) bool {
 func registerPatch(r *Registry) {
 	r.add(Def{
 		Name: "patch",
-		Description: "Apply coordinated file changes after reading the affected files. Use literal newline-separated patch text:\n" +
+		Description: "Apply coordinated multi-file or multi-hunk changes after reading the affected files. Use literal newline-separated patch text:\n" +
 			"*** Begin Patch\n*** Update File: src/example.go\n@@\n unchanged context\n-old text\n+new text\n*** End Patch\n" +
-			"Each hunk needs unique context; prefix unchanged lines with a space, deletions with -, and additions with +. " +
+			"Prefix unchanged context lines with a space, deletions with -, additions with +, and optional @@ <anchor> headers. " +
 			"Create files with *** Add File: path and + lines; delete with *** Delete File: path; " +
 			"rename with *** Move to: destination immediately after *** Update File: source. " +
-			"Do not use unified-diff ---/+++ headers or shell commands. All operations are validated before writes. " +
+			"Do not use unified-diff ---/+++ headers or shell commands. All operations are validated in memory before any write and rolled back on failure. " +
 			"LF/CRLF differences are tolerated; on context errors, re-read and correct the patch before retrying.",
 		Params: objSchema(map[string]any{
-			"patch_text": strP("the patch (alias: patch)"),
+			"patch_text": strP("Literal newline-separated patch block starting with \"*** Begin Patch\" and ending with \"*** End Patch\" (alias: patch)"),
 		}, "patch_text"),
 	}, func(ctx *Context, args map[string]any) Result {
 		text := argStr(args, "patch_text", "patch")

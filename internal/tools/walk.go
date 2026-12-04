@@ -21,11 +21,14 @@ var skipDirs = map[string]bool{
 func registerGlob(r *Registry) {
 	r.add(Def{
 		Name: "glob",
-		Description: "Find files by an absolute or project-relative glob such as src/**/*.go. Supports ** across directories. " +
-			"Uses Git's ignore rules when available and always skips common generated/dependency directories. " +
-			"Returns at most 100 sorted paths with the full match count when truncated; narrow pattern or path to see more.",
-		Params: objSchema(map[string]any{"pattern": strP("relative or absolute glob, e.g. src/**/*.go"), "path": strP("base directory (default project root)"),
-			"include_ignored": map[string]any{"type": "boolean", "description": "include Git-ignored and dependency folders; .git remains excluded"}}, "pattern"),
+		Description: "Find files matching an absolute or project-relative glob pattern (e.g. src/**/*.go). Supports ** across directories. " +
+			"path defaults to the project root; include_ignored defaults to false (respects .gitignore and skips .git, node_modules, __pycache__, .venv, venv). " +
+			"Returns stable sorted paths capped at 100 entries with a total-match footer when truncated.",
+		Params: objSchema(map[string]any{
+			"pattern":         strP("Glob pattern, relative or absolute (e.g. \"internal/**/*.go\", \"*.md\")"),
+			"path":            strP("Base directory for relative patterns (default project root, e.g. \"internal/tools\")"),
+			"include_ignored": map[string]any{"type": "boolean", "description": "Include Git-ignored and dependency folders; .git remains excluded (default false)"},
+		}, "pattern"),
 	}, func(ctx *Context, args map[string]any) Result {
 		pattern := argStr(args, "pattern")
 		base := absPath(ctx, argStr(args, "path"))
@@ -66,7 +69,7 @@ func registerGlob(r *Registry) {
 		sort.Strings(matches)
 		note := ""
 		if len(matches) > 100 {
-			note = fmt.Sprintf("\n[showing first 100 of %d matches]", len(matches))
+			note = fmt.Sprintf("\n[showing first 100 of %d matches; narrow pattern or path to see more]", len(matches))
 			matches = matches[:100]
 		}
 		return Result{Output: strings.Join(matches, "\n") + note}
@@ -138,30 +141,29 @@ func pruneWalk(root string, fn func(p string, d os.DirEntry) error, includeIgnor
 func registerGrep(r *Registry) {
 	r.add(Def{
 		Name: "grep",
-		Description: "Search a file or directory with a Go/RE2 regular expression (no lookarounds or backreferences). Use literal=true for exact text. " +
-			"include is a filename/path glob; case_insensitive=true or (?i) enables case folding. " +
-			"output_mode=content returns path:line:text; files returns matching paths; count counts matching lines in all files. " +
-			"head_limit (default 200) limits displayed content lines or paths, never the count. " +
-			"Truncation reports shown and total counts. Uses Git ignore rules when available, skips common dependency " +
-			"directories and binary files. Narrow path or include before searching an entire project.",
+		Description: "Search a file or directory with a Go/RE2 regular expression (no lookarounds or backreferences). Narrow path or include on large repositories. " +
+			"output_mode defaults to \"content\" (path:line:text); \"files\" returns sorted matching paths; \"count\" counts matching lines across all files. " +
+			"head_limit defaults to 200 (applies to content and files, never count). context (-C), before_context (-B), and after_context (-A) are clamped to 0..50 (default 0). " +
+			"Respects .gitignore and skips binary files and dependency directories unless include_ignored=true. Empty results return [0 matches for ...].",
 		Params: objSchema(map[string]any{
-			"pattern":          strP("regex"),
-			"path":             strP("file or directory (default project root)"),
-			"include":          strP("glob filter for filenames"),
-			"literal":          map[string]any{"type": "boolean", "description": "treat pattern as literal text"},
-			"case_insensitive": map[string]any{"type": "boolean"},
-			"output_mode":      map[string]any{"type": "string", "enum": []any{"content", "files", "count"}},
-			"head_limit":       map[string]any{"type": "integer"},
-			"context":          map[string]any{"type": "integer", "description": "surrounding context lines, 0..50, like grep -C"},
-			"before_context":   map[string]any{"type": "integer", "description": "preceding context lines, 0..50, like grep -B"},
-			"after_context":    map[string]any{"type": "integer", "description": "following context lines, 0..50, like grep -A"},
-			"include_ignored":  map[string]any{"type": "boolean", "description": "include ignored and dependency folders; .git remains excluded"},
+			"pattern":          strP("Go/RE2 regular expression (e.g. \"func register[A-Z]\\\\w+\"), or literal text when literal=true"),
+			"path":             strP("File or directory to search (default project root, e.g. \"internal/tools\")"),
+			"include":          strP("Glob filter on filename or relative path (e.g. \"*.go\", \"internal/**/*.go\")"),
+			"literal":          map[string]any{"type": "boolean", "description": "Treat pattern as literal text instead of regex (default false)"},
+			"case_insensitive": map[string]any{"type": "boolean", "description": "Enable case-insensitive matching; also triggered by (?i) prefix (default false)"},
+			"output_mode":      map[string]any{"type": "string", "enum": []any{"content", "files", "count"}, "description": "Output format: \"content\" (default, matching lines), \"files\" (matching paths), or \"count\" (total match count)"},
+			"head_limit":       map[string]any{"type": "integer", "description": "Maximum matching lines or files to display (default 200, e.g. 50)"},
+			"context":          map[string]any{"type": "integer", "description": "Lines of context before and after each match, 0..50, like grep -C (default 0; alias: C)"},
+			"before_context":   map[string]any{"type": "integer", "description": "Lines of context before each match, 0..50, like grep -B (default 0; aliases: before, B)"},
+			"after_context":    map[string]any{"type": "integer", "description": "Lines of context after each match, 0..50, like grep -A (default 0; aliases: after, A)"},
+			"include_ignored":  map[string]any{"type": "boolean", "description": "Include Git-ignored and dependency folders; .git remains excluded (default false)"},
 		}, "pattern"),
 	}, func(ctx *Context, args map[string]any) Result {
 		pattern := argStr(args, "pattern")
 		if pattern == "" {
 			return Result{IsErr: true, Output: "empty pattern"}
 		}
+		rawPattern := pattern
 		caseIns := argBool(args, "case_insensitive")
 		if strings.HasPrefix(pattern, "(?i)") {
 			caseIns = true
@@ -247,6 +249,9 @@ func registerGrep(r *Registry) {
 			}
 			sort.Strings(list)
 			total := len(list)
+			if total == 0 {
+				return Result{Output: fmt.Sprintf("[0 matches for %q]", rawPattern)}
+			}
 			shown := 0
 			for _, path := range list {
 				if shown >= headLimit || out.Len()+len(path)+1 > maxReadBytes {
@@ -262,8 +267,11 @@ func registerGrep(r *Registry) {
 		case "count":
 			return Result{Output: fmt.Sprintf("%d matches", count)}
 		default:
+			if count == 0 {
+				return Result{Output: fmt.Sprintf("[0 matches for %q]", rawPattern)}
+			}
 			if count > lines {
-				fmt.Fprintf(&out, "[showing first %d of %d matching lines; narrow path/include or increase head_limit]\n", lines, count)
+				fmt.Fprintf(&out, "[showing first %d of %d matching lines across %d files; narrow path/include or increase head_limit]\n", lines, count, len(files))
 			}
 			return Result{Output: out.String()}
 		}
@@ -303,8 +311,8 @@ func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder,
 	for i, line := range sourceLines {
 		if re.MatchString(line) {
 			*count++
+			files[display] = true
 			if mode == "files" {
-				files[display] = true
 				return nil
 			}
 			if *displayFull || *lines >= headLimit && i > lastPrinted {
@@ -344,9 +352,15 @@ func scanFile(path string, re *regexp.Regexp, mode string, out *strings.Builder,
 
 func registerLs(r *Registry) {
 	r.add(Def{
-		Name:        "ls",
-		Description: "Render a directory tree (max depth 8, 1000 entries). ignore: comma-separated name filter.",
-		Params:      objSchema(map[string]any{"path": strP("directory"), "ignore": strP("comma-separated names to ignore")}),
+		Name: "ls",
+		Description: "Render a directory tree with directories sorted before files and concise file sizes / trailing / dir indicators. " +
+			"path defaults to the project root; depth is clamped to 1..3 (default 2). " +
+			"Respects .gitignore and skips .git and common dependency directories. Capped at 1000 entries.",
+		Params: objSchema(map[string]any{
+			"path":   strP("Directory path, absolute or project-relative (default project root, e.g. \"internal/tools\")"),
+			"depth":  map[string]any{"type": "integer", "description": "Maximum tree depth to traverse, clamped to 1..3 (default 2, e.g. 1)"},
+			"ignore": strP("Comma-separated entry names to exclude (e.g. \"dist,build,tmp\")"),
+		}),
 	}, func(ctx *Context, args map[string]any) Result {
 		root := absPath(ctx, argStr(args, "path"))
 		if err := ctx.CheckWorkspace(root); err != nil {
@@ -359,41 +373,76 @@ func registerLs(r *Registry) {
 		if !info.IsDir() {
 			return Result{IsErr: true, Output: root + " is a file (use read)"}
 		}
+		maxDepth := 2
+		if v, ok := argInt(args, "depth"); ok {
+			maxDepth = min(3, max(1, v))
+		}
 		ignore := map[string]bool{}
 		for _, n := range strings.Split(argStr(args, "ignore"), ",") {
 			if n = strings.TrimSpace(n); n != "" {
 				ignore[n] = true
 			}
 		}
+
+		tree := &lsNode{isDir: true, children: map[string]*lsNode{}}
+		walkErr := pruneWalk(root, func(rel string, d os.DirEntry) error {
+			slashRel := filepath.ToSlash(rel)
+			fullPath := filepath.Join(root, filepath.FromSlash(slashRel))
+			if ctx.CheckWorkspace(fullPath) != nil {
+				return nil
+			}
+			if ctx.CanReadPath != nil && !ctx.CanReadPath(fullPath) {
+				return nil
+			}
+			parts := strings.Split(slashRel, "/")
+			for _, part := range parts {
+				if part == "" || part == "." || ignore[part] || skipDirs[part] {
+					return nil
+				}
+			}
+			cur := tree
+			limit := min(len(parts), maxDepth)
+			for i := 0; i < limit; i++ {
+				part := parts[i]
+				isLast := i == len(parts)-1
+				isDir := !isLast || d.IsDir()
+				child := cur.children[part]
+				if child == nil {
+					child = &lsNode{name: part, isDir: isDir, children: map[string]*lsNode{}}
+					if !isDir {
+						if fi, err := d.Info(); err == nil {
+							child.size = fi.Size()
+						}
+					}
+					cur.children[part] = child
+				} else if isDir {
+					child.isDir = true
+				}
+				cur = child
+			}
+			return nil
+		})
+		if walkErr != nil {
+			return Result{IsErr: true, Output: walkErr.Error()}
+		}
+		addEmptyDirs(root, "", tree, 1, maxDepth, ctx, ignore)
+
 		var b strings.Builder
 		entries := 0
-		var walk func(dir, prefix string, depth int)
-		walk = func(dir, prefix string, depth int) {
-			if depth > 8 || entries >= 1000 {
+		var render func(node *lsNode, prefix string, depth int)
+		render = func(node *lsNode, prefix string, depth int) {
+			if depth > maxDepth || entries >= 1000 {
 				return
 			}
-			list, err := os.ReadDir(dir)
-			if err != nil {
-				return
-			}
-			visible := make([]os.DirEntry, 0, len(list))
-			for _, e := range list {
-				if ctx.CheckWorkspace(filepath.Join(dir, e.Name())) != nil {
-					continue
-				}
-				if ctx.CanReadPath != nil && !ctx.CanReadPath(filepath.Join(dir, e.Name())) {
-					continue
-				}
-				if ignore[e.Name()] || skipDirs[e.Name()] {
-					continue
-				}
-				visible = append(visible, e)
+			visible := make([]*lsNode, 0, len(node.children))
+			for _, child := range node.children {
+				visible = append(visible, child)
 			}
 			sort.Slice(visible, func(i, j int) bool {
-				if visible[i].IsDir() != visible[j].IsDir() {
-					return visible[i].IsDir()
+				if visible[i].isDir != visible[j].isDir {
+					return visible[i].isDir
 				}
-				return visible[i].Name() < visible[j].Name()
+				return visible[i].name < visible[j].name
 			})
 			for i, e := range visible {
 				if entries >= 1000 {
@@ -405,17 +454,21 @@ func registerLs(r *Registry) {
 				if last {
 					connector = "└── "
 				}
-				b.WriteString(prefix + connector + e.Name() + dirSuffix(e) + "\n")
-				if e.IsDir() {
-					child := prefix + "│   "
-					if last {
-						child = prefix + "    "
+				if e.isDir {
+					b.WriteString(prefix + connector + e.name + "/\n")
+					if depth < maxDepth {
+						child := prefix + "│   "
+						if last {
+							child = prefix + "    "
+						}
+						render(e, child, depth+1)
 					}
-					walk(filepath.Join(dir, e.Name()), child, depth+1)
+				} else {
+					fmt.Fprintf(&b, "%s%s%s (%s)\n", prefix, connector, e.name, formatFileSize(e.size))
 				}
 			}
 		}
-		walk(root, "", 1)
+		render(tree, "", 1)
 		if b.Len() == 0 {
 			return Result{Output: "(empty)"}
 		}
@@ -423,9 +476,66 @@ func registerLs(r *Registry) {
 	})
 }
 
-func dirSuffix(e os.DirEntry) string {
-	if e.IsDir() {
-		return "/"
+type lsNode struct {
+	name     string
+	isDir    bool
+	size     int64
+	children map[string]*lsNode
+}
+
+func addEmptyDirs(root, rel string, node *lsNode, depth, maxDepth int, ctx *Context, ignore map[string]bool) {
+	if depth > maxDepth {
+		return
 	}
-	return ""
+	dirPath := root
+	if rel != "" {
+		dirPath = filepath.Join(root, filepath.FromSlash(rel))
+	}
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == ".git" || ignore[name] || skipDirs[name] {
+			continue
+		}
+		fullPath := filepath.Join(dirPath, name)
+		if ctx.CheckWorkspace(fullPath) != nil {
+			continue
+		}
+		if ctx.CanReadPath != nil && !ctx.CanReadPath(fullPath) {
+			continue
+		}
+		childRel := name
+		if rel != "" {
+			childRel = rel + "/" + name
+		}
+		child := node.children[name]
+		if child == nil {
+			if sub, err := os.ReadDir(fullPath); err == nil && len(sub) == 0 {
+				node.children[name] = &lsNode{name: name, isDir: true, children: map[string]*lsNode{}}
+			}
+			continue
+		}
+		if depth < maxDepth {
+			addEmptyDirs(root, childRel, child, depth+1, maxDepth, ctx, ignore)
+		}
+	}
+}
+
+func formatFileSize(size int64) string {
+	switch {
+	case size < 1024:
+		return fmt.Sprintf("%d B", size)
+	case size < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(size)/1024)
+	case size < 1024*1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(size)/(1024*1024))
+	default:
+		return fmt.Sprintf("%.1f GB", float64(size)/(1024*1024*1024))
+	}
 }

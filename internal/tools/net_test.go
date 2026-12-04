@@ -2,8 +2,10 @@ package tools
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -95,5 +97,292 @@ func TestFetchCacheRechecksRedirectPermissions(t *testing.T) {
 	res := auditRun(t, ctx, "fetch", map[string]any{"url": url})
 	if !res.IsErr || !strings.Contains(res.Output, "cached redirect blocked") || strings.Contains(res.Output, "previously permitted content") {
 		t.Fatalf("cache bypassed changed redirect rules: %+v", res)
+	}
+}
+
+func allowTestServer(t *testing.T, ts *httptest.Server) {
+	t.Helper()
+	u, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("parse test server url: %v", err)
+	}
+	prev := testAllowedAddr
+	testAllowedAddr = u.Host
+	t.Cleanup(func() { testAllowedAddr = prev })
+}
+
+func TestWebSearchRegisteredAndValidation(t *testing.T) {
+	reg := NewRegistry()
+	if _, ok := reg.Get("web_search"); !ok {
+		t.Fatal("web_search must be registered in NewRegistry()")
+	}
+	ctx, _ := newTestCtx(t)
+	res := run(t, ctx, "web_search", `{"query":"   "}`)
+	if !res.IsErr || !strings.Contains(res.Output, "query is required") {
+		t.Fatalf("expected query required error, got %+v", res)
+	}
+}
+
+func TestWebSearchJSONAndLimitClamping(t *testing.T) {
+	var seenQ string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQ = r.URL.Query().Get("q")
+		w.Header().Set("Content-Type", "application/json")
+		var items []string
+		for i := 1; i <= 12; i++ {
+			items = append(items, fmt.Sprintf(`{"title":"Item %d","url":"https://example.com/%d","snippet":"Snippet %d"}`, i, i, i))
+		}
+		_, _ = fmt.Fprintf(w, `{"results":[%s]}`, strings.Join(items, ","))
+	}))
+	defer ts.Close()
+	allowTestServer(t, ts)
+	t.Setenv("AFFER_SEARCH_ENDPOINT", ts.URL)
+
+	ctx, _ := newTestCtx(t)
+	// default limit = 5
+	res := run(t, ctx, "web_search", `{"query":"golang context"}`)
+	if res.IsErr {
+		t.Fatalf("unexpected error: %s", res.Output)
+	}
+	if seenQ != "golang context" {
+		t.Fatalf("expected q=%q, got %q", "golang context", seenQ)
+	}
+	if !strings.Contains(res.Output, "5. [Item 5](https://example.com/5)") || strings.Contains(res.Output, "6. [Item 6]") {
+		t.Fatalf("expected 5 results by default, got:\n%s", res.Output)
+	}
+
+	// limit clamped to 10
+	res = run(t, ctx, "web_search", `{"query":"golang context","limit":50}`)
+	if res.IsErr {
+		t.Fatalf("unexpected error: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "10. [Item 10](https://example.com/10)") || strings.Contains(res.Output, "11. [Item 11]") {
+		t.Fatalf("expected limit clamped to 10, got:\n%s", res.Output)
+	}
+
+	// limit clamped to 1
+	res = run(t, ctx, "web_search", `{"query":"golang context","limit":0}`)
+	if res.IsErr {
+		t.Fatalf("unexpected error: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "1. [Item 1](https://example.com/1)") || strings.Contains(res.Output, "2. [Item 2]") {
+		t.Fatalf("expected limit clamped to 1, got:\n%s", res.Output)
+	}
+}
+
+func TestWebSearchDDGHTMLAndUddgUnwrapAndDomains(t *testing.T) {
+	ddgHTML := `<!doctype html><html><body>
+	<div class="result results_links">
+		<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fpkg.go.dev%2Fnet%2Fhttp&amp;rut=123">net/http - <b>Go</b> Packages</a>
+		<a class="result__snippet" href="#">Package <b>http</b> provides HTTP client and server implementations.</a>
+	</div>
+	<div class="result results_links">
+		<a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fother" class="result__a">Other Site</a>
+		<div class="result__snippet">Unrelated site snippet.</div>
+	</div>
+	<div class="result results_links">
+		<a class="result-link" href="/l/?uddg=https%3A%2F%2Fgo.dev%2Fdoc%2Feffective_go">Effective Go</a>
+		<td class="result-snippet">Tips for writing clear &amp; idiomatic Go code.</td>
+	</div>
+	</body></html>`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(ddgHTML))
+	}))
+	defer ts.Close()
+	allowTestServer(t, ts)
+	t.Setenv("AFFER_SEARCH_ENDPOINT", ts.URL)
+
+	ctx, _ := newTestCtx(t)
+	// All results with uddg= unwrapped
+	res := run(t, ctx, "web_search", `{"query":"go http"}`)
+	if res.IsErr {
+		t.Fatalf("unexpected error: %s", res.Output)
+	}
+	for _, want := range []string{
+		"1. [net/http - Go Packages](https://pkg.go.dev/net/http)",
+		"Package http provides HTTP client and server implementations.",
+		"2. [Other Site](https://example.org/other)",
+		"3. [Effective Go](https://go.dev/doc/effective_go)",
+		"Tips for writing clear & idiomatic Go code.",
+	} {
+		if !strings.Contains(res.Output, want) {
+			t.Fatalf("missing %q in output:\n%s", want, res.Output)
+		}
+	}
+
+	// Domain filtering with array (subdomains match go.dev -> pkg.go.dev and go.dev)
+	res = run(t, ctx, "web_search", `{"query":"go http","domains":["go.dev"]}`)
+	if res.IsErr {
+		t.Fatalf("unexpected error: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "https://pkg.go.dev/net/http") || !strings.Contains(res.Output, "https://go.dev/doc/effective_go") {
+		t.Fatalf("expected go.dev and pkg.go.dev results, got:\n%s", res.Output)
+	}
+	if strings.Contains(res.Output, "example.org") {
+		t.Fatalf("example.org should be filtered out, got:\n%s", res.Output)
+	}
+
+	// Domain filtering with comma-separated string
+	res = run(t, ctx, "web_search", `{"query":"go http","domains":"example.org, nonmatching.invalid"}`)
+	if res.IsErr {
+		t.Fatalf("unexpected error: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "1. [Other Site](https://example.org/other)") || strings.Contains(res.Output, "go.dev") {
+		t.Fatalf("expected only example.org, got:\n%s", res.Output)
+	}
+}
+
+func TestWebSearchSSRFRedirectBlocking(t *testing.T) {
+	// 1. Direct loopback endpoint without testAllowedAddr is blocked
+	tsBlocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"results":[]}`))
+	}))
+	defer tsBlocked.Close()
+	t.Setenv("AFFER_SEARCH_ENDPOINT", tsBlocked.URL)
+	ctx, _ := newTestCtx(t)
+	res := run(t, ctx, "web_search", `{"query":"test"}`)
+	if !res.IsErr || !strings.Contains(res.Output, "loopback, link-local, or private") {
+		t.Fatalf("loopback endpoint must be blocked, got %+v", res)
+	}
+
+	// 2. Redirect to private/metadata IP is blocked
+	var redirectTarget string
+	tsRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget, http.StatusFound)
+	}))
+	defer tsRedirect.Close()
+	allowTestServer(t, tsRedirect)
+	t.Setenv("AFFER_SEARCH_ENDPOINT", tsRedirect.URL)
+
+	for _, target := range []string{
+		"http://169.254.169.254/latest/meta-data",
+		"http://localhost:8080/admin",
+	} {
+		redirectTarget = target
+		res = run(t, ctx, "web_search", `{"query":"test"}`)
+		if !res.IsErr || !strings.Contains(res.Output, "loopback, link-local, or private") {
+			t.Fatalf("redirect to %s must be blocked, got %+v", target, res)
+		}
+	}
+
+	// 3. ctx.CheckRedirect is honored on web_search
+	redirectTarget = "https://denied.example/search"
+	ctx.CheckRedirect = func(u string) error {
+		if strings.Contains(u, "denied.example") {
+			return errors.New("redirect denied by policy")
+		}
+		return nil
+	}
+	res = run(t, ctx, "web_search", `{"query":"test"}`)
+	if !res.IsErr || !strings.Contains(res.Output, "redirect denied by policy") {
+		t.Fatalf("ctx.CheckRedirect must block redirect, got %+v", res)
+	}
+}
+
+func TestWebSearchBoundedByReplaySafeBytes(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		longSnippet := strings.Repeat("a", 3000)
+		var items []string
+		for i := 1; i <= 10; i++ {
+			items = append(items, fmt.Sprintf(`{"title":"Title %d","url":"https://example.com/%d","snippet":"%s"}`, i, i, longSnippet))
+		}
+		_, _ = fmt.Fprintf(w, `{"results":[%s]}`, strings.Join(items, ","))
+	}))
+	defer ts.Close()
+	allowTestServer(t, ts)
+	t.Setenv("AFFER_SEARCH_ENDPOINT", ts.URL)
+
+	ctx, _ := newTestCtx(t)
+	res := run(t, ctx, "web_search", `{"query":"big","limit":10}`)
+	if res.IsErr {
+		t.Fatalf("unexpected error: %s", res.Output)
+	}
+	if len(res.Output) > ReplaySafeBytes {
+		t.Fatalf("web_search output %d bytes exceeds ReplaySafeBytes (%d)", len(res.Output), ReplaySafeBytes)
+	}
+}
+
+func TestFetchUpgradedFormatsAndBoilerplateStripping(t *testing.T) {
+	pageHTML := `<!doctype html>
+<html>
+<head><title>My &amp; Page Title</title><style>.x{color:red}</style></head>
+<body>
+  <header>Site Banner</header>
+  <nav><a href="/home">Nav Home</a></nav>
+  <aside>Sidebar Ad</aside>
+  <svg viewBox="0 0 10 10"><path d="M0 0"/></svg>
+  <script>console.log("secret-script")</script>
+  <main>
+    <h1>Main Heading</h1>
+    <p>See <a href="https://example.com/docs">the docs</a> (updated) and inline <code>fmt.Println</code>.</p>
+    <ul><li>First item</li><li>Second item</li></ul>
+    <pre><code>func main() {}</code></pre>
+  </main>
+  <footer>Copyright 2026</footer>
+</body>
+</html>`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(pageHTML))
+	}))
+	defer ts.Close()
+	allowTestServer(t, ts)
+
+	ctx, _ := newTestCtx(t)
+
+	// 1. Default markdown format
+	res := run(t, ctx, "fetch", fmt.Sprintf(`{"url":%q}`, ts.URL))
+	if res.IsErr {
+		t.Fatalf("markdown fetch failed: %s", res.Output)
+	}
+	for _, want := range []string{
+		"Title: My & Page Title",
+		"# Main Heading",
+		"[the docs](https://example.com/docs)",
+		"`fmt.Println`",
+		"- First item",
+		"```\nfunc main() {}\n```",
+	} {
+		if !strings.Contains(res.Output, want) {
+			t.Fatalf("markdown output missing %q:\n%s", want, res.Output)
+		}
+	}
+	for _, unwanted := range []string{"Site Banner", "Nav Home", "Sidebar Ad", "secret-script", "Copyright 2026", "color:red"} {
+		if strings.Contains(res.Output, unwanted) {
+			t.Fatalf("markdown output should have stripped %q:\n%s", unwanted, res.Output)
+		}
+	}
+
+	// 2. Text format
+	res = run(t, ctx, "fetch", fmt.Sprintf(`{"url":%q,"format":"text"}`, ts.URL))
+	if res.IsErr {
+		t.Fatalf("text fetch failed: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "Title: My & Page Title") ||
+		!strings.Contains(res.Output, "Main Heading") ||
+		!strings.Contains(res.Output, "See the docs (updated) and inline fmt.Println.") {
+		t.Fatalf("unexpected text output:\n%s", res.Output)
+	}
+	if strings.Contains(res.Output, "# Main Heading") || strings.Contains(res.Output, "[the docs]") || strings.Contains(res.Output, "Nav Home") {
+		t.Fatalf("text output should not contain markdown syntax or boilerplate:\n%s", res.Output)
+	}
+
+	// 3. Raw format
+	res = run(t, ctx, "fetch", fmt.Sprintf(`{"url":%q,"format":"raw"}`, ts.URL))
+	if res.IsErr {
+		t.Fatalf("raw fetch failed: %s", res.Output)
+	}
+	if !strings.Contains(res.Output, "<nav><a href=\"/home\">Nav Home</a></nav>") {
+		t.Fatalf("raw output should preserve original HTML:\n%s", res.Output)
+	}
+
+	// 4. Invalid format
+	res = run(t, ctx, "fetch", fmt.Sprintf(`{"url":%q,"format":"xml"}`, ts.URL))
+	if !res.IsErr || !strings.Contains(res.Output, "invalid format") {
+		t.Fatalf("expected invalid format error, got %+v", res)
 	}
 }

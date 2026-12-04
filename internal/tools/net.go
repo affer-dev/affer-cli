@@ -2,12 +2,15 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,11 +21,17 @@ import (
 )
 
 const (
-	fetchMaxBytes = 5 * 1024 * 1024
-	fetchCacheTTL = 15 * time.Minute
-	fetchCacheMax = 64
-	fetchUA       = "affer/" + version.Version
+	fetchMaxBytes         = 5 * 1024 * 1024
+	fetchCacheTTL         = 15 * time.Minute
+	fetchCacheMax         = 64
+	fetchUA               = "affer/" + version.Version
+	defaultSearchEndpoint = "https://html.duckduckgo.com/html/"
 )
+
+// testAllowedAddr is set only in unit tests to permit dialing a specific
+// httptest.Server host:port while keeping all other loopback/private/link-local
+// addresses blocked.
+var testAllowedAddr string
 
 // ErrBlockedFetchAddr is returned when a fetch target is, or resolves to, a
 // loopback, link-local, or private address. The fetch tool never talks to
@@ -96,46 +105,138 @@ func (c *fetchCache) put(key, body, mime string, redirects ...string) {
 }
 
 var (
-	reScriptStyle   = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
-	reComment       = regexp.MustCompile(`(?s)<!--.*?-->`)
-	reTag           = regexp.MustCompile(`(?s)<[^>]+>`)
+	reTitle       = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
+	reComment     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	reSelfSVG     = regexp.MustCompile(`(?is)<svg\b[^>]*/>`)
+	reTag         = regexp.MustCompile(`(?s)<[^>]+>`)
 	reSpaces        = regexp.MustCompile(`\n{3,}`)
 	reMarkdownPunct = regexp.MustCompile(`[*_#>\[\]()]`)
+	reMultiSpace    = regexp.MustCompile(`[ \t\r\n]+`)
+	reLink        = regexp.MustCompile(`(?is)<a\s[^>]*href\s*=\s*["']([^"']*)["'][^>]*>(.*?)</a>`)
+	reBold        = regexp.MustCompile(`(?is)<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>`)
+	reItalic      = regexp.MustCompile(`(?is)<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>`)
+	rePre         = regexp.MustCompile(`(?is)<pre\b[^>]*>(.*?)</pre>`)
+	reCode        = regexp.MustCompile(`(?is)<code\b[^>]*>(.*?)</code>`)
+	reListItem    = regexp.MustCompile(`(?is)<li\b[^>]*>(.*?)</li>`)
+	reListEnd     = regexp.MustCompile(`(?is)</(ul|ol)>`)
+	reBreak       = regexp.MustCompile(`(?is)<br\s*/?>`)
+	reBlockEnd    = regexp.MustCompile(`(?is)</(p|div|section|article|blockquote|tr|table)>`)
+	reHeadingTags = func() []*regexp.Regexp {
+		out := make([]*regexp.Regexp, 6)
+		for i := range out {
+			tag := fmt.Sprintf("h%d", i+1)
+			out[i] = regexp.MustCompile(`(?is)<` + tag + `\b[^>]*>(.*?)</` + tag + `>`)
+		}
+		return out
+	}()
+	reStripBlocks = func() []*regexp.Regexp {
+		tags := []string{"script", "style", "nav", "footer", "aside", "header", "svg", "title"}
+		out := make([]*regexp.Regexp, len(tags))
+		for i, t := range tags {
+			out[i] = regexp.MustCompile(`(?is)<` + t + `\b[^>]*>.*?</` + t + `>`)
+		}
+		return out
+	}()
+
+	reAnchorTag   = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	reHrefAttr    = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	reClassAttr   = regexp.MustCompile(`(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	reDDGSnippet  = regexp.MustCompile(`(?is)<(?:a|div|td|span)\b[^>]*\bclass\s*=\s*["'][^"']*(?:result__snippet|result-snippet)[^"']*["'][^>]*>(.*?)</(?:a|div|td|span)>`)
 )
 
-// htmlToMarkdown does a lightweight HTML→Markdown conversion.
+func extractHTMLTitle(html string) string {
+	m := reTitle.FindStringSubmatch(html)
+	if len(m) < 2 {
+		return ""
+	}
+	t := reTag.ReplaceAllString(m[1], "")
+	t = stdhtml.UnescapeString(t)
+	return strings.TrimSpace(reMultiSpace.ReplaceAllString(t, " "))
+}
+
+func stripHTMLBoilerplate(html string) string {
+	s := reComment.ReplaceAllString(html, "")
+	s = reSelfSVG.ReplaceAllString(s, "")
+	for _, re := range reStripBlocks {
+		s = re.ReplaceAllString(s, "")
+	}
+	return s
+}
+
+// htmlToMarkdown converts HTML to clean Markdown, stripping boilerplate tags
+// and preserving headings, links, lists, and pre/code blocks.
 func htmlToMarkdown(html string) string {
-	s := reScriptStyle.ReplaceAllString(html, "")
-	s = reComment.ReplaceAllString(s, "")
-	// headings
-	for lvl := 6; lvl >= 1; lvl-- {
-		tag := fmt.Sprintf("h%d", lvl)
-		re := regexp.MustCompile(`(?is)<` + tag + `\b[^>]*>(.*?)</` + tag + `>`)
-		prefix := strings.Repeat("#", lvl) + " "
+	return convertHTML(html, true)
+}
+
+// htmlToText converts HTML to clean plain text without Markdown syntax.
+func htmlToText(html string) string {
+	return convertHTML(html, false)
+}
+
+func convertHTML(html string, asMarkdown bool) string {
+	s := stripHTMLBoilerplate(html)
+	// headings (h6..h1)
+	for i := len(reHeadingTags) - 1; i >= 0; i-- {
+		re := reHeadingTags[i]
+		prefix := ""
+		if asMarkdown {
+			prefix = strings.Repeat("#", i+1) + " "
+		}
 		s = re.ReplaceAllStringFunc(s, func(m string) string {
 			inner := reTag.ReplaceAllString(re.FindStringSubmatch(m)[1], "")
 			return "\n\n" + prefix + strings.TrimSpace(inner) + "\n\n"
 		})
 	}
-	// links: <a href="url">text</a> → [text](url)
-	reLink := regexp.MustCompile(`(?is)<a\s[^>]*href\s*=\s*["']([^"']*)["'][^>]*>(.*?)</a>`)
-	s = reLink.ReplaceAllString(s, "[$2]($1)")
-	// bold / italic
-	s = regexp.MustCompile(`(?is)<(?:b|strong)\b[^>]*>(.*?)</(?:b|strong)>`).ReplaceAllString(s, "**$1**")
-	s = regexp.MustCompile(`(?is)<(?:i|em)\b[^>]*>(.*?)</(?:i|em)>`).ReplaceAllString(s, "_$1_")
-	// code
-	s = regexp.MustCompile(`(?is)<code\b[^>]*>(.*?)</code>`).ReplaceAllString(s, "`$1`")
-	s = regexp.MustCompile(`(?is)<pre\b[^>]*>(.*?)</pre>`).ReplaceAllString(s, "\n```\n$1\n```\n")
-	// list items
-	s = regexp.MustCompile(`(?is)<li\b[^>]*>(.*?)</li>`).ReplaceAllString(s, "- $1\n")
-	// paragraphs and breaks
-	s = regexp.MustCompile(`(?is)<br\s*/?>`).ReplaceAllString(s, "\n")
-	s = regexp.MustCompile(`(?is)</(p|div|section|article)>`).ReplaceAllString(s, "\n\n")
-	s = reTag.ReplaceAllString(s, "")
-	// decode a handful of entities
-	for _, e := range [][2]string{{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", `"`}, {"&#39;", "'"}, {"&nbsp;", " "}} {
-		s = strings.ReplaceAll(s, e[0], e[1])
+	// pre blocks before inline code so <pre><code>...</code></pre> does not double-wrap backticks
+	s = rePre.ReplaceAllStringFunc(s, func(m string) string {
+		inner := rePre.FindStringSubmatch(m)[1]
+		inner = reTag.ReplaceAllString(inner, "")
+		inner = strings.Trim(inner, "\r\n")
+		if asMarkdown {
+			return "\n\n```\n" + inner + "\n```\n\n"
+		}
+		return "\n\n" + inner + "\n\n"
+	})
+	s = reCode.ReplaceAllStringFunc(s, func(m string) string {
+		inner := reTag.ReplaceAllString(reCode.FindStringSubmatch(m)[1], "")
+		if asMarkdown {
+			return "`" + inner + "`"
+		}
+		return inner
+	})
+	// links
+	if asMarkdown {
+		s = reLink.ReplaceAllStringFunc(s, func(m string) string {
+			sub := reLink.FindStringSubmatch(m)
+			href := strings.TrimSpace(sub[1])
+			text := strings.TrimSpace(reTag.ReplaceAllString(sub[2], ""))
+			if text == "" {
+				text = href
+			}
+			if href == "" || strings.HasPrefix(strings.ToLower(href), "javascript:") {
+				return text
+			}
+			return "[" + text + "](" + href + ")"
+		})
+	} else {
+		s = reLink.ReplaceAllString(s, "$2")
 	}
+	// bold / italic
+	if asMarkdown {
+		s = reBold.ReplaceAllString(s, "**$1**")
+		s = reItalic.ReplaceAllString(s, "_$1_")
+	}
+	// list items and blocks
+	s = reListItem.ReplaceAllStringFunc(s, func(m string) string {
+		inner := strings.TrimSpace(reListItem.FindStringSubmatch(m)[1])
+		return "- " + inner + "\n"
+	})
+	s = reListEnd.ReplaceAllString(s, "\n\n")
+	s = reBreak.ReplaceAllString(s, "\n")
+	s = reBlockEnd.ReplaceAllString(s, "\n\n")
+	s = reTag.ReplaceAllString(s, "")
+	s = stdhtml.UnescapeString(s)
 	s = reSpaces.ReplaceAllString(s, "\n\n")
 	return strings.TrimSpace(s)
 }
@@ -165,8 +266,21 @@ func blockedFetchHost(host string) bool {
 	return false
 }
 
+func blockedFetchURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	if testAllowedAddr != "" && u.Host == testAllowedAddr {
+		return false
+	}
+	return blockedFetchHost(u.Hostname())
+}
+
 // fetchDialControl rejects connections to blocked IPs after DNS resolution.
 func fetchDialControl(network, address string, _ syscall.RawConn) error {
+	if testAllowedAddr != "" && address == testAllowedAddr {
+		return nil
+	}
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		host = address
@@ -195,7 +309,7 @@ func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *ht
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("redirect to non-http(s) scheme %q", req.URL.Scheme)
 			}
-			if blockedFetchHost(req.URL.Hostname()) {
+			if blockedFetchURL(req.URL) {
 				return ErrBlockedFetchAddr
 			}
 			if checkRedirect != nil {
@@ -211,24 +325,33 @@ func newFetchClient(timeout time.Duration, checkRedirect func(string) error) *ht
 func registerFetch(r *Registry) {
 	r.add(Def{
 		Name: "fetch",
-		Description: "Fetch a URL over HTTP/HTTPS (5MB cap, markdown/text/html formats, 15m cache). " +
-			"Returns extracted content or raw HTML.",
+		Description: "Fetch a web page or HTTP resource over HTTP/HTTPS (5MB cap, 15m cache, SSRF-protected). " +
+			"Strips boilerplate (<nav>, <footer>, <aside>, <header>, <svg>, <script>, <style>) and extracts the HTML <title>. " +
+			"Examples:\n" +
+			`  {"url": "https://go.dev/doc/effective_go"}` + "\n" +
+			`  {"url": "https://example.com/api/data.json", "format": "raw", "timeout_s": 10}` + "\n" +
+			"Return shape: \"HTTP <status> (<content-type>)\\n[Title: <title>\\n\\n]<body content>\".",
 		Params: objSchema(map[string]any{
-			"url":       strP("http(s) URL"),
-			"format":    map[string]any{"type": "string", "enum": []any{"markdown", "text", "html"}},
-			"timeout_s": map[string]any{"type": "integer", "description": "1..120 (default 30)"},
+			"url":       strP("HTTP or HTTPS URL to fetch (loopback, private, and link-local addresses are blocked)."),
+			"format":    map[string]any{"type": "string", "enum": []any{"markdown", "text", "raw"}, "description": "Output format: \"markdown\" (default, converts HTML to clean Markdown), \"text\" (plain text), or \"raw\" (unmodified response body)."},
+			"timeout_s": map[string]any{"type": "integer", "description": "Request timeout in seconds, 1..120 (default 30)."},
 		}, "url"),
 	}, func(ctx *Context, args map[string]any) Result {
-		rawURL := argStr(args, "url")
-		format := argStr(args, "format")
+		rawURL := strings.TrimSpace(argStr(args, "url"))
+		format := strings.ToLower(strings.TrimSpace(argStr(args, "format")))
 		if format == "" {
 			format = "markdown"
 		}
-		u, err := url.Parse(rawURL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			return Result{IsErr: true, Output: "only http/https URLs are allowed"}
+		switch format {
+		case "markdown", "text", "raw", "html":
+		default:
+			return Result{IsErr: true, Output: fmt.Sprintf("fetch: invalid format %q (expected markdown, text, or raw)", format)}
 		}
-		if blockedFetchHost(u.Hostname()) {
+		u, err := url.Parse(rawURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return Result{IsErr: true, Output: "fetch: invalid URL (only http/https URLs with a host are allowed)"}
+		}
+		if blockedFetchURL(u) {
 			return Result{IsErr: true, Output: ErrBlockedFetchAddr.Error()}
 		}
 		timeout := 30 * time.Second
@@ -238,7 +361,7 @@ func registerFetch(r *Registry) {
 		key := format + "|" + rawURL
 		if body, _, redirects, ok := fetchLRU.get(key); ok {
 			for _, target := range redirects {
-				if ctx.CheckRedirect != nil {
+				if ctx != nil && ctx.CheckRedirect != nil {
 					if err := ctx.CheckRedirect(target); err != nil {
 						return Result{IsErr: true, Output: "cached redirect blocked: " + err.Error()}
 					}
@@ -250,13 +373,13 @@ func registerFetch(r *Registry) {
 		defer cancel()
 		req, err := http.NewRequestWithContext(cctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return Result{IsErr: true, Output: err.Error()}
+			return Result{IsErr: true, Output: "fetch: request build error: " + err.Error()}
 		}
 		req.Header.Set("User-Agent", fetchUA)
 		req.Header.Set("Accept", "text/html,application/json,text/plain,*/*")
 		var redirects []string
 		client := newFetchClient(timeout, func(target string) error {
-			if ctx.CheckRedirect != nil {
+			if ctx != nil && ctx.CheckRedirect != nil {
 				if err := ctx.CheckRedirect(target); err != nil {
 					return err
 				}
@@ -267,16 +390,16 @@ func registerFetch(r *Registry) {
 		defer client.CloseIdleConnections()
 		resp, err := client.Do(req)
 		if err != nil {
-			return Result{IsErr: true, Output: err.Error()}
+			return Result{IsErr: true, Output: "fetch: " + err.Error()}
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode >= 400 {
-			return Result{IsErr: true, Output: fmt.Sprintf("HTTP %d from %s", resp.StatusCode, rawURL)}
+			return Result{IsErr: true, Output: fmt.Sprintf("fetch: HTTP %d (%s) from %s", resp.StatusCode, http.StatusText(resp.StatusCode), rawURL)}
 		}
 		limited := io.LimitReader(resp.Body, fetchMaxBytes+1)
 		data, err := io.ReadAll(limited)
 		if err != nil {
-			return Result{IsErr: true, Output: "read error: " + err.Error()}
+			return Result{IsErr: true, Output: "fetch: read error: " + err.Error()}
 		}
 		body := string(data)
 		truncatedNote := ""
@@ -284,19 +407,329 @@ func registerFetch(r *Registry) {
 			body = utf8Prefix(body, fetchMaxBytes)
 			truncatedNote = "\n[content truncated at 5MB]"
 		}
+		ct := resp.Header.Get("Content-Type")
+		isHTML := strings.Contains(strings.ToLower(ct), "html") || looksLikeHTML(body)
+		title := ""
 		switch format {
-		case "html":
-			// raw
+		case "raw", "html":
+			// unmodified body
 		case "text":
-			body = htmlToMarkdown(body)
-			body = strings.TrimSpace(reMarkdownPunct.ReplaceAllString(body, ""))
+			if isHTML {
+				title = extractHTMLTitle(body)
+				body = htmlToText(body)
+			}
 		default: // markdown
-			if strings.Contains(resp.Header.Get("Content-Type"), "html") {
+			if isHTML {
+				title = extractHTMLTitle(body)
 				body = htmlToMarkdown(body)
 			}
 		}
-		out := fmt.Sprintf("HTTP %d (%s)\n%s%s", resp.StatusCode, resp.Header.Get("Content-Type"), body, truncatedNote)
+		var header strings.Builder
+		fmt.Fprintf(&header, "HTTP %d (%s)", resp.StatusCode, ct)
+		if title != "" {
+			fmt.Fprintf(&header, "\nTitle: %s\n", title)
+		}
+		out := fmt.Sprintf("%s\n%s%s", header.String(), body, truncatedNote)
 		fetchLRU.put(key, out, "", redirects...)
 		return Result{Output: out}
 	})
+
+	registerWebSearch(r)
+}
+
+func looksLikeHTML(s string) bool {
+	trimmed := strings.TrimSpace(utf8Prefix(s, 512))
+	lower := strings.ToLower(trimmed)
+	return strings.HasPrefix(lower, "<!doctype html") ||
+		strings.HasPrefix(lower, "<html") ||
+		strings.Contains(lower, "<head") ||
+		strings.Contains(lower, "<body")
+}
+
+type searchResult struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Snippet string `json:"snippet"`
+}
+
+func registerWebSearch(r *Registry) {
+	r.add(Def{
+		Name: "web_search",
+		Description: "Search the web and return compact numbered Markdown results (title, URL, and snippet). " +
+			"Uses DuckDuckGo HTML search by default, or AFFER_SEARCH_ENDPOINT if configured. SSRF-protected.\n" +
+			"Examples:\n" +
+			`  {"query": "golang io.LimitReader example"}` + "\n" +
+			`  {"query": "http.NewRequestWithContext", "limit": 3, "domains": ["pkg.go.dev", "go.dev"]}` + "\n" +
+			"Return shape:\n" +
+			"  1. [Result Title](https://example.com/page)\n" +
+			"     Concise snippet from the page...",
+		Params: objSchema(map[string]any{
+			"query":   strP("Search query string (required)."),
+			"limit":   map[string]any{"type": "integer", "description": "Maximum number of results to return, clamped to 1..10 (default 5)."},
+			"domains": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional allowed domains filter (e.g. [\"go.dev\", \"pkg.go.dev\"]). Matches exact host or subdomains. Also accepts a comma-separated string."},
+		}, "query"),
+	}, func(ctx *Context, args map[string]any) Result {
+		query := strings.TrimSpace(argStr(args, "query"))
+		if query == "" {
+			return Result{IsErr: true, Output: "web_search: query is required"}
+		}
+		limit := 5
+		if v, ok := argInt(args, "limit"); ok {
+			limit = v
+		}
+		if limit < 1 {
+			limit = 1
+		} else if limit > 10 {
+			limit = 10
+		}
+		domains := parseDomainsArg(args["domains"])
+
+		endpoint := strings.TrimSpace(os.Getenv("AFFER_SEARCH_ENDPOINT"))
+		if endpoint == "" {
+			endpoint = defaultSearchEndpoint
+		}
+		u, err := url.Parse(endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return Result{IsErr: true, Output: fmt.Sprintf("web_search: invalid search endpoint %q", endpoint)}
+		}
+		if blockedFetchURL(u) {
+			return Result{IsErr: true, Output: ErrBlockedFetchAddr.Error()}
+		}
+		q := u.Query()
+		q.Set("q", query)
+		u.RawQuery = q.Encode()
+
+		timeout := 30 * time.Second
+		cctx, cancel := context.WithTimeout(ctx.GoContext(), timeout)
+		defer cancel()
+
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, u.String(), nil)
+		if err != nil {
+			return Result{IsErr: true, Output: "web_search: request build error: " + err.Error()}
+		}
+		req.Header.Set("User-Agent", fetchUA)
+		req.Header.Set("Accept", "text/html,application/json,text/plain,*/*")
+
+		client := newFetchClient(timeout, func(target string) error {
+			if ctx != nil && ctx.CheckRedirect != nil {
+				return ctx.CheckRedirect(target)
+			}
+			return nil
+		})
+		defer client.CloseIdleConnections()
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return Result{IsErr: true, Output: "web_search: " + err.Error()}
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode >= 400 {
+			return Result{IsErr: true, Output: fmt.Sprintf("web_search: HTTP %d (%s) from search endpoint", resp.StatusCode, http.StatusText(resp.StatusCode))}
+		}
+
+		data, err := io.ReadAll(io.LimitReader(resp.Body, fetchMaxBytes+1))
+		if err != nil {
+			return Result{IsErr: true, Output: "web_search: read error: " + err.Error()}
+		}
+		if len(data) > fetchMaxBytes {
+			data = data[:fetchMaxBytes]
+		}
+
+		results, err := parseSearchResponse(resp.Header.Get("Content-Type"), string(data))
+		if err != nil {
+			return Result{IsErr: true, Output: "web_search: " + err.Error()}
+		}
+
+		filtered := filterSearchResults(results, domains, limit)
+		if len(filtered) == 0 {
+			return Result{Output: fmt.Sprintf("No results found for %q.", query)}
+		}
+
+		var b strings.Builder
+		for i, res := range filtered {
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			title := res.Title
+			if title == "" {
+				title = res.URL
+			}
+			fmt.Fprintf(&b, "%d. [%s](%s)\n", i+1, title, res.URL)
+			if res.Snippet != "" {
+				fmt.Fprintf(&b, "   %s\n", res.Snippet)
+			}
+		}
+		return Result{Output: truncatedOutput(strings.TrimSpace(b.String()), ReplaySafeBytes)}
+	})
+}
+
+func parseDomainsArg(raw any) []string {
+	var items []string
+	switch v := raw.(type) {
+	case string:
+		items = strings.Split(v, ",")
+	case []string:
+		items = v
+	case []any:
+		for _, elem := range v {
+			if s, ok := elem.(string); ok {
+				items = append(items, s)
+			}
+		}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, item := range items {
+		d := strings.ToLower(strings.TrimSpace(item))
+		if strings.Contains(d, "://") {
+			if u, err := url.Parse(d); err == nil && u.Hostname() != "" {
+				d = strings.ToLower(u.Hostname())
+			}
+		}
+		d = strings.TrimPrefix(d, ".")
+		d = strings.TrimSuffix(d, ".")
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func parseSearchResponse(contentType, body string) ([]searchResult, error) {
+	trimmed := strings.TrimSpace(body)
+	isJSON := strings.Contains(strings.ToLower(contentType), "application/json") || strings.HasPrefix(trimmed, "{")
+	if isJSON {
+		var payload struct {
+			Results []searchResult `json:"results"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+			return nil, fmt.Errorf("invalid JSON search response: %w", err)
+		}
+		for i := range payload.Results {
+			payload.Results[i].Title = cleanSearchText(payload.Results[i].Title)
+			payload.Results[i].URL = unwrapSearchURL(payload.Results[i].URL)
+			payload.Results[i].Snippet = cleanSearchText(payload.Results[i].Snippet)
+		}
+		return payload.Results, nil
+	}
+	return parseDuckDuckGoHTML(body), nil
+}
+
+func parseDuckDuckGoHTML(body string) []searchResult {
+	locs := reAnchorTag.FindAllStringSubmatchIndex(body, -1)
+	type anchorMatch struct {
+		start, end int
+		title      string
+		url        string
+	}
+	var anchors []anchorMatch
+	for _, loc := range locs {
+		attrs := body[loc[2]:loc[3]]
+		cls := ""
+		if cm := reClassAttr.FindStringSubmatch(attrs); len(cm) >= 3 {
+			cls = cm[1] + cm[2]
+		}
+		if !strings.Contains(cls, "result__a") && !strings.Contains(cls, "result-link") {
+			continue
+		}
+		hm := reHrefAttr.FindStringSubmatch(attrs)
+		if len(hm) < 4 {
+			continue
+		}
+		rawHref := hm[1] + hm[2] + hm[3]
+		u := unwrapSearchURL(rawHref)
+		if u == "" {
+			continue
+		}
+		title := cleanSearchText(reTag.ReplaceAllString(body[loc[4]:loc[5]], ""))
+		anchors = append(anchors, anchorMatch{
+			start: loc[0],
+			end:   loc[1],
+			title: title,
+			url:   u,
+		})
+	}
+
+	results := make([]searchResult, 0, len(anchors))
+	for i, a := range anchors {
+		windowEnd := len(body)
+		if i+1 < len(anchors) {
+			windowEnd = anchors[i+1].start
+		}
+		snippet := ""
+		if a.end < windowEnd {
+			if sm := reDDGSnippet.FindStringSubmatch(body[a.end:windowEnd]); len(sm) >= 2 {
+				snippet = cleanSearchText(reTag.ReplaceAllString(sm[1], ""))
+			}
+		}
+		results = append(results, searchResult{
+			Title:   a.title,
+			URL:     a.url,
+			Snippet: snippet,
+		})
+	}
+	return results
+}
+
+func unwrapSearchURL(raw string) string {
+	s := strings.TrimSpace(stdhtml.UnescapeString(raw))
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, "//") {
+		s = "https:" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	if uddg := strings.TrimSpace(u.Query().Get("uddg")); uddg != "" {
+		if target, err := url.Parse(uddg); err == nil && (target.Scheme == "http" || target.Scheme == "https") && target.Hostname() != "" {
+			return target.String()
+		}
+	}
+	if (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
+		return u.String()
+	}
+	return ""
+}
+
+func cleanSearchText(s string) string {
+	s = stdhtml.UnescapeString(s)
+	return strings.TrimSpace(reMultiSpace.ReplaceAllString(s, " "))
+}
+
+func filterSearchResults(results []searchResult, domains []string, limit int) []searchResult {
+	out := make([]searchResult, 0, limit)
+	seen := map[string]bool{}
+	for _, r := range results {
+		if r.URL == "" || seen[r.URL] {
+			continue
+		}
+		u, err := url.Parse(r.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			continue
+		}
+		if len(domains) > 0 && !matchesAllowedDomain(u.Hostname(), domains) {
+			continue
+		}
+		seen[r.URL] = true
+		out = append(out, r)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func matchesAllowedDomain(host string, domains []string) bool {
+	h := strings.ToLower(strings.TrimSuffix(host, "."))
+	for _, d := range domains {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return true
+		}
+	}
+	return false
 }

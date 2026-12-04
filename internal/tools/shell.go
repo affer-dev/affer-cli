@@ -143,16 +143,19 @@ func registerBash(r *Registry) {
 		Name: "bash",
 		Description: "Execute a Bash command, using Git Bash on Windows (not PowerShell or cmd.exe). " +
 			"Quote paths containing spaces; on Windows use forward-slash paths such as C:/project or /c/project. " +
-			"The working directory persists after a successful cd. Default timeout is 120s; maximum is 600s. " +
-			"Results above 11,500 bytes are shortened with a saved-output path and read offsets; capture keeps at most 6 MiB, so redirect larger output to a file. " +
-			"For long commands use run_in_background, then poll bash_output using the returned shell_id. " +
-			"Prefer glob/grep/ls/read for file discovery and reading, and edit/patch for changes. " +
-			"Banned network commands are refused; timeouts kill the process group. Check exit status before claiming success.",
+			"The working directory persists across calls after cd (even if a later command fails). " +
+			"Defaults & timeouts: default timeout is 120s (120000 ms); maximum is 600s (600000 ms); timeouts and cancellations kill the entire process group. " +
+			"Output & backpressure: verbose passing test/build output (>20 lines or >2048 bytes) is compacted into a summary with a saved full-log path; " +
+			"failing output (>11,500 bytes) prioritizes failure diagnostics while saving the full log; any result above 11,500 bytes is shortened with a saved-output path for read. " +
+			"Foreground capture keeps at most 6 MiB (4 MiB head + 1 MiB tail), so redirect larger output to a file. " +
+			"Prefer read/grep/glob/ls for file discovery and reading, and edit/patch for file modifications—reserve bash for builds, tests, git, and runtime commands. " +
+			"For long-running commands, set run_in_background=true and poll bash_output with the returned shell_id (stop with kill_shell). " +
+			"Banned network commands are refused. Check exit status before claiming success.",
 		Params: objSchema(map[string]any{
-			"command":           strP("The shell command"),
-			"timeout":           map[string]any{"type": "integer", "description": "timeout ms (alias timeout_ms)"},
-			"run_in_background": map[string]any{"type": "boolean", "description": "run detached, return shell_id"},
-			"description":       strP("Short description"),
+			"command":           strP("The Bash command to execute."),
+			"timeout":           map[string]any{"type": "integer", "description": "Optional timeout in milliseconds (alias: timeout_ms). Default: 120000 (120s); max: 600000 (600s)."},
+			"run_in_background": map[string]any{"type": "boolean", "description": "Run the command detached in the background and return a shell_id for bash_output / kill_shell. Default: false."},
+			"description":       strP("Brief 3-8 word summary of what this command does."),
 		}, "command"),
 	}, func(ctx *Context, args map[string]any) Result {
 		if ctx.Shells == nil {
@@ -287,8 +290,9 @@ func runForeground(ctx *Context, command string, timeout time.Duration) Result {
 	if status != "" {
 		status = "\n" + status
 	}
-	output := ctx.replaySafeWithSuffix("bash", decodeConsoleOutput(out.String()), status)
-	return Result{IsErr: timedOut || canceled || runErr != nil, Output: output}
+	isErr := timedOut || canceled || runErr != nil
+	output := ctx.formatShellOutput(command, decodeConsoleOutput(out.String()), isErr, status)
+	return Result{IsErr: isErr, Output: output}
 }
 
 func runBackground(ctx *Context, command string) Result {
@@ -331,9 +335,13 @@ func runBackground(ctx *Context, command string) Result {
 
 func registerBashOutput(r *Registry) {
 	r.add(Def{
-		Name:        "bash_output",
-		Description: "Read incremental stdout/stderr of a background shell and its running/exited status.",
-		Params:      objSchema(map[string]any{"shell_id": strP("shell id from bash")}, "shell_id"),
+		Name: "bash_output",
+		Description: "Read incremental stdout/stderr from a background shell started with bash(run_in_background=true), " +
+			"along with its status (running or exited with exit code). " +
+			"Returns only new output since the last read; exited shells are retained for 5 minutes (256 KiB ring buffer).",
+		Params: objSchema(map[string]any{
+			"shell_id": strP("The shell_id returned by bash when started with run_in_background=true."),
+		}, "shell_id"),
 	}, func(ctx *Context, args map[string]any) Result {
 		id := argStr(args, "shell_id")
 		if ctx.Shells == nil {
@@ -363,9 +371,12 @@ func registerBashOutput(r *Registry) {
 
 func registerKillShell(r *Registry) {
 	r.add(Def{
-		Name:        "kill_shell",
-		Description: "Terminate a background shell's process group and remove it.",
-		Params:      objSchema(map[string]any{"shell_id": strP("shell id")}, "shell_id"),
+		Name: "kill_shell",
+		Description: "Terminate a background shell's entire process group and remove it from the shell table. " +
+			"Use to stop long-running servers, watchers, or stuck background commands.",
+		Params: objSchema(map[string]any{
+			"shell_id": strP("The shell_id of the background shell to terminate."),
+		}, "shell_id"),
 	}, func(ctx *Context, args map[string]any) Result {
 		id := argStr(args, "shell_id")
 		if ctx.Shells == nil {
