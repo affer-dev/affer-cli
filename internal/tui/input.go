@@ -59,8 +59,3 @@ func ParseInput(raw string) ParsedInput {
 	}
 	return ParsedInput{Kind: InputPrompt, Text: s}
 }
-
-// SplitLines normalizes CRLF and trims a trailing newline for display.
-func SplitLines(raw string) []string {
-	return strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
-}

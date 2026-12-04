@@ -64,17 +64,7 @@ type ResolveAttachmentOptions struct {
 	Ephemeral bool
 }
 
-// ResolveAttachments reads only explicitly selected files, bounds their size,
-// and preserves text as text rather than pretending every attachment is an image.
-func ResolveAttachments(root, prompt string, explicit []string, canRead func(string) bool, allowOutside ...func(string) bool) ([]schema.AttachmentData, error) {
-	opts := ResolveAttachmentOptions{CanRead: canRead}
-	if len(allowOutside) > 0 {
-		opts.AllowOutside = allowOutside[0]
-	}
-	return ResolveAttachmentsWithOptions(root, prompt, explicit, opts)
-}
-
-// ResolveAttachmentsWithOptions is ResolveAttachments with explicit immutable-copy storage.
+// ResolveAttachmentsWithOptions reads only explicitly selected files, bounds their size,
 func ResolveAttachmentsWithOptions(root, prompt string, explicit []string, opts ResolveAttachmentOptions) ([]schema.AttachmentData, error) {
 	canRead := opts.CanRead
 	rawPaths := append(append([]string(nil), explicit...), AttachmentPaths(prompt)...)

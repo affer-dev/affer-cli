@@ -13,16 +13,63 @@ import (
 // Status dot for tool row states.
 const statusDot = "●"
 
+// msgFingerprint captures every field that can affect a message's rendered
+// output. Comparing fingerprints with == is O(1) to build and uses fast
+// runtime string equality, so the cache stays correct even when view-model
+// fields are mutated outside ViewModel.Apply.
+type msgFingerprint struct {
+	role        schema.Role
+	text        string
+	interrupt   bool
+	hasThinking bool
+	thinking    thinkingFingerprint
+	rows        []rowFingerprint
+}
+
+func (a msgFingerprint) equal(b msgFingerprint) bool {
+	if a.role != b.role || a.text != b.text || a.interrupt != b.interrupt ||
+		a.hasThinking != b.hasThinking || a.thinking != b.thinking || len(a.rows) != len(b.rows) {
+		return false
+	}
+	for i := range a.rows {
+		if a.rows[i] != b.rows[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type thinkingFingerprint struct {
+	text     string
+	expanded bool
+}
+
+type rowFingerprint struct {
+	callID     string
+	tool       string
+	args       string
+	state      ToolRowState
+	result     string
+	fullResult string // only compared when the row is expanded
+	isError    bool
+	expanded   bool
+	spinner    string // spinner glyph, only set for running rows
+}
+
 type renderCacheEntry struct {
-	key  string
+	fp   msgFingerprint
 	text string
 }
 
-// RenderCache caches styled message blocks keyed by (messageID, width,
-// expanded states, and content fingerprint) so 1,000+ line transcripts stay fast.
+// RenderCache caches styled message blocks keyed by content fingerprint so
+// 1,000+ line transcripts stay fast.
 type RenderCache struct {
 	entries  map[int]renderCacheEntry
 	prefixes map[int]renderCacheEntry
+	// cfg fingerprints the render-wide parameters (theme, width, modes).
+	// A change resets the whole cache; spinnerFrame is per-row instead so
+	// spinner ticks don't invalidate every message.
+	cfg string
 }
 
 // NewRenderCache returns an empty render cache.
@@ -30,21 +77,27 @@ func NewRenderCache() *RenderCache {
 	return &RenderCache{entries: map[int]renderCacheEntry{}}
 }
 
-func messageRenderKey(m *MessageView, width int, themeName string, noColor bool, spinnerFrame string, rawMode, hideThinking bool) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%s|%d|%s|%v|%v|%v|%v|%d",
-		m.ID, m.Role, width, themeName, noColor, rawMode, hideThinking, m.Interrupt, textFingerprint(m.Text))
+func messageFingerprint(m *MessageView, spinnerFrame string) msgFingerprint {
+	fp := msgFingerprint{role: m.Role, text: m.Text, interrupt: m.Interrupt}
 	if m.Thinking != nil {
-		fmt.Fprintf(&b, "|T:%v:%d", m.Thinking.Expanded, textFingerprint(m.Thinking.Text))
+		fp.hasThinking = true
+		fp.thinking = thinkingFingerprint{text: m.Thinking.Text, expanded: m.Thinking.Expanded}
 	}
 	for _, r := range m.ToolRows {
-		if r.State == ToolRunning {
-			fmt.Fprintf(&b, "|R:%s:%s:%s:%v:%s:%s", r.CallID, r.State, spinnerFrame, r.Expanded, r.Tool, r.Args)
-		} else {
-			fmt.Fprintf(&b, "|R:%s:%s:%v:%v:%s:%s:%d:%d", r.CallID, r.State, r.Expanded, r.IsError, r.Tool, r.Args, textFingerprint(r.Result), textFingerprint(r.FullResult))
+		rf := rowFingerprint{
+			callID: r.CallID, tool: r.Tool, args: r.Args,
+			state: r.State, result: r.Result,
+			isError: r.IsError, expanded: r.Expanded,
 		}
+		if r.State == ToolRunning {
+			rf.spinner = spinnerFrame
+		}
+		if r.Expanded {
+			rf.fullResult = r.FullResult
+		}
+		fp.rows = append(fp.rows, rf)
 	}
-	return b.String()
+	return fp
 }
 
 // RenderConversation renders the stitched view model to a string.
@@ -58,9 +111,13 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 	if width < 20 {
 		width = 20
 	}
-	if cache != nil && len(vm.Messages) < len(cache.entries) {
-		cache.entries = map[int]renderCacheEntry{}
-		cache.prefixes = map[int]renderCacheEntry{}
+	if cache != nil {
+		cfg := fmt.Sprintf("%s|%v|%d|%v|%v", t.Palette.Name, t.NoColor, width, rawMode, hideThinking)
+		if cache.cfg != cfg || len(vm.Messages) < len(cache.entries) {
+			cache.entries = map[int]renderCacheEntry{}
+			cache.prefixes = map[int]renderCacheEntry{}
+			cache.cfg = cfg
+		}
 	}
 	var b strings.Builder
 	var prevMsg *MessageView
@@ -73,10 +130,10 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 		}
 		prevMsg = m
 
-		key := ""
+		fp := msgFingerprint{}
 		if cache != nil {
-			key = messageRenderKey(m, width, t.Palette.Name, t.NoColor, spinnerFrame, rawMode, hideThinking)
-			if e, ok := cache.entries[idx]; ok && e.key == key {
+			fp = messageFingerprint(m, spinnerFrame)
+			if e, ok := cache.entries[idx]; ok && e.fp.equal(fp) {
 				b.WriteString(e.text)
 				continue
 			}
@@ -147,7 +204,7 @@ func RenderConversationCached(vm *ViewModel, t Theme, width int, spinnerFrame st
 		}
 		rendered := mb.String()
 		if cache != nil {
-			cache.entries[idx] = renderCacheEntry{key: key, text: rendered}
+			cache.entries[idx] = renderCacheEntry{fp: fp, text: rendered}
 		}
 		b.WriteString(rendered)
 	}
@@ -322,14 +379,6 @@ func renderAssistantText(text string, t Theme, width int) string {
 	return renderMarkdown(text, t, width)
 }
 
-func textFingerprint(text string) uint64 {
-	var hash uint64 = 14695981039346656037
-	for i := 0; i < len(text); i++ {
-		hash = (hash ^ uint64(text[i])) * 1099511628211
-	}
-	return hash
-}
-
 func renderAssistantTextCached(index int, text string, t Theme, width int, cache *RenderCache) string {
 	cut := strings.LastIndex(text, "\n\n")
 	if cache == nil || cut < 0 {
@@ -339,13 +388,15 @@ func renderAssistantTextCached(index int, text string, t Theme, width int, cache
 	if strings.Count(prefix, "```")%2 != 0 || strings.Count(prefix, "~~~")%2 != 0 {
 		return renderAssistantText(text, t, width)
 	}
-	key := fmt.Sprintf("%s|%v|%d|%d", t.Palette.Name, t.NoColor, width, textFingerprint(prefix))
+	// Theme/width are covered by cache.cfg; the fingerprint only needs the
+	// prefix text itself.
+	fp := msgFingerprint{text: prefix}
 	if cache.prefixes == nil {
 		cache.prefixes = map[int]renderCacheEntry{}
 	}
 	entry := cache.prefixes[index]
-	if entry.key != key {
-		entry = renderCacheEntry{key: key, text: renderAssistantText(prefix, t, width)}
+	if !entry.fp.equal(fp) {
+		entry = renderCacheEntry{fp: fp, text: renderAssistantText(prefix, t, width)}
 		cache.prefixes[index] = entry
 	}
 	renderedTail := renderAssistantText(tail, t, width)
@@ -510,13 +561,6 @@ func statusLine(label string, vm *ViewModel, t Theme, elapsed time.Duration) str
 	return t.Accent.Render("* "+label) + t.Dim.Render(" ("+strings.Join(parts, " · ")+")")
 }
 
-// RenderRunningHint renders the notice displayed directly above the composer
-// while a response is still running, informing the user that sending is paused
-// and showing the interrupt shortcuts (Esc / Ctrl+C).
-func RenderRunningHint(t Theme, width int) string {
-	return RenderRunningHintWithQueue(t, width, 0)
-}
-
 // RenderRunningHintWithQueue renders the active-turn status line with queue count
 // and keyboard hints (Tab to queue, Esc / Ctrl+C to interrupt).
 func RenderRunningHintWithQueue(t Theme, width, queued int) string {
@@ -540,16 +584,6 @@ func RenderRunningHintWithQueue(t Theme, width, queued int) string {
 		t.Accent.Bold(true).Render("Ctrl+C") +
 		t.Dim.Render(" interrupt")
 	return ansi.Truncate(line, width, "…")
-}
-
-// RenderPrompt renders the minimal prompt area (kept for compatibility).
-func RenderPrompt(input string, t Theme, width int, modelRef, mode string) string {
-	return RenderComposer(input, len([]rune(input)), t, width, modelRef, mode, true)
-}
-
-// RenderComposer renders the bottom-docked composer with transparent/native styling.
-func RenderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth bool) string {
-	return renderComposer(input, cursor, t, width, modelRef, mode, hasAuth, false, true, "", "")
 }
 
 func renderComposer(input string, cursor int, t Theme, width int, modelRef, mode string, hasAuth, running, focused bool, vimTag, meter string) string {

@@ -58,13 +58,6 @@ func Main(args []string) int { return New(IO{}, args).Run() }
 // Env abstracts environment access for tests.
 type Env map[string]string
 
-func (e Env) Get(k string) string {
-	if e == nil {
-		return ""
-	}
-	return e[k]
-}
-
 // CLI carries parsed global state for one invocation.
 type CLI struct {
 	IO

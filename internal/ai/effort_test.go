@@ -106,7 +106,7 @@ func TestAdaptiveEffortModelLimits(t *testing.T) {
 		{"claude-sonnet-4-5", "high", ""},
 		{"claude-3-7-sonnet-latest", "high", ""},
 	} {
-		if got := adaptiveClaudeEffort(tc.model, tc.effort); got != tc.want {
+		if got := claudeOutputEffort(tc.model, tc.effort); got != tc.want {
 			t.Errorf("%s/%s: got %q, want %q", tc.model, tc.effort, got, tc.want)
 		}
 	}

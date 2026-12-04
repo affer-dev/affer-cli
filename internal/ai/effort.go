@@ -122,13 +122,6 @@ func claudeOutputEffort(model, effort string) string {
 	return effort
 }
 
-func adaptiveClaudeEffort(model, effort string) string {
-	if !claudeAdaptiveThinkingModel(model) {
-		return ""
-	}
-	return claudeOutputEffort(model, effort)
-}
-
 // The provider routes these deprecated IDs to their replacements as of
 // 2026-12-01. Keep accepting the IDs, using the replacement's thinking contract.
 func geminiThinkingModel(model string) string {

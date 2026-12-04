@@ -487,39 +487,59 @@ func (s *Store) History(sessionID string, includeBeforeSummary bool) ([]schema.M
 		}
 	}
 
-	var out []schema.Message
-	for _, m := range metas {
-		msg := schema.Message{ID: m.id, SessionID: sessionID, Role: m.role, TimeCreated: m.ts}
-		parts, err := s.partsForMessage(sessionID, m.id)
-		if err != nil {
-			return nil, err
-		}
-		msg.Parts = parts
-		out = append(out, msg)
+	if len(metas) == 0 {
+		return nil, nil
 	}
-	return out, nil
-}
 
-func (s *Store) partsForMessage(sessionID, messageID string) ([]schema.Part, error) {
-	rows, err := s.db.Query(`SELECT rowid, id, data FROM parts WHERE message_id = ? AND session_id = ? ORDER BY rowid`, messageID, sessionID)
+	// Fetch every kept message's parts in one query instead of one query
+	// per message. Parts are only ever appended with new messages, so
+	// parts.rowid order matches message order; grouping by message_id
+	// preserves each message's internal part order.
+	cutoff := metas[0].rowid
+	partRows, err := s.db.Query(`SELECT message_id, id, data FROM parts
+		WHERE session_id = ? AND message_id IN
+			(SELECT id FROM messages WHERE session_id = ? AND rowid >= ?)
+		ORDER BY rowid`, sessionID, sessionID, cutoff)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []schema.Part
-	for rows.Next() {
-		var id, data string
-		var rowid int64
-		if err := rows.Scan(&rowid, &id, &data); err != nil {
+	partsByMsg := make(map[string][]schema.Part, len(metas))
+	for partRows.Next() {
+		var msgID, id, data string
+		if err := partRows.Scan(&msgID, &id, &data); err != nil {
+			partRows.Close()
 			return nil, err
 		}
 		p, err := unmarshalPart(id, data)
 		if err != nil {
+			partRows.Close()
 			return nil, err
 		}
-		out = append(out, p)
+		partsByMsg[msgID] = append(partsByMsg[msgID], p)
 	}
-	return out, rows.Err()
+	if err := partRows.Err(); err != nil {
+		partRows.Close()
+		return nil, err
+	}
+	partRows.Close()
+
+	out := make([]schema.Message, 0, len(metas))
+	for _, m := range metas {
+		out = append(out, schema.Message{
+			ID: m.id, SessionID: sessionID, Role: m.role, TimeCreated: m.ts,
+			Parts: partsByMsg[m.id],
+		})
+	}
+	return out, nil
+}
+
+// MessageCount returns the total number of stored messages for a session,
+// including any before the compaction summary. It is a cheap change
+// detector for callers that cache History results.
+func (s *Store) MessageCount(sessionID string) (int64, error) {
+	var n int64
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id = ?`, sessionID).Scan(&n)
+	return n, err
 }
 
 // AppendMessage inserts a message and its parts in one transaction and writes response_items to the rollout.

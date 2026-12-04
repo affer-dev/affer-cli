@@ -30,12 +30,16 @@ type ToolRow struct {
 	FullResult string
 	IsError    bool
 	Expanded   bool
+	owner      *MessageView
 }
 
 // ThinkingBlock is a collapsible reasoning block.
 type ThinkingBlock struct {
 	Text     string
 	Expanded bool
+	// buf accumulates streamed reasoning deltas so Text stays a cheap
+	// zero-copy view of the builder's buffer instead of an O(n²) concat.
+	buf strings.Builder
 }
 
 // MessageView is a rendered conversation entry.
@@ -47,6 +51,9 @@ type MessageView struct {
 	ToolRows  []*ToolRow
 	Thinking  *ThinkingBlock
 	Interrupt bool // completion was aborted
+	// textBuf accumulates streamed text deltas; Text mirrors buf.String()
+	// (zero-copy) so each delta is O(delta) rather than O(message).
+	textBuf strings.Builder
 }
 
 // ViewModel is the pure stitched state of the conversation.
@@ -120,7 +127,11 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		if ev.MessageID != "" && m.ID == "" {
 			m.ID = ev.MessageID
 		}
-		m.Text += ev.Text
+		if m.textBuf.Len() == 0 && m.Text != "" {
+			m.textBuf.WriteString(m.Text)
+		}
+		m.textBuf.WriteString(ev.Text)
+		m.Text = m.textBuf.String()
 	case "reasoning_delta":
 		vm.StatusDetail = ""
 		m := vm.openOrNewAssistant()
@@ -130,7 +141,11 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		if m.Thinking == nil {
 			m.Thinking = &ThinkingBlock{}
 		}
-		m.Thinking.Text += ev.Text
+		if m.Thinking.buf.Len() == 0 && m.Thinking.Text != "" {
+			m.Thinking.buf.WriteString(m.Thinking.Text)
+		}
+		m.Thinking.buf.WriteString(ev.Text)
+		m.Thinking.Text = m.Thinking.buf.String()
 	case "tool_start":
 		vm.StatusDetail = ""
 		// Keep consecutive parallel tool calls grouped in one message; only
@@ -147,6 +162,7 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 		if ev.MessageID != "" && m.ID == "" {
 			m.ID = ev.MessageID
 		}
+		row.owner = m
 		m.ToolRows = append(m.ToolRows, row)
 	case "tool_result":
 		row, ok := vm.rows[ev.CallID]
@@ -155,6 +171,7 @@ func (vm *ViewModel) Apply(ev schema.AgentEvent) {
 			row = &ToolRow{CallID: ev.CallID, Tool: ev.Tool, State: ToolPending}
 			vm.rows[ev.CallID] = row
 			m := vm.openOrNewAssistant()
+			row.owner = m
 			m.ToolRows = append(m.ToolRows, row)
 		}
 		row.Result = previewLine(ev.Output, 120)
@@ -325,11 +342,6 @@ func truncate(s string, n int) string {
 		return string(r[:n])
 	}
 	return string(r[:n-1]) + "…"
-}
-
-// FormatUsage renders "in 12.3k out 4.5k" style counters.
-func FormatUsage(in, out int64) string {
-	return fmt.Sprintf("in %s out %s", humanTokens(in), humanTokens(out))
 }
 
 func humanTokens(n int64) string {

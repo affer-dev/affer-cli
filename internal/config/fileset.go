@@ -14,18 +14,6 @@ import (
 	"github.com/affer-dev/affer/internal/schema"
 )
 
-// Save writes cfg to path as valid JSONC (plain JSON is valid JSONC)
-// atomically: a temp file next to the target is written and renamed
-// over the target.
-func Save(path string, cfg *Config) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return atomicWrite(path, data, 0o600)
-}
-
 func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if dir != "" && dir != "." {

@@ -16,7 +16,3 @@ func jsonQuote(s string) (string, error) {
 	b, err := json.Marshal(s)
 	return string(b), err
 }
-
-func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
-
-func jsonUnmarshalInto(data []byte, dst any) error { return json.Unmarshal(data, dst) }

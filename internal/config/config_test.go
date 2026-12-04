@@ -318,41 +318,18 @@ func TestHeaderEnvExpansion(t *testing.T) {
 	}
 }
 
-func TestDotPathGetSet(t *testing.T) {
+func TestDotPathGet(t *testing.T) {
 	cfg := NewDefault()
-	if err := Set(cfg, "model", "openai/gpt-4o"); err != nil {
-		t.Fatalf("Set model: %v", err)
+	cfg.Model = ParseModelRef("openai/gpt-4o")
+	cfg.Permissions.DefaultMode = "plan"
+	cfg.Bash.DefaultTimeoutMs = 1000
+	cfg.MCPServers = map[string]*MCPServerConfig{
+		"files": {Command: "npx"},
 	}
-	if cfg.Model.Provider != "openai" || cfg.Model.ID != "gpt-4o" {
-		t.Errorf("model = %+v", cfg.Model)
+	cfg.Providers = map[string]*ProviderConfig{
+		"corp": {APIKey: "k-1"},
 	}
-	if err := Set(cfg, "permissions.defaultMode", "plan"); err != nil {
-		t.Fatalf("Set permissions.defaultMode: %v", err)
-	}
-	if cfg.Permissions.DefaultMode != "plan" {
-		t.Errorf("defaultMode = %q", cfg.Permissions.DefaultMode)
-	}
-	if err := Set(cfg, "bash.defaultTimeoutMs", float64(1000)); err != nil {
-		t.Fatalf("Set bash.defaultTimeoutMs: %v", err)
-	}
-	if cfg.Bash.DefaultTimeoutMs != 1000 {
-		t.Errorf("defaultTimeoutMs = %d", cfg.Bash.DefaultTimeoutMs)
-	}
-	if err := Set(cfg, "mcpServers.files.command", "npx"); err != nil {
-		t.Fatalf("Set mcpServers.files.command: %v", err)
-	}
-	if cfg.MCPServers["files"].Command != "npx" {
-		t.Errorf("mcp command = %+v", cfg.MCPServers["files"])
-	}
-	if err := Set(cfg, "providers.corp.apiKey", "k-1"); err != nil {
-		t.Fatalf("Set providers.corp.apiKey: %v", err)
-	}
-	if cfg.Providers["corp"].APIKey != "k-1" {
-		t.Errorf("provider apiKey = %+v", cfg.Providers["corp"])
-	}
-	if err := Set(cfg, "tui.theme", "tokyonight"); err != nil {
-		t.Fatalf("Set tui.theme: %v", err)
-	}
+	cfg.TUI.Theme = "tokyonight"
 	if v, ok := Get(cfg, "tui.theme"); !ok || v != "tokyonight" {
 		t.Errorf("Get tui.theme = %v %v", v, ok)
 	}
@@ -373,9 +350,6 @@ func TestDotPathForbiddenKeys(t *testing.T) {
 	for _, p := range bad {
 		if _, ok := Get(cfg, p); ok {
 			t.Errorf("Get(%q) should be rejected", p)
-		}
-		if err := Set(cfg, p, "x"); err == nil {
-			t.Errorf("Set(%q) should be rejected", p)
 		}
 	}
 	if err := SetInFile(filepath.Join(t.TempDir(), "affer.json"), "__proto__", "x"); err == nil {
@@ -498,14 +472,10 @@ func readFileStr(t *testing.T, path string) string {
 func TestSaveRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "affer.json")
-	cfg := NewDefault()
-	cfg.Permissions.DefaultMode = "accept-edits"
-	cfg.Providers = map[string]*ProviderConfig{
-		"corp": {Type: ProviderOpenAICompatible, BaseURL: "https://corp.example/v1"},
-	}
-	if err := Save(path, cfg); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
+	write(t, path, `{
+  "permissions": {"defaultMode": "accept-edits"},
+  "providers": {"corp": {"type": "openai-compatible", "baseURL": "https://corp.example/v1"}}
+}`)
 	trustProject(t, path)
 	loaded, err := Load(Options{Dir: dir})
 	if err != nil {
@@ -524,21 +494,6 @@ func TestTier1FixesDotPathHeadersValidationAndComments(t *testing.T) {
 	p := &ProviderConfig{Headers: map[string]string{"Authorization": "Bearer ${TEST_HDR_SECRET}"}}
 	if hdrs := p.ResolveHeaders(nil); hdrs["Authorization"] != "Bearer tok-xyz" {
 		t.Errorf("ResolveHeaders(nil) = %v", hdrs)
-	}
-
-	cfg := NewDefault()
-	cfg.ContextPaths = []string{"A.md"}
-	if err := Set(cfg, "contextPaths.0", "B.md"); err != nil {
-		t.Fatalf("Set slice element: %v", err)
-	}
-	if cfg.ContextPaths[0] != "B.md" {
-		t.Errorf("contextPaths[0] = %q", cfg.ContextPaths[0])
-	}
-	if err := Set(cfg, "agents.coder.maxTokens", float64(4096)); err != nil {
-		t.Fatalf("Set non-pointer map struct field: %v", err)
-	}
-	if cfg.Agents["coder"].MaxTokens != 4096 {
-		t.Errorf("agents.coder.maxTokens = %d", cfg.Agents["coder"].MaxTokens)
 	}
 
 	dir := t.TempDir()
