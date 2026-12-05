@@ -159,6 +159,8 @@ Run `/diff` inside a Git repository to open a dedicated two-pane review workspac
 | `Esc` / `Ctrl+C` | Interrupt active run (`Ctrl+C` ×2 quits) |
 | `/diff` · `/plan` · `/rewind` · `/fork` | Workspace diff review, read-only planning, checkpoint rewind, and conversation fork |
 | `/connect` · `/session` · `/compact` · `/cost` | Manage provider keys, sessions, context compaction, and token/cost totals |
+| `/effort` · `/goal` · `/loop` | Session reasoning effort, persistent goal reminders, and recurring prompts (`/loop 30m <prompt>`) |
+| `/copy` · `/btw` · `/recap` · `/feedback` · `/rename` | Clipboard copy of replies, transcript-free side questions, session recap, feedback log, session rename |
 
 ---
 

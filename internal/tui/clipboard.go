@@ -239,7 +239,8 @@ var errClipboardTooLarge = errors.New("clipboard content exceeds 10 MiB")
 
 // writeClipboard puts text on the system clipboard using native helpers.
 // Clipboard text is piped over stdin — never interpolated into a shell.
-func writeClipboard(text string) error {
+// Declared as a var so tests can stub the OS helper.
+var writeClipboard = func(text string) error {
 	if len(text) > maxClipboardBytes {
 		return fmt.Errorf("clipboard text exceeds 10 MiB")
 	}

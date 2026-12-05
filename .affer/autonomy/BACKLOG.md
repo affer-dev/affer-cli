@@ -1,0 +1,22 @@
+# AFFER Autonomy — Backlog
+
+Priorities: P0 security/data-loss · P1 harness reliability · P2 major missing
+capability/perf · P3 UX/workflow · P4 cosmetic.
+
+## Identified / candidate items
+
+| # | Item | Pri | Status | Notes |
+|---|------|-----|--------|-------|
+| 1 | Audit agent-loop retry/error classification (does a failed tool call get corrected args or blind retry?) | P1 | open | inspect internal/agent loop + tools error surfacing |
+| 2 | Tool-result size truncation / context budget enforcement | P1 | open | check whether huge tool outputs are capped before hitting model context |
+| 3 | Eval harness: repeatable task suite + metrics (success rate, tokens, tool failures) | P2 | open | EVALUATIONS.md scaffold exists; needs task fixtures + runner |
+| 4 | Semantic/code search tool quality (rg-based vs symbol-aware) | P2 | open | inspect internal/tools search impl vs repo size |
+| 5 | Compaction fidelity: does summary preserve decisions/todos/file state? | P2 | open | internal/compact |
+| 6 | Concurrent tool-call execution where safe (parallel reads) | P3 | open | check if tool calls run sequentially always |
+| 7 | Headless /loop support (currently TUI-only tick) | P3 | open | loop fires only via Bubble Tea loopTick |
+| 8 | Persistent project memory across sessions (beyond session store) | P2 | open | RSI exists; check cross-session recall |
+| 9 | Streaming latency / first-token UX polish | P4 | open | |
+| 10 | Capability matrix refresh vs Codex/Claude/Grok quarterly | P3 | open | analysis/ docs exist |
+
+## Completed
+- Competitor UX ports: /effort /copy /goal /loop /btw /recap /feedback /rename (9a60201)
