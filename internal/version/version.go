@@ -2,4 +2,4 @@
 package version
 
 // Version is the semantic version of the affer binary.
-const Version = "0.0.3"
+const Version = "0.0.3-beta"

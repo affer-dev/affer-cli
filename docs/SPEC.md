@@ -2,7 +2,7 @@
 
 ## 1. Purpose & Instructions for the Implementing AI Agent
 
-This document is a self-contained engineering specification for building **affer** (`v0.0.3`) in **Go** as a single, dependency-free static binary with full feature, CLI, storage, and protocol parity with the TypeScript/Bun reference implementation—while baking in every security, correctness, and cross-platform fix discovered during auditing.
+This document is a self-contained engineering specification for building **affer** (`v0.0.3-beta`) in **Go** as a single, dependency-free static binary with full feature, CLI, storage, and protocol parity with the TypeScript/Bun reference implementation—while baking in every security, correctness, and cross-platform fix discovered during auditing.
 
 ### Agent Execution Rules
 1. **Build strictly milestone-by-milestone** (M0 → M8 in Section 15). Do not start a downstream milestone until `go test -race ./...` and the current milestone's gate tests pass with zero warnings.
@@ -296,7 +296,7 @@ Implement all 15 built-in tools with exact names and JSON Schemas:
 | `glob` | `pattern`, `path` | Git-aware enumeration with a pruned-walk fallback (skips `.git`, `node_modules`, `dist`, `build`, dotfiles except `.github`), 100-result cap |
 | `grep` | `pattern`, `path`, `include`, `literal`, `case_insensitive`, `output_mode` (`content`\|`files`\|`count`), `head_limit` | Respects Git ignore rules; counts all matching lines independently of `head_limit`; reports shown/total counts; supports `(?i)`, binary skip, 400-byte line cap, **handles single-file `path` directly** (not just directories) |
 | `ls` | `path`, `ignore` | Tree renderer (`├──` / `└──`), 1000-entry cap, max depth 8 |
-| `fetch` | `url`, `format` (`markdown`\|`text`\|`html`), `timeout_s` (1..120) | HTTP/HTTPS only, `User-Agent: affer/0.0.3`, streaming 5 MB cap (cancels body early), HTML→Markdown converter, 15m 64-entry LRU cache |
+| `fetch` | `url`, `format` (`markdown`\|`text`\|`html`), `timeout_s` (1..120) | HTTP/HTTPS only, `User-Agent: affer/0.0.3-beta`, streaming 5 MB cap (cancels body early), HTML→Markdown converter, 15m 64-entry LRU cache |
 | `todo` | `todos: [{content, status, activeForm?}]` | Full replace, validates at most one `in_progress` item, persists to `sessions.todos_json` |
 | `task` | `description`, `prompt`, `agent?` | Spawns read-only (or custom) subagent child session; rejects nested calls |
 | `diagnostics` | `path?` | Normalizes `./` and absolute paths against `ctx.root`; returns `<file_diagnostics>`, `<project_diagnostics>`, `<diagnostic_summary>` |
@@ -360,7 +360,7 @@ Evaluate in strict priority order:
 * Uses Go stdlib `net/http` bound to `127.0.0.1:<port>` (default `3457`).
 * Bearer token persisted at `<globalConfigDir>/server-token` (`0600`), compared with `crypto/subtle.ConstantTimeCompare`.
 * Endpoints:
-  * `GET /health` (unauthenticated) → `{"ok":true,"service":"affer-server","version":"0.0.3"}`
+  * `GET /health` (unauthenticated) → `{"ok":true,"service":"affer-server","version":"0.0.3-beta"}`
   * `GET /sessions` → project sessions JSON
   * `GET /sessions/{id}` → `{session, messages}` (with `includeBeforeSummary: true`)
   * `POST /run` → executes `runSession` with auto-deny `AskFn` (returns HTTP `403 {"error":"permission_required","session_id":...}` if permission was requested), otherwise streams NDJSON (`system/init` + `result`).
