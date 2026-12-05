@@ -64,6 +64,9 @@ func (c *CLI) cmdTUI(args []string) int {
 		SessionID:     sessionID,
 		Ephemeral:     ephemeral,
 		InitialPrompt: strings.Join(prompt, " "),
+		// Piped stdin (scripts, `echo "/recap" | affer tui`) runs headless
+		// through runPiped, which also dispatches slash commands.
+		PipedMode: !isTTY(stdinOrNil()),
 	}
 	if err := tui.RunInteractive(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "affer: %v\n", err)
