@@ -237,6 +237,57 @@ if ([System.Windows.Forms.Clipboard]::ContainsImage()) {
 
 var errClipboardTooLarge = errors.New("clipboard content exceeds 10 MiB")
 
+// writeClipboard puts text on the system clipboard using native helpers.
+// Clipboard text is piped over stdin — never interpolated into a shell.
+func writeClipboard(text string) error {
+	if len(text) > maxClipboardBytes {
+		return fmt.Errorf("clipboard text exceeds 10 MiB")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return writeSystemClipboard(ctx, runtime.GOOS, text)
+}
+
+func writeSystemClipboard(ctx context.Context, goos, text string) error {
+	var name string
+	var args []string
+	switch goos {
+	case "windows":
+		name = "powershell.exe"
+		args = []string{"-NoProfile", "-NonInteractive", "-Command",
+			"[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())"}
+	case "darwin":
+		name, args = "pbcopy", nil
+	case "linux":
+		if os.Getenv("WAYLAND_DISPLAY") != "" {
+			name, args = "wl-copy", nil
+		} else {
+			name, args = "xclip", []string{"-selection", "clipboard"}
+		}
+	default:
+		return fmt.Errorf("clipboard copy is not supported on %s", goos)
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = strings.NewReader(text)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 250 * time.Millisecond
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return fmt.Errorf("install %s to copy to the clipboard", name)
+		}
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		return fmt.Errorf("%s: %w: %s", name, err, detail)
+	}
+	return nil
+}
+
 type clipboardBuffer struct {
 	buffer bytes.Buffer
 	limit  int

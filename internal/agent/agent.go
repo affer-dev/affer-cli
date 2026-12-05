@@ -176,6 +176,21 @@ func (a *Agent) SetModel(model string) {
 	a.opts.Model = model
 }
 
+// SetReasoningEffort updates the reasoning effort used on subsequent runs.
+// An empty value restores provider-default behavior.
+func (a *Agent) SetReasoningEffort(effort string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.opts.ReasoningEffort = effort
+}
+
+// NoteContext queues a context note attached to the session's next stored
+// user message. Notes drain once per user turn, so callers re-arm them for
+// every prompt (used for session-scoped reminders such as /goal).
+func (a *Agent) NoteContext(sessionID, note string) {
+	a.holdHookContext(sessionID, note)
+}
+
 // RunSession runs one user prompt through the agent loop. Returns an
 // event channel; the channel is closed when the session completes.
 // Concurrent runs on the same session ID are rejected.

@@ -1,9 +1,12 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/affer-dev/affer/internal/schema"
 )
@@ -96,7 +99,7 @@ func init() {
 			},
 		},
 		{
-			Name: "title", Category: "Session", Source: SourceBuiltin, Desc: "show or set the session title",
+			Name: "title", Aliases: []string{"rename"}, Category: "Session", Source: SourceBuiltin, Desc: "show or set the session title",
 			Usage: "/title [new title]", ArgHint: "[new title]", NeedsArg: true, Busy: BusyAllow,
 			Execute: func(p ParsedInput, c Controller) {
 				if p.Args == "" {
@@ -821,6 +824,246 @@ func init() {
 					return
 				}
 				c.NotImplemented(p.Name)
+			},
+		},
+		{
+			Name: "effort", Category: "Model", Source: SourceBuiltin,
+			Desc: "set reasoning effort for this session (minimal|low|medium|high|xhigh|max|ultra|default)",
+			Usage: "/effort [level]", ArgHint: "[level]", Busy: BusyAllow,
+			CompleteArg: func(prefix string, _ Controller) []ArgCandidate {
+				return FilterArgCandidates([]ArgCandidate{
+					{Value: "minimal", Desc: "least reasoning"},
+					{Value: "low", Desc: "low reasoning"},
+					{Value: "medium", Desc: "medium reasoning"},
+					{Value: "high", Desc: "high reasoning"},
+					{Value: "xhigh", Desc: "extra-high reasoning"},
+					{Value: "max", Desc: "maximum reasoning"},
+					{Value: "ultra", Desc: "ultra (harness preference)"},
+					{Value: "default", Desc: "restore configured default"},
+				}, prefix)
+			},
+			Execute: func(p ParsedInput, c Controller) {
+				ec, ok := c.(interface {
+					CurrentEffort() string
+					EffortDefault() string
+					SetEffort(string)
+				})
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				arg := strings.ToLower(strings.TrimSpace(p.Args))
+				if arg == "" {
+					cur := ec.CurrentEffort()
+					if cur == "" {
+						c.Print("effort: provider default" + effortHint(ec.EffortDefault()))
+					} else {
+						c.Print("effort: " + cur + effortHint(ec.EffortDefault()))
+					}
+					return
+				}
+				if arg == "default" || arg == "auto" || arg == "reset" {
+					ec.SetEffort("")
+					c.Print("effort reset to configured default" + effortHint(ec.EffortDefault()))
+					return
+				}
+				if !validEfforts[arg] {
+					c.Print("unknown effort " + strconv.Quote(arg) + " (want minimal|low|medium|high|xhigh|max|ultra|default)")
+					return
+				}
+				ec.SetEffort(arg)
+				c.Print("effort set to " + arg + " for this session")
+			},
+		},
+		{
+			Name: "copy", Category: "Session", Source: SourceBuiltin,
+			Desc: "copy the latest (or Nth) assistant response to the clipboard",
+			Usage: "/copy [N]", ArgHint: "[N]", Busy: BusyAllow,
+			Execute: func(p ParsedInput, c Controller) {
+				n := 1
+				if s := strings.TrimSpace(p.Args); s != "" {
+					v, err := strconv.Atoi(s)
+					if err != nil || v < 1 {
+						c.Print("usage: /copy [N]  (N = which-latest response, default 1)")
+						return
+					}
+					n = v
+				}
+				cc, ok := c.(interface {
+					CopyAssistantText(int) (int, error)
+				})
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				runes, err := cc.CopyAssistantText(n)
+				if err != nil {
+					c.Print("copy failed: " + err.Error())
+					return
+				}
+				c.Print(fmt.Sprintf("copied %s chars to clipboard", humanTokens(int64(runes))))
+			},
+		},
+		{
+			Name: "goal", Category: "Session", Source: SourceBuiltin,
+			Desc: "set, pause, resume, or clear a persistent session goal",
+			Usage: "/goal [objective|status|pause|resume|clear]", ArgHint: "[objective|status|pause|resume|clear]",
+			Busy: BusyAllow,
+			Execute: func(p ParsedInput, c Controller) {
+				gc, ok := c.(interface {
+					SetGoal(string)
+					GoalStatus() string
+					PauseGoal() bool
+					ResumeGoal() bool
+					ClearGoal() bool
+				})
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				arg := strings.TrimSpace(p.Args)
+				switch strings.ToLower(arg) {
+				case "", "status":
+					c.Print(gc.GoalStatus())
+				case "pause":
+					if gc.PauseGoal() {
+						c.Print("goal paused — reminders stop until /goal resume")
+					} else {
+						c.Print("no active goal to pause")
+					}
+				case "resume":
+					if gc.ResumeGoal() {
+						c.Print("goal resumed")
+					} else {
+						c.Print("no goal to resume (set one with /goal <objective>)")
+					}
+				case "clear", "stop", "off", "cancel":
+					if gc.ClearGoal() {
+						c.Print("goal cleared")
+					} else {
+						c.Print("no active goal")
+					}
+				default:
+					gc.SetGoal(arg)
+					c.Print("goal set: " + previewLine(arg, 80) + " — the agent is reminded each turn until /goal clear")
+				}
+			},
+		},
+		{
+			Name: "loop", Category: "Session", Source: SourceBuiltin,
+			Desc: "run a prompt on a recurring interval (e.g. /loop 30m check deploys)",
+			Usage: "/loop [status|stop|<interval> <prompt>]", ArgHint: "[status|stop|<interval> <prompt>]",
+			Busy: BusyAllow,
+			CompleteArg: func(prefix string, _ Controller) []ArgCandidate {
+				return FilterArgCandidates([]ArgCandidate{
+					{Value: "status", Desc: "show the active loop"},
+					{Value: "stop", Desc: "stop the active loop"},
+					{Value: "30m ", Desc: "interval example"},
+					{Value: "1h ", Desc: "interval example"},
+					{Value: "2d ", Desc: "interval example"},
+				}, prefix)
+			},
+			Execute: func(p ParsedInput, c Controller) {
+				lc, ok := c.(interface {
+					SetLoop(time.Duration, string)
+					StopLoop() bool
+					LoopStatus() string
+				})
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				every, prompt, action, err := ParseLoopSpec(p.Args)
+				if err != nil {
+					c.Print(err.Error())
+					return
+				}
+				switch action {
+				case "status":
+					c.Print(lc.LoopStatus())
+				case "stop":
+					if lc.StopLoop() {
+						c.Print("loop stopped")
+					} else {
+						c.Print("no active loop")
+					}
+				case "set":
+					lc.SetLoop(every, prompt)
+					c.Print(fmt.Sprintf("loop armed: %q every %s (skips fires while busy; /loop stop to cancel)",
+						previewLine(prompt, 60), every))
+				}
+			},
+		},
+		{
+			Name: "btw", Aliases: []string{"side"}, Category: "Session", Source: SourceBuiltin,
+			Desc: "ask a side question without adding it to the main transcript",
+			Usage: "/btw <question>", ArgHint: "<question>", NeedsArg: true, Busy: BusyAllow,
+			Execute: func(p ParsedInput, c Controller) {
+				q := strings.TrimSpace(p.Args)
+				if q == "" {
+					c.Print("usage: /btw <question>")
+					return
+				}
+				if hc, ok := c.(interface{ IsHeadless() bool }); ok && hc.IsHeadless() {
+					// Headless/piped mode has no UI loop to deliver btwMsg;
+					// answer synchronously instead.
+					if sc, ok := c.(interface {
+						SideQuestion(context.Context, string) (string, error)
+					}); ok {
+						ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+						defer cancel()
+						ans, err := sc.SideQuestion(ctx, q)
+						if err != nil {
+							c.Print("btw failed: " + err.Error())
+						} else {
+							c.Print("btw — " + q + "\n\n" + ans)
+						}
+						return
+					}
+				}
+				if pc, ok := c.(interface{ SetPendingBtw(string) }); ok {
+					pc.SetPendingBtw(q)
+					return
+				}
+				c.NotImplemented(p.Name)
+			},
+		},
+		{
+			Name: "recap", Category: "Diagnostics", Source: SourceBuiltin,
+			Desc: "one-line recap of this session (turns, tokens, cost, goal, loop)",
+			Usage: "/recap", Busy: BusyAllow,
+			Execute: func(p ParsedInput, c Controller) {
+				if rc, ok := c.(interface{ RecapSummary() string }); ok {
+					c.Print(rc.RecapSummary())
+					return
+				}
+				c.NotImplemented(p.Name)
+			},
+		},
+		{
+			Name: "feedback", Category: "System", Source: SourceBuiltin,
+			Desc: "send feedback (appended to local feedback.jsonl)",
+			Usage: "/feedback [message]", ArgHint: "[message]", Busy: BusyAllow,
+			Execute: func(p ParsedInput, c Controller) {
+				fc, ok := c.(interface {
+					FeedbackPath() string
+					AppendFeedback(string) (string, error)
+				})
+				if !ok {
+					c.NotImplemented(p.Name)
+					return
+				}
+				msg := strings.TrimSpace(p.Args)
+				if msg == "" {
+					c.Print("feedback log: " + fc.FeedbackPath() + "\nusage: /feedback <what's working or broken>")
+					return
+				}
+				path, err := fc.AppendFeedback(msg)
+				if err != nil {
+					c.Print("feedback failed: " + err.Error())
+					return
+				}
+				c.Print("feedback saved to " + path)
 			},
 		},
 	}

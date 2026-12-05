@@ -95,6 +95,15 @@ type App struct {
 	pendingSubmit   string
 	pendingModal    string
 	pendingEditor   bool
+	pendingBtw      string
+	effort          string
+	effortDefault   string
+	goalText        string
+	goalPaused      bool
+	loopOn          bool
+	loopEvery       time.Duration
+	loopNext        time.Time
+	loopPrompt      string
 	themeName       string
 	sessionTitle    string
 	modelRef        string
@@ -178,9 +187,11 @@ func NewApp(opts Options) (*App, error) {
 		catalog:   ai.EffectiveCatalog(dataDir),
 		bus:       eventbus.NewBus(),
 		telemetry: telemetry.NewRecorder(&cfg.Telemetry, dataDir, appVersion),
-		themeName: cfg.TUI.Theme,
-		modelRef:  pickInitialModel(cfg, dataDir, st),
-		ephemeral: opts.Ephemeral,
+		themeName:     cfg.TUI.Theme,
+		modelRef:      pickInitialModel(cfg, dataDir, st),
+		effort:        cfg.AgentTuning("main").ReasoningEffort,
+		effortDefault: cfg.AgentTuning("main").ReasoningEffort,
+		ephemeral:     opts.Ephemeral,
 		reqCh:     make(chan uiRequest, 8),
 		closedCh:  make(chan struct{}),
 	}
@@ -981,6 +992,7 @@ func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentE
 	a.cancel = cancel
 	a.mu.Unlock()
 
+	a.noteGoalContext(sid)
 	rawCh, err := a.Agent.RunSession(ctx, sid, text, attachments)
 	if err != nil {
 		a.mu.Lock()
@@ -1033,6 +1045,7 @@ func (a *App) submitPrompt(text string, resolveFiles bool) (<-chan schema.AgentE
 				out <- schema.AgentEvent{Type: "error", SessionID: sid, Message: "queued prompt failed: " + qerr.Error()}
 				break
 			}
+			a.noteGoalContext(sid)
 			nextCh, nerr := a.Agent.RunSession(curCtx, sid, prompt, queuedAttachments)
 			if nerr != nil {
 				curCancel()
@@ -1391,6 +1404,9 @@ func (a *App) NewSession() {
 	a.cost = 0
 	a.pricingUnknown = false
 	a.queuedCount = 0
+	a.goalText = ""
+	a.goalPaused = false
+	a.loopOn = false
 	modelRef := a.modelRef
 	if a.permEngine != nil {
 		a.permEngine.SetSessionAllowed(nil)
@@ -1424,6 +1440,9 @@ func (a *App) ForkSession() error {
 	a.sessionID = newSID
 	a.sessionTitle = title
 	a.ephemeral = false
+	a.goalText = ""
+	a.goalPaused = false
+	a.loopOn = false
 	a.Print("forked to " + newSID)
 	return nil
 }

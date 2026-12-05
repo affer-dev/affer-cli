@@ -171,9 +171,16 @@ func newModel(app *App) model {
 }
 
 func (m model) Init() tea.Cmd {
-	return tea.Batch(waitRequest(m.app.reqCh), refreshCatalogCmd(m.app), func() tea.Msg {
+	return tea.Batch(waitRequest(m.app.reqCh), refreshCatalogCmd(m.app), loopTick(), func() tea.Msg {
 		return startupMsg{m.initialPrompt, m.showSessionPicker}
 	})
+}
+
+// loopTickMsg wakes the UI loop to check whether a /loop interval fired.
+type loopTickMsg struct{}
+
+func loopTick() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg { return loopTickMsg{} })
 }
 
 type startupMsg struct {
@@ -340,6 +347,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.runStart = time.Time{}
 		m.clampScroll()
 		return m, nil
+	case btwMsg:
+		if msg.err != nil {
+			m.app.Print("btw failed: " + msg.err.Error())
+		} else if strings.TrimSpace(msg.text) != "" {
+			m.app.Print("btw — " + msg.question + "\n\n" + msg.text)
+		} else {
+			m.app.Print("btw — no answer")
+		}
+		m.clampScroll()
+		return m, nil
+	case loopTickMsg:
+		if prompt, ok := m.app.LoopDue(); ok {
+			m.app.Print("loop firing: " + previewLine(prompt, 60))
+			return m, m.startRun("[loop] "+prompt)
+		}
+		return m, loopTick()
 	case uiRequestMsg:
 		m.askBuf = ""
 		m.req = &msg
@@ -500,6 +523,7 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 	m.app.pendingSubmit = ""
 	m.app.pendingModal = ""
 	m.app.pendingEditor = false
+	m.app.pendingBtw = ""
 	m.app.mu.Unlock()
 
 	Dispatch(p, m.app)
@@ -510,9 +534,11 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 	queued := m.app.pendingSubmit
 	modalReq := m.app.pendingModal
 	editorReq := m.app.pendingEditor
+	btwReq := m.app.pendingBtw
 	m.app.pendingSubmit = ""
 	m.app.pendingModal = ""
 	m.app.pendingEditor = false
+	m.app.pendingBtw = ""
 	m.app.mu.Unlock()
 	if sessionChanged {
 		m.renderCache = NewRenderCache()
@@ -567,6 +593,10 @@ func (m model) executeSlashWithDraft(text, prevDraft string) (tea.Model, tea.Cmd
 		m.infoKind = strings.TrimPrefix(modalReq, "info:")
 		m.openModal(modalInfo)
 		return m, nil
+	}
+	if btwReq != "" {
+		m.app.Print("btw — answering side question…")
+		return m, btwCmd(m.app, btwReq)
 	}
 	if queued != "" {
 		if m.app.IsRunning() {
