@@ -12,10 +12,13 @@ Improvement cycle 2 — post competitor-UX port.
 - `go build ./...` clean; `go vet ./...` clean; `go test -race` clean on
   agent/tui/tools; full `go test ./...` green.
 - Commits this session: 9a60201 (feature commands), 997697b (tests+README),
-  bd15cb5 (PipedMode fix — real bug: runPiped was unreachable dead code).
+  bd15cb5 (PipedMode fix — real bug: runPiped was unreachable dead code),
+  18e3f5b (`affer run` slash-command parity: custom expand / builtin reject).
 
 ## Active task
-Discovery pass on compaction/context (`internal/compact`, `internal/context`).
+Cycle 2 complete pending commit of SPEC.md count fix. Next: continue
+discovery — candidates: semantic search quality (backlog #4), cross-session
+memory depth (#8), or eval-task fixtures for EVALUATIONS.md (#3).
 
 ## Findings so far
 - Agent loop already has: retry classification w/ OnRetry on all providers,

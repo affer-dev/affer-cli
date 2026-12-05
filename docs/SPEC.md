@@ -42,7 +42,7 @@ affer/
 │   ├── tools/                      # 15 built-in tools + registry + LCS unified diff + pruned file walker
 │   ├── agent/                      # Core agent loop, parallel read-only/task execution, crash repair, title generation
 │   ├── server/                     # Local net/http REST + NDJSON streaming API with bearer token auth
-│   ├── tui/                        # Bubble Tea + Lip Gloss + Glamour interactive TUI, 52-color themes, 28 slash commands
+│   ├── tui/                        # Bubble Tea + Lip Gloss + Glamour interactive TUI, 52-color themes, 53 slash commands
 │   └── cli/                        # CLI parser, help/completions, live ANSI run renderer, 10 subcommands
 └── test/
     ├── mockapi/                    # Stateless SSE mock server (Anthropic, OpenAI, Gemini) + JSON scenarios
@@ -438,7 +438,7 @@ Implement and verify in order. Every gate must run with `go test -race ./test/ga
 | **M2** | `internal/ai` (Anthropic, OpenAI-compat, Gemini, SSE, retry/backoff, overflow clamp, normalize, replay cap, catalog) | `gate2_test.go`: streaming across all 3 families against `mockapi`, cost math, 429 retry + `Retry-After`, abort, bad-args, collision-free Gemini call IDs |
 | **M3** | `internal/store`, `internal/checkpoint`, `internal/tools` (all 15), `internal/permissions`, `internal/agent` | `gate3_test.go`: multi-tool loop, crash repair + `--resume`, fork with summary/todos, bad-args recovery, all permission & security invariants |
 | **M4** | `internal/cli` (all 10 subcommands, `run`, `sessions`, `models`, `mcp`, `auth`, `config`, `doctor`, `upgrade`, `completion`) | `gate4_test.go`: end-to-end binary execution, exit codes `0/1/2/130`, piped stdin, `data.directory` honored everywhere, semver prerelease ordering |
-| **M5** | `internal/tui` (Bubble Tea model, 52-color themes, 28 slash commands, 32 keybindings, overlays, render cache) | `gate5_test.go`: headless controller tests for all 4 themes, onboarding, dialogs, slash commands, image MIME/5MB guard, 1,000-line scroll benchmark |
+| **M5** | `internal/tui` (Bubble Tea model, 52-color themes, 53 slash commands, 32 keybindings, overlays, render cache) | `gate5_test.go`: headless controller tests for all 4 themes, onboarding, dialogs, slash commands, image MIME/5MB guard, 1,000-line scroll benchmark |
 | **M6** | `internal/context`, `internal/compact`, `internal/hooks`, `internal/subagents`, `internal/commands`, `internal/server` | `gate6_test.go`: `json`/`stream-json` (including post-compact slicing), `plan` mode, `PreToolUse` exit-2 block, custom `.md` commands, subagent cost rollup, HTTP server `/health`, `/sessions`, `/run` (401/403/200) |
 | **M7** | `internal/mcp`, `internal/lsp` | `gate7_test.go`: `mockmcp` stdio round-trip (`echo`, `fail`) + Streamable HTTP/SSE + close-rejects-pending; LSP `didOpen`/`didChange` + multi-server `<file_diagnostics>` |
 | **M8** | Cross-platform hardening & final matrix | `gate8_test.go`: UTF-8 BOM config, CRLF preservation in `edit` & `patch`, stacked `(fork ×N)` titles, background bash + process-group timeout kill, full checkpoint rewind; `GOOS=windows GOARCH=amd64 go build ./cmd/affer` |
