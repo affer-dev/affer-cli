@@ -17,6 +17,7 @@ import (
 	"github.com/affer-dev/affer/internal/agent"
 	"github.com/affer-dev/affer/internal/ai"
 	"github.com/affer-dev/affer/internal/checkpoint"
+	"github.com/affer-dev/affer/internal/commands"
 	"github.com/affer-dev/affer/internal/compact"
 	"github.com/affer-dev/affer/internal/config"
 	afercontext "github.com/affer-dev/affer/internal/context"
@@ -33,6 +34,7 @@ import (
 	"github.com/affer-dev/affer/internal/subagents"
 	"github.com/affer-dev/affer/internal/telemetry"
 	"github.com/affer-dev/affer/internal/tools"
+	"github.com/affer-dev/affer/internal/tui"
 )
 
 // RunFlags holds the parsed flags for `affer run`.
@@ -486,6 +488,20 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}
 	_ = prevLastMsgID
 
+	// Slash-command handling parity with the TUI: custom .md commands expand
+	// to their prompt; builtin interactive commands are rejected instead of
+	// being sent to the model as literal text. Unknown "/..." input passes
+	// through unchanged.
+	prompt, reject, xerr := expandRunPrompt(root, flags.Prompt)
+	if xerr != nil {
+		fmt.Fprintf(c.err(), "affer: command failed: %v\n", xerr)
+		return RunResult{SessionID: sessionID}, ExitUsage
+	}
+	if reject != "" {
+		fmt.Fprintf(c.err(), "affer: /%s is an interactive TUI command; pipe it to `affer tui` instead\n", reject)
+		return RunResult{SessionID: sessionID}, ExitUsage
+	}
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGINT)
 	defer signal.Stop(sig)
@@ -501,12 +517,12 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 	}()
 	defer close(done)
 
-	attachments, aerr := tools.ResolveAttachmentsWithOptions(root, flags.Prompt, flags.Images, tools.ResolveAttachmentOptions{CanRead: perm.ReadPathAllowed, AllowOutside: perm.PathWithinWorkspace, BlobDir: filepath.Join(c.effectiveDataDir(cfg), "attachments")})
+	attachments, aerr := tools.ResolveAttachmentsWithOptions(root, prompt, flags.Images, tools.ResolveAttachmentOptions{CanRead: perm.ReadPathAllowed, AllowOutside: perm.PathWithinWorkspace, BlobDir: filepath.Join(c.effectiveDataDir(cfg), "attachments")})
 	if aerr != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", aerr)
 		return RunResult{SessionID: sessionID}, ExitUsage
 	}
-	evs, err := ag.RunSession(ctx, sessionID, flags.Prompt, attachments)
+	evs, err := ag.RunSession(ctx, sessionID, prompt, attachments)
 	if err != nil {
 		fmt.Fprintf(c.err(), "affer: %v\n", err)
 		return RunResult{SessionID: sessionID}, ExitError
@@ -524,6 +540,30 @@ func (c *CLI) RunOnce(ctx context.Context, cfg *config.Config, flags *RunFlags) 
 		return res, ExitError
 	}
 	return res, ExitOK
+}
+
+// expandRunPrompt applies slash-command semantics for `affer run`: custom
+// .md commands expand to their prompt body; builtin interactive commands
+// return their name as the reject reason; anything else passes through
+// unchanged. Shell directives inside custom commands are refused (no
+// interactive confirmation in headless mode).
+func expandRunPrompt(root, raw string) (prompt, reject string, err error) {
+	p := tui.ParseInput(raw)
+	if p.Kind != tui.InputSlash {
+		return raw, "", nil
+	}
+	customs := commands.Load(filepath.Join(paths.GlobalConfigDir(), "commands"), filepath.Join(root, ".affer", "commands"))
+	if cmd, found := commands.Find(customs, p.Name); found {
+		out, xerr := commands.Expand(cmd, commands.ExpandOptions{ProjectRoot: root, Args: p.Args})
+		if xerr != nil {
+			return "", "", xerr
+		}
+		return out, "", nil
+	}
+	if tui.IsBuiltin(p.Name) {
+		return "", p.Name, nil
+	}
+	return raw, "", nil
 }
 
 // buildPermissionEngine maps config permissions onto the engine.

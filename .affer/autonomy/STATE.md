@@ -6,11 +6,24 @@ reliability, context engineering, tool execution, DX. Evidence-driven; no
 feature garbage.
 
 ## Current phase
-Discovery → first improvement cycle (post competitor-UX port).
+Improvement cycle 2 — post competitor-UX port.
 
 ## Baseline (verified)
-- `go build ./...` clean.
-- `go test ./...` — all packages pass (run after /effort…/rename commit 9a60201).
+- `go build ./...` clean; `go vet ./...` clean; `go test -race` clean on
+  agent/tui/tools; full `go test ./...` green.
+- Commits this session: 9a60201 (feature commands), 997697b (tests+README),
+  bd15cb5 (PipedMode fix — real bug: runPiped was unreachable dead code).
+
+## Active task
+Discovery pass on compaction/context (`internal/compact`, `internal/context`).
+
+## Findings so far
+- Agent loop already has: retry classification w/ OnRetry on all providers,
+  parallel read/task batches, permission+hook gates, failure-signal telemetry,
+  invalid-args abort (3 rounds), tool-loop detection, 64KiB output cap,
+  gitignore-aware walks via `git ls-files`, symlink-safe memory imports.
+- RSI eval framework (internal/rsi) already provides offline deterministic
+  eval gates — external comparative benchmarking still absent (needs API keys).
 - Repo: `C:/Users/arkyyf/Documents/affer-v5/affer`, Go module
   `github.com/affer-dev/affer`, CGO=0, Bubble Tea TUI, headless `affer run`,
   HTTP `affer serve`. Commands in `internal/cli`, slash commands in `internal/tui`.
